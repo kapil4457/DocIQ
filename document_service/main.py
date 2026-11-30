@@ -8,6 +8,8 @@ This service runs as a background worker that:
 """
 
 import logging
+import os
+import socket
 import time
 import uuid
 from datetime import datetime, timezone
@@ -288,10 +290,12 @@ def process_version(version, security_orchestrator: DocumentSecurityOrchestrator
     result_status = str(result["status"]).lower()
 
     if result_status == "pass":
-        # Security passed - mark as AVAILABLE (ready for ingestion)
-        success = update_version_status(version.versionId, DocumentVersionStatus.AVAILABLE)
+        # Security passed - hand off to the ingestion worker. The version only
+        # becomes AVAILABLE after ingestion completes (mark_completed in
+        # ingestion/state_manager.py sets available + ingested_at).
+        success = update_version_status(version.versionId, DocumentVersionStatus.INGESTING)
         if success:
-            logger.info(f"Version {version.versionId} passed security checks, marked AVAILABLE")
+            logger.info(f"Version {version.versionId} passed security checks, queued for ingestion (INGESTING)")
         return success
 
     elif result_status == "quarantine":
@@ -339,31 +343,43 @@ def process_version(version, security_orchestrator: DocumentSecurityOrchestrator
         return success
 
 
-def run_worker_loop(security_orchestrator: DocumentSecurityOrchestrator):
-    """Main worker loop - fetch and process pending versions."""
+def run_worker_loop(security_orchestrator: DocumentSecurityOrchestrator, ingestion_pipeline=None):
+    """Main worker loop - security checks first, then ingestion.
+
+    Lifecycle: uploaded -> (security) -> ingesting -> (ingestion pipeline)
+    -> available + ingested_at. A version only becomes AVAILABLE after the
+    ingestion pipeline has chunked, embedded and indexed it.
+    """
     logger.info("Starting document service worker...")
     logger.info(f"Poll interval: {settings.worker_poll_interval}s, Batch size: {settings.worker_batch_size}")
+    logger.info(f"Ingestion worker: {'enabled' if ingestion_pipeline else 'disabled'}")
 
     while True:
         try:
-            # Fetch pending versions
+            # --- Stage 1: security checks ---
             versions = fetch_pending_versions(limit=settings.worker_batch_size)
+            if versions:
+                logger.info(f"Found {len(versions)} pending versions to security check")
+                for version in versions:
+                    try:
+                        process_version(version, security_orchestrator)
+                    except Exception as e:
+                        logger.exception(f"Error processing version {version.versionId}: {e}")
+                        # Mark as UPLOADED for retry
+                        update_version_status(version.versionId, DocumentVersionStatus.UPLOADED)
+                continue  # drain the security queue before touching ingestion
 
-            if not versions:
-                logger.debug("No pending versions, sleeping...")
-                time.sleep(settings.worker_poll_interval)
-                continue
+            # --- Stage 2: ingestion (parse -> profile -> chunk -> embed -> index) ---
+            if ingestion_pipeline is not None:
+                ingested = ingestion_pipeline.run_worker_once(
+                    worker_id=f"{socket.gethostname()}:{os.getpid()}",
+                    batch_size=settings.worker_batch_size,
+                )
+                if ingested:
+                    continue  # more work may be waiting; don't sleep yet
 
-            logger.info(f"Found {len(versions)} pending versions to process")
-
-            # Process each version
-            for version in versions:
-                try:
-                    process_version(version, security_orchestrator)
-                except Exception as e:
-                    logger.exception(f"Error processing version {version.versionId}: {e}")
-                    # Mark as UPLOADED for retry
-                    update_version_status(version.versionId, DocumentVersionStatus.UPLOADED)
+            logger.debug("No pending security or ingestion work, sleeping...")
+            time.sleep(settings.worker_poll_interval)
 
         except KeyboardInterrupt:
             logger.info("Worker interrupted, shutting down...")
@@ -371,6 +387,80 @@ def run_worker_loop(security_orchestrator: DocumentSecurityOrchestrator):
         except Exception as e:
             logger.exception(f"Worker loop error: {e}")
             time.sleep(settings.worker_poll_interval)
+
+
+def build_embedding_provider():
+    """Pick the embedding provider: remote (EMBEDDING_PROVIDER) or local.
+
+    Returns (provider, label) or (None, None) when the local provider's deps
+    are unavailable (pipeline then can't run - handled by the caller).
+    Remote config errors RAISE (fail fast) - see remote_providers.build_remote_embedding_provider.
+    """
+    from document_service.embeddings.remote_providers import build_remote_embedding_provider
+
+    remote = build_remote_embedding_provider()
+    if remote is not None:
+        return remote, type(remote).__name__
+    from document_service.embeddings.base import SentenceTransformerProvider
+
+    model_name = os.getenv("INGESTION_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    provider = SentenceTransformerProvider(
+        model_name=model_name,
+        device=os.getenv("INGESTION_EMBEDDING_DEVICE") or None,
+    )
+    return provider, model_name
+
+
+def build_ingestion_pipeline():
+    """Construct the ingestion pipeline with embeddings + vector store.
+
+    Returns None when embedding deps are unavailable, so the worker can still
+    run security checks without ingestion.
+    """
+    try:
+        from document_service.embeddings.embedding_manager import EmbeddingManager
+        from document_service.intelligence.routing.extraction_router import ExtractionRouter
+        from document_service.intelligence.routing.vision_providers import build_vision_provider
+        from document_service.vector_store.repository import VectorRepository
+        from document_service.ingestion.pipeline import IngestionPipeline
+
+        # Remote provider (EMBEDDING_PROVIDER set) or local SentenceTransformer.
+        # A remote provider failure raises here: the embedding model defines the
+        # vector space of everything in pgvector, so silent degradation to a
+        # different provider would corrupt retrieval consistency.
+        embedding_provider, embedding_label = build_embedding_provider()
+        manager = EmbeddingManager(embedding_provider)
+        repository = VectorRepository(expected_dimension=manager.dimension)
+
+        # Optional VLM fallback for poorly-extracted pages. build_vision_provider
+        # returns None (and logs) when disabled or misconfigured - never raises.
+        vision_provider = build_vision_provider()
+        router = (
+            ExtractionRouter(
+                ocr_processor=vision_provider.ocr_processor,
+                vision_processor=vision_provider.vision_processor,
+            )
+            if vision_provider
+            else None
+        )
+        logger.info(
+            "Ingestion pipeline ready (embedding provider: %s, dimension: %d, "
+            "vision fallback: %s)",
+            embedding_label, manager.dimension,
+            vision_provider.model if vision_provider else "disabled",
+        )
+        return IngestionPipeline(
+            embedding_manager=manager,
+            vector_repository=repository,
+            router=router,
+        )
+    except Exception as e:
+        logger.warning(
+            "Ingestion pipeline unavailable (%s). Security checks will run, "
+            "but versions will stay INGESTING until a worker with embeddings starts.",
+            e,
+        )
+        return None
 
 
 def main():
@@ -398,8 +488,13 @@ def main():
     security_orchestrator = DocumentSecurityOrchestrator(config=security_config, antivirus_scanner=clamav_scanner)
     logger.info("Security orchestrator initialized")
 
-    # Run worker loop
-    run_worker_loop(security_orchestrator)
+    # Build the ingestion pipeline (parse -> profile -> chunk -> embed -> index).
+    # May be None if embedding deps are missing; security checks still run.
+    ingestion_pipeline = build_ingestion_pipeline()
+
+    # Run both stages in one loop: security checks first, then ingestion
+    # (a security pass queues the version as INGESTING for the pipeline).
+    run_worker_loop(security_orchestrator, ingestion_pipeline)
 
     logger.info("Document Service Background Task Stopped")
 

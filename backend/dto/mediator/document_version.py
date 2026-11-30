@@ -1,6 +1,6 @@
 from pydantic import Field, HttpUrl
 from database.models.base_model import Base
-import uuid 
+import uuid
 from enum import Enum
 from typing import Optional
 

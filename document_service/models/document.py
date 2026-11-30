@@ -2,11 +2,13 @@
 
 import uuid
 from enum import Enum
-from datetime import datetime
-from sqlalchemy import Enum as SAEnum, ForeignKey, Text, String, BigInteger, Index
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from datetime import datetime, timezone
+from typing import Optional
+from sqlalchemy import Enum as SAEnum, ForeignKey, Text, String, BigInteger, Index, Integer, DateTime
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from document_service.models.base import Base, AuditMixin
+from pgvector.sqlalchemy import Vector
 
 
 class MediaType(str, Enum):
@@ -103,6 +105,19 @@ class DocumentVersion(Base, AuditMixin):
     quarantine_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(default=0, nullable=False)
 
+    # Ingestion tracking fields
+    ingestion_attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ingestion_worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    ingestion_claimed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_dead_lettered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Extraction provenance + usage metrics: engines used, per-call VLM token
+    # counts, embedding tokens. Populated by the ingestion worker on success.
+    extraction_metrics: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+
     # Relationships disabled - document_service uses separate DB
     # document: Mapped["Document"] = relationship("Document", back_populates="versions")
 
@@ -110,4 +125,11 @@ class DocumentVersion(Base, AuditMixin):
         Index("ix_document_versions_document", "documentId"),
         Index("ix_document_versions_status", "status"),
         Index("ix_document_versions_idempotency", "idempotency_key"),
+        Index(
+            "ix_document_versions_ingestion_claim",
+            "status",
+            "ingestion_next_retry_at",
+            "ingestion_lease_expires_at",
+            postgresql_where=ingested_at.is_(None),
+        ),
     )

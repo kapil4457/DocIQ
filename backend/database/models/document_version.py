@@ -1,8 +1,9 @@
 from enum import Enum
 from typing import Optional
 import uuid
-from sqlalchemy import Enum as SAEnum, ForeignKey, BigInteger, String, Text
-from sqlalchemy.dialects.postgresql import  UUID
+from datetime import datetime
+from sqlalchemy import Enum as SAEnum, ForeignKey, BigInteger, String, Text, DateTime, Index, Integer
+from sqlalchemy.dialects.postgresql import  UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from database.models.base_model import AuditMixin, Base
 
@@ -54,3 +55,27 @@ class DocumentVersion(Base, AuditMixin):
     storage_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     quarantine_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, unique=True, index=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    # Ingestion tracking fields
+    ingestion_attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ingestion_worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    ingestion_claimed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_dead_lettered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Extraction provenance + usage metrics: engines used, per-call VLM token
+    # counts, embedding tokens. Written by the document_service ingestion worker.
+    extraction_metrics: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_document_versions_ingestion_claim",
+            "status",
+            "ingestion_next_retry_at",
+            "ingestion_lease_expires_at",
+            postgresql_where=ingested_at.is_(None),
+        ),
+    )

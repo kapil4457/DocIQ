@@ -11,5 +11,15 @@ wheels/
 
 
 logs/
-global_docs
+global_docs/
 .env
+.env.local
+
+# Local data dumps and scratch files
+*.dump
+*.sqlite3
+*.db
+
+# OS
+.DS_Store
+Thumbs.db

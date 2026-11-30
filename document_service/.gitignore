@@ -56,3 +56,17 @@ dmypy.json
 # IDE specific
 .vscode/settings.json
 .idea/
+
+# Ingestion runtime artifacts (generated on every run - can be large)
+# Per-version derived outputs: page images, canonical JSON, summaries
+derived/
+# Generated test documents and check previews (regenerate via
+# test_assets/make_complex_pdf.py)
+test_assets/*.pdf
+test_assets/*.png
+# HuggingFace model cache if ever placed locally
+hf_cache/
+# SQLite / local dumps
+*.db
+*.sqlite3
+*.dump

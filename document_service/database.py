@@ -5,6 +5,14 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from document_service.config import get_settings
 
+# Import models so they register with Base.metadata before create_all()
+# (DocumentChunkRecord lives in vector_store.models)
+from document_service.models import (  # noqa: F401
+    Document, DocumentVersion, DocumentScope, DocumentVersionStatus, MediaType
+)
+from document_service.vector_store.models import DocumentChunkRecord  # noqa: F401
+from document_service.models.base import Base
+
 settings = get_settings()
 
 # Create engine with connection pooling
@@ -24,15 +32,13 @@ SessionLocal = sessionmaker(
 
 
 def init_db() -> None:
-    """Initialize database - create extensions and verify connection."""
+    # Extensions cannot be declared in models, so this stays here.
+    # Everything else (tables, columns, indexes) is defined on the models
+    # and created by create_all().
     with engine.begin() as conn:
-        # Enable pgvector extension
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    Base.metadata.create_all(bind=engine)
     print("Database initialized successfully")
-    with engine.begin() as conn:
-        conn.execute(text(
-            "ALTER TABLE document_versions ADD COLUMN IF NOT EXISTS retry_count INTEGER DEFAULT 0 NOT NULL"
-        ))
 
 
 def get_db() -> Generator[Session, None, None]:

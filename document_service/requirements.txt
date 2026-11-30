@@ -19,3 +19,8 @@ clamd>=1.0.2             # ClamAV antivirus scanning
 
 # Utilities
 requests>=2.31           # HTTP downloads for R2
+docling==2.151.1
+
+pgvector>=0.4.1,<1.0
+sentence-transformers>=5.1,<6.0
+Pillow>=10.0

@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# ClamAV scan staging volume (temp files from security checks)
+clamav/
+# MinIO local data volume
+minio-data/
+
+# Logs
+*.log
+logs/
+
+# Document service runtime artifacts (see document_service/.gitignore)
+document_service/derived/
+document_service/test_assets/*.pdf
+document_service/test_assets/*.png
