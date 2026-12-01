@@ -14,19 +14,30 @@ export interface AuthUser {
 
 const STORAGE_KEY = "dociq.auth.user";
 
-let user: AuthUser | null = null;
-let hydrated = false;
+interface AuthSnapshot {
+  user: AuthUser | null;
+  /** false until the client store has read localStorage (SSR/hydration pass). */
+  ready: boolean;
+}
+
+// Cached snapshot objects: getSnapshot must return a stable identity until
+// the state actually changes, or React re-renders in a loop.
+const SERVER_SNAPSHOT: AuthSnapshot = { user: null, ready: false };
+let clientSnapshot: AuthSnapshot | null = null;
 const listeners = new Set<() => void>();
 
-function hydrate() {
-  if (hydrated) return;
-  hydrated = true;
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) user = JSON.parse(raw) as AuthUser;
-  } catch {
-    user = null;
+function ensureClientSnapshot(): AuthSnapshot {
+  if (clientSnapshot === null) {
+    let restored: AuthUser | null = null;
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) restored = JSON.parse(raw) as AuthUser;
+    } catch {
+      restored = null;
+    }
+    clientSnapshot = { user: restored, ready: true };
   }
+  return clientSnapshot;
 }
 
 function notify() {
@@ -34,13 +45,11 @@ function notify() {
 }
 
 export function getUser(): AuthUser | null {
-  hydrate();
-  return user;
+  return ensureClientSnapshot().user;
 }
 
 export function setUser(next: AuthUser | null) {
-  user = next;
-  hydrated = true;
+  clientSnapshot = { user: next, ready: true };
   try {
     if (next) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     else window.localStorage.removeItem(STORAGE_KEY);
@@ -51,8 +60,9 @@ export function setUser(next: AuthUser | null) {
 }
 
 export function updateTokens(accessToken: string, refreshToken?: string) {
-  if (!user) return;
-  setUser({ ...user, accessToken, refreshToken: refreshToken ?? user.refreshToken });
+  const current = getUser();
+  if (!current) return;
+  setUser({ ...current, accessToken, refreshToken: refreshToken ?? current.refreshToken });
 }
 
 function subscribe(listener: () => void) {
@@ -60,15 +70,19 @@ function subscribe(listener: () => void) {
   return () => listeners.delete(listener);
 }
 
-export function useAuth() {
-  return useSyncExternalStore(
-    subscribe,
-    () => {
-      hydrate();
-      return user;
-    },
-    () => null
-  );
+/**
+ * Full auth state. `ready` is false during the SSR/hydration pass and flips
+ * to true once localStorage has been read on the client. Guards must wait
+ * for `ready` before treating `user === null` as "logged out", otherwise a
+ * page reload redirects to /login even with a live session.
+ */
+export function useAuthState(): AuthSnapshot {
+  return useSyncExternalStore(subscribe, ensureClientSnapshot, () => SERVER_SNAPSHOT);
+}
+
+/** Convenience: just the user (null during SSR/hydration). */
+export function useAuth(): AuthUser | null {
+  return useAuthState().user;
 }
 
 export function canUploadDocuments(user: AuthUser | null): boolean {

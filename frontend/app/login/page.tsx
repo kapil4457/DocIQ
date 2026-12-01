@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Loader2, MessageSquare } from "lucide-react";
@@ -8,14 +8,20 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { setUser, type AuthUser } from "@/lib/auth";
+import { setUser, useAuthState, type AuthUser } from "@/lib/auth";
 
 export default function LoginPage() {
   const router = useRouter();
+  const { user, ready } = useAuthState();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // Already authenticated (e.g. navigated here after a reload): send back home.
+  useEffect(() => {
+    if (ready && user) router.replace("/");
+  }, [ready, user, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

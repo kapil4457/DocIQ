@@ -14,7 +14,7 @@ import {
   DialogDescription,
   DialogClose,
 } from "@/components/ui/dialog";
-import { useAuth } from "@/lib/auth";
+import { useAuthState } from "@/lib/auth";
 import { apiFetch } from "@/lib/api";
 import { createConversation, listConversations, type ConversationDTO } from "@/lib/chat";
 import { useToastHelpers } from "@/components/ui/toast";
@@ -26,13 +26,14 @@ interface WorkspaceRow {
 
 export default function ChatPage() {
   const router = useRouter();
-  const user = useAuth();
+  const { user, ready } = useAuthState();
   const [conversations, setConversations] = useState<ConversationDTO[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
 
   useEffect(() => {
+    if (!ready) return; // wait for localStorage hydration before guarding
     if (!user) {
       router.replace("/login");
       return;
@@ -46,9 +47,9 @@ export default function ChatPage() {
       .then((res) => setConversations(res.conversations))
       .catch((err) => setError(err instanceof Error ? err.message : "Failed to load conversations"))
       .finally(() => setLoading(false));
-  }, [user, router]);
+  }, [user, ready, router]);
 
-  if (loading || conversations === null) {
+  if (!ready || loading || conversations === null) {
     return (
       <main className="flex flex-1 items-center justify-center">
         <Loader2 className="size-6 animate-spin text-zinc-400" />

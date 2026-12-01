@@ -42,6 +42,9 @@ export function SourcesDialog({
         }, {})
       ).map(([name, pages]) => {
         const sorted = [...pages].sort((a, b) => a - b);
+        // No valid pages at all (e.g. chunk-level sources like CSV tables):
+        // render the row without a page label instead of "page undefined".
+        if (sorted.length === 0) return { name, pages: [] as string[] };
         // Compress consecutive pages into ranges: 1, 3, 4, 5 -> "1, 3-5"
         const parts: string[] = [];
         let rangeStart = sorted[0];

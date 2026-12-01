@@ -13,7 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { useAuth } from "@/lib/auth";
+import { useAuthState } from "@/lib/auth";
 import {
   getMessages,
   listGlobalDocuments,
@@ -43,7 +43,7 @@ export default function ConversationPage({
 function ConversationInner({ params }: { params: Promise<{ conversationId: string }> }) {
   const { conversationId } = use(params);
   const router = useRouter();
-  const user = useAuth();
+  const { user, ready } = useAuthState();
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -61,6 +61,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   } | null>(null);
 
   useEffect(() => {
+    if (!ready) return; // wait for localStorage hydration before guarding
     if (!user) {
       router.replace("/login");
       return;
@@ -86,7 +87,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         setLoadError(err instanceof Error ? err.message : "Failed to load conversation")
       )
       .finally(() => undefined);
-  }, [user, conversationId, router]);
+  }, [user, ready, conversationId, router]);
 
   const scope = conversationScope?.workspaceId ?? null;
 
@@ -276,6 +277,10 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
 
           // assistant answer
           const citations = m.citations?.sources ?? [];
+          // Unique citations = distinct documents across all citations.
+          const uniqueCitations = [
+            ...new Map(citations.map((c) => [c.document_id, c])).values(),
+          ];
           return (
             <div key={m.id} className="space-y-1.5">
               <div className="flex justify-start">
@@ -286,10 +291,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
                       : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50"
                   }`}
                 >
-                  <AnswerText content={m.content} onCitation={(n) => {
-                    const c = citations.find((x) => x.source_no === n);
-                    if (c) setSourcesState({ title: "Source", citations: [c] });
-                  }} />
+                  <p className="whitespace-pre-wrap">{stripCitationMarkers(m.content)}</p>
                   {m.status === "degraded" && (
                     <p className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-700 dark:bg-amber-950/40 dark:text-amber-400">
                       Some sources could not be matched to the answer — showing all sources.
@@ -297,24 +299,24 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
                   )}
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 pl-1">
-                {m.latency_ms !== null && (
-                  <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
-                    {(m.latency_ms / 1000).toFixed(1)}s
-                  </span>
-                )}
-                {m.status === "degraded" && citations.length > 0 && (
+              {uniqueCitations.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pl-1">
+                  {m.latency_ms !== null && (
+                    <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                      {(m.latency_ms / 1000).toFixed(1)}s
+                    </span>
+                  )}
                   <button
                     onClick={() =>
-                      setSourcesState({ title: "Sources", citations })
+                      setSourcesState({ title: "Citations", citations })
                     }
                     className="flex cursor-pointer items-center gap-1 rounded-full border border-zinc-200/80 px-2 py-0.5 text-[10px] text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
                   >
                     <FileText className="size-3" />
-                    View sources
+                    Citations ({uniqueCitations.length})
                   </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           );
         })}
@@ -364,41 +366,9 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   );
 }
 
-/** Renders answer text with clickable [n] citation markers. */
-function AnswerText({
-  content,
-  onCitation,
-}: {
-  content: string;
-  onCitation: (n: number) => void;
-}) {
-  // Matches single [1] and combined [1, 3] citation markers.
-  const parts = content.split(/(\[\s*\d{1,2}(?:\s*,\s*\d{1,2})*\s*\])/g);
-  return (
-    <p className="whitespace-pre-wrap">
-      {parts.map((part, i) => {
-        const group = part.match(/^\[\s*(\d{1,2}(?:\s*,\s*\d{1,2})*)\s*\]$/);
-        if (group) {
-          const numbers = group[1].split(",").map((n) => Number(n.trim()));
-          return (
-            <span key={i}>
-              {numbers.map((n, j) => (
-                <button
-                  key={j}
-                  onClick={() => onCitation(n)}
-                  title={`Show source [${n}]`}
-                  className="mx-0.5 -translate-y-0.5 inline-flex h-3.5 min-w-3.5 cursor-pointer items-center justify-center rounded-full bg-zinc-950/10 px-1 align-super text-[9px] font-semibold text-zinc-700 transition-colors hover:bg-zinc-950 hover:text-zinc-50 dark:bg-zinc-100/20 dark:text-zinc-200 dark:hover:bg-zinc-100 dark:hover:text-zinc-950"
-                >
-                  {n}
-                </button>
-              ))}
-            </span>
-          );
-        }
-        return <span key={i}>{part}</span>;
-      })}
-    </p>
-  );
+/** Strips [1] / [1, 3] citation markers from stored answers (legacy rows). */
+function stripCitationMarkers(content: string): string {
+  return content.replace(/\[\s*\d{1,2}(?:\s*,\s*\d{1,2})*\s*\]/g, "").replace(/\s{2,}/g, " ");
 }
 
 function DocumentFilter({
