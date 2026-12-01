@@ -1,0 +1,144 @@
+"""Chat / RAG controllers."""
+
+import logging
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from database.db_engine import get_db
+from database.models.chat import ChatMessage
+from dto.request.chat import CreateConversationRequest, SendMessageRequest
+from dto.response.chat import (
+    CitationDTO,
+    ConversationDTO,
+    CreateConversationResponse,
+    ListConversationsResponse,
+    ListMessagesResponse,
+    MessageDTO,
+    RetrievedSourceDTO,
+    SendMessageResponse,
+)
+from services import chat_service
+from utils.auth_dependencies import CurrentUser
+
+logger = logging.getLogger("app.controllers.chat")
+
+router = APIRouter(prefix="/chat", tags=["Chat"])
+
+
+def _conversation_dto(conversation) -> ConversationDTO:
+    return ConversationDTO(
+        id=conversation.id,
+        organization_id=conversation.organization_id,
+        workspace_id=conversation.workspace_id,
+        user_id=conversation.user_id,
+        title=conversation.title,
+        created_at=conversation.created_at,
+    )
+
+
+@router.post("/conversations", response_model=CreateConversationResponse)
+def create_conversation(
+    payload: CreateConversationRequest,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    try:
+        conversation = chat_service.create_conversation_handler(db, user, payload)
+        return CreateConversationResponse(
+            conversation=_conversation_dto(conversation),
+            message="Conversation created successfully",
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - mapped by exception_handler if AppError
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.get("/conversations", response_model=ListConversationsResponse)
+def list_conversations(
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    conversations = chat_service.list_conversations_handler(db, user)
+    return ListConversationsResponse(
+        conversations=[_conversation_dto(c) for c in conversations],
+        message="Conversations fetched successfully",
+    )
+
+
+@router.get("/conversations/{conversation_id}/messages", response_model=ListMessagesResponse)
+def get_messages(
+    conversation_id: uuid.UUID,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    try:
+        messages = chat_service.get_messages_handler(db, conversation_id, user)
+    except Exception as exc:
+        _raise_mapped(exc)
+    return ListMessagesResponse(
+        conversation_id=conversation_id,
+        messages=[MessageDTO(**_message_dto(m)) for m in messages],
+        message="Messages fetched successfully",
+    )
+
+
+@router.post("/conversations/{conversation_id}/messages", response_model=SendMessageResponse)
+def send_message(
+    conversation_id: uuid.UUID,
+    payload: SendMessageRequest,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    try:
+        result = chat_service.send_message_handler(
+            db, conversation_id, user, payload.query, payload.documentIds
+        )
+    except Exception as exc:
+        _raise_mapped(exc)
+
+    assistant = result["assistant"]
+    return SendMessageResponse(
+        conversation_id=result["conversation_id"],
+        user_message_id=result["user_message_id"],
+        answer=MessageDTO(**_message_dto(assistant)),
+        citations=[CitationDTO(**c) for c in result["citations"]],
+        retrieved=[RetrievedSourceDTO(**r) for r in result["retrieved"]],
+        message="Answer generated successfully",
+    )
+
+
+def _message_dto(message: ChatMessage) -> dict:
+    return {
+        "id": message.id,
+        "role": message.role.value if hasattr(message.role, "value") else message.role,
+        "category": message.category.value if hasattr(message.category, "value") else message.category,
+        "content": message.content,
+        "citations": message.citations,
+        "metadata": message.metadata_json,
+        "intent": message.intent,
+        "prompt_tokens": message.prompt_tokens,
+        "completion_tokens": message.completion_tokens,
+        "latency_ms": message.latency_ms,
+        "model": message.model,
+        "provider": message.provider,
+        "status": message.status,
+        "created_at": message.created_at,
+    }
+
+
+def _raise_mapped(exc: Exception):
+    """Map service-layer AppError subclasses to HTTP errors."""
+    from utils.exception_handler import NotFoundError, ForbiddenError, AppError
+
+    if isinstance(exc, NotFoundError):
+        raise HTTPException(status_code=404, detail=exc.detail)
+    if isinstance(exc, ForbiddenError):
+        raise HTTPException(status_code=403, detail=exc.detail)
+    if isinstance(exc, AppError):
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    logger.exception("Unhandled chat error")
+    raise HTTPException(status_code=500, detail=str(exc))

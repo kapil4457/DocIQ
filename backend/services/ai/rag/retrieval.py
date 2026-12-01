@@ -1,0 +1,153 @@
+"""Retrieval service: latest-version resolution + tenant-scoped vector search.
+
+Two invariants enforced here:
+1. LATEST VERSIONS ONLY — chunks are searched only across the newest
+   `available` version of each document. Stale uploads mid-security/ingestion
+   are unreachable.
+2. TENANT SCOPING — organization filter is unconditional; a workspace
+   conversation sees that workspace's documents PLUS org-global documents
+   (workspace_id IS NULL). Cross-org leakage is impossible by construction.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from dataclasses import dataclass, field
+
+from sqlalchemy import text
+
+logger = logging.getLogger("app.ai.rag.retrieval")
+
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    chunk_id: str
+    document_id: str
+    version_id: str
+    document_name: str
+    content: str
+    distance: float
+    pages: list[int]
+    source_engine: str | None = None
+
+    def to_citation(self, source_no: int) -> dict:
+        return {
+            "source_no": source_no,
+            "document_id": self.document_id,
+            "document_name": self.document_name,
+            "version_id": self.version_id,
+            "pages": self.pages,
+            "chunk_ids": [self.chunk_id],
+            "source_engine": self.source_engine,
+        }
+
+    def to_source_block(self, source_no: int) -> str:
+        pages = f" (pages {', '.join(str(p) for p in self.pages)})" if self.pages else ""
+        return f"[{source_no}] {self.document_name}{pages}:\n{self.content}"
+
+
+@dataclass
+class RetrievalResult:
+    chunks: list[RetrievedChunk] = field(default_factory=list)
+
+    @property
+    def empty(self) -> bool:
+        return not self.chunks
+
+
+class RetrievalService:
+    def __init__(self, db_session_factory) -> None:
+        """db_session_factory: callable returning a SQLAlchemy session (context-managed by caller)."""
+        self.db_session_factory = db_session_factory
+
+    def resolve_latest_available_versions(self, organization_id: uuid.UUID) -> dict[str, str]:
+        """document_id -> latest version_id with status='available'."""
+        with self.db_session_factory() as db:
+            rows = db.execute(text("""
+                SELECT DISTINCT ON (dv."documentId")
+                       dv."documentId" AS document_id,
+                       dv."versionId" AS version_id
+                FROM document_versions dv
+                WHERE dv."documentId" IN (
+                    SELECT d.id FROM documents d
+                    WHERE d."organizationId" = :org_id
+                )
+                  AND dv.status = 'available'
+                ORDER BY dv."documentId", dv."createdAt" DESC
+            """), {"org_id": str(organization_id)}).all()
+        return {str(row.document_id): str(row.version_id) for row in rows}
+
+    def search(
+        self,
+        *,
+        query_embedding: list[float],
+        organization_id: uuid.UUID,
+        workspace_id: uuid.UUID | None,
+        top_k: int,
+        max_per_doc: int,
+        max_distance: float,
+        document_ids: list[uuid.UUID] | None = None,
+    ) -> RetrievalResult:
+        """Vector search scoped to latest available versions of eligible documents."""
+        latest = self.resolve_latest_available_versions(organization_id)
+        if document_ids is not None:
+            latest = {k: v for k, v in latest.items() if k in {str(d) for d in document_ids}}
+        if not latest:
+            return RetrievalResult()
+
+        top_k = max(1, min(int(top_k), 50))
+        max_per_doc = max(1, int(max_per_doc))
+        vector_literal = "[" + ",".join(f"{v:.7f}" for v in query_embedding) + "]"
+
+        with self.db_session_factory() as db:
+            rows = db.execute(text("""
+                WITH scoped AS (
+                    SELECT c.chunk_id, c.document_id, c.version_id, c.content,
+                           c.metadata_json, c.source_engine,
+                           d.document_name,
+                           c.embedding <=> CAST(:query_vec AS vector) AS distance,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY c.document_id
+                               ORDER BY c.embedding <=> CAST(:query_vec AS vector)
+                           ) AS doc_rank
+                    FROM document_chunks c
+                    JOIN documents d ON d.id = c.document_id
+                    WHERE c.organization_id = :org_id
+                      AND (c.workspace_id = :ws_id OR c.workspace_id IS NULL)
+                      AND c.version_id = ANY(:version_ids)
+                )
+                SELECT chunk_id, document_id, version_id, content, metadata_json,
+                       source_engine, document_name, distance
+                FROM scoped
+                WHERE distance <= :max_distance AND doc_rank <= :per_doc
+                ORDER BY distance ASC
+                LIMIT :top_k
+            """), {
+                "query_vec": vector_literal,
+                "org_id": str(organization_id),
+                "ws_id": str(workspace_id) if workspace_id else None,
+                "version_ids": list(latest.values()),
+                "max_distance": max_distance,
+                "per_doc": max_per_doc,
+                "top_k": top_k,
+            }).mappings().all()
+
+        chunks: list[RetrievedChunk] = []
+        for row in rows:
+            metadata = row["metadata_json"] or {}
+            chunks.append(RetrievedChunk(
+                chunk_id=str(row["chunk_id"]),
+                document_id=str(row["document_id"]),
+                version_id=str(row["version_id"]),
+                document_name=str(row["document_name"] or "unknown"),
+                content=row["content"],
+                distance=float(row["distance"]),
+                pages=[int(p) for p in metadata.get("source_pages", []) if isinstance(p, (int, str))],
+                source_engine=row["source_engine"],
+            ))
+        logger.info(
+            "Retrieval: org=%s workspace=%s top_k=%d → %d chunks (eligible docs: %d)",
+            organization_id, workspace_id, top_k, len(chunks), len(latest),
+        )
+        return RetrievalResult(chunks=chunks)

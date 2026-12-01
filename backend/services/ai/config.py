@@ -1,0 +1,92 @@
+"""AI gateway / RAG configuration, read from environment.
+
+All knobs are env-driven so the deployment can switch providers (Nebius,
+future gateways; Jev vs LLM classifier) without code changes.
+"""
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class AIConfig:
+    # --- Generation gateway ---
+    gateway_provider: str = os.getenv("AI_GATEWAY_PROVIDER", "nebius")
+    nebius_api_key: str = os.getenv("NEBIUS_API_KEY", "")
+    nebius_base_url: str = os.getenv("NEBIUS_BASE_URL", "https://api.studio.nebius.ai/v1")
+    response_model: str = os.getenv(
+        "RAG_RESPONSE_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    )
+    generation_timeout: float = _env_float("RAG_GENERATION_TIMEOUT", 120.0)
+    max_output_tokens: int = _env_int("RAG_MAX_OUTPUT_TOKENS", 2000)
+    temperature: float = _env_float("RAG_TEMPERATURE", 0.2)
+
+    # --- Query embedding (must match the chunk table's model + dimension) ---
+    embedding_model: str = os.getenv("RAG_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B")
+    embedding_dimensions: int = _env_int("RAG_EMBEDDING_DIMENSIONS", 4096)
+    embedding_timeout: float = _env_float("RAG_EMBEDDING_TIMEOUT", 60.0)
+
+    # --- Retrieval guardrails ---
+    top_k: int = _env_int("RAG_TOP_K", 10)
+    max_per_doc: int = _env_int("RAG_MAX_PER_DOC", 4)
+    # Max cosine distance for a chunk to be considered relevant (pgvector <=>)
+    max_distance: float = _env_float("RAG_MAX_DISTANCE", 0.85)
+
+    # --- Token budgeting (chars/4 heuristic; see tokens.py) ---
+    max_prompt_tokens: int = _env_int("RAG_MAX_PROMPT_TOKENS", 24000)
+    history_share: float = _env_float("RAG_HISTORY_SHARE", 0.20)
+    prompt_overhead_tokens: int = _env_int("RAG_PROMPT_OVERHEAD_TOKENS", 400)
+    history_recent_turns: int = _env_int("RAG_HISTORY_RECENT_TURNS", 6)
+
+    # --- Intent classification ---
+    # "jev" → TypeSafe Jev System-One classifier; "llm" → generation gateway;
+    # anything else → skip classification (default intent document_qa).
+    intent_classifier: str = os.getenv("INTENT_CLASSIFIER", "jev")
+    intent_confidence_floor: float = _env_float("RAG_INTENT_CONFIDENCE_FLOOR", 0.6)
+    intent_timeout: float = _env_float("RAG_INTENT_TIMEOUT", 8.0)
+    typesafe_api_key: str = os.getenv("TYPESAFE_API_KEY", "")
+    typesafe_base_url: str = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai/v1")
+    typesafe_model: str = os.getenv("TYPESAFE_MODEL", "jev-latest")
+
+    # --- Multi-intent decomposition (compound queries) ---
+    # When Jev flags a query as compound, an LLM splits it into up to N
+    # self-contained sub-queries, each executed through its own flow.
+    max_sub_queries: int = _env_int("RAG_MAX_SUB_QUERIES", 3)
+
+    # --- Input guardrails ---
+    max_query_chars: int = _env_int("RAG_MAX_QUERY_CHARS", 2000)
+    max_history_turns_fetch: int = _env_int("RAG_HISTORY_MAX_TURNS", 30)
+
+    def validate(self) -> None:
+        """Fail fast on incoherent config (mirrors document_service philosophy)."""
+        if self.max_output_tokens < 256:
+            raise ValueError("RAG_MAX_OUTPUT_TOKENS must be >= 256")
+        if self.max_prompt_tokens < self.max_output_tokens + 2000:
+            raise ValueError("RAG_MAX_PROMPT_TOKENS too small for output reserve; raise it")
+        if not (0.0 < self.history_share < 0.5):
+            raise ValueError("RAG_HISTORY_SHARE must be in (0, 0.5)")
+        if self.embedding_dimensions <= 0:
+            raise ValueError("RAG_EMBEDDING_DIMENSIONS must be positive")
+        if self.max_sub_queries < 1:
+            raise ValueError("RAG_MAX_SUB_QUERIES must be >= 1")
+
+
+@lru_cache
+def get_ai_config() -> AIConfig:
+    """Cached AI config accessor."""
+    return AIConfig()

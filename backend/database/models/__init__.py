@@ -4,6 +4,7 @@ from database.models.document_chunk import DocumentChunk, ChunkType
 from database.models.organization import Organization
 from database.models.user import User
 from database.models.workspace import Workspace, WorkspaceMember
+from database.models.chat import ChatConversation, ChatMessage, MessageRole, MessageCategory
 
 __all__ = [
     "Document",
@@ -17,4 +18,8 @@ __all__ = [
     "User",
     "Workspace",
     "WorkspaceMember",
+    "ChatConversation",
+    "ChatMessage",
+    "MessageRole",
+    "MessageCategory",
 ]

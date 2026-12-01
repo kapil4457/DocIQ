@@ -1,0 +1,152 @@
+"""Nebius Token Factory gateway (OpenAI-compatible chat + embeddings)."""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+import requests
+
+from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
+
+logger = logging.getLogger("app.ai.gateways.nebius")
+
+RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 2.0
+
+
+class NebiusGateway(BaseGateway):
+    provider_name = "nebius"
+
+    def __init__(self, api_key: str, base_url: str) -> None:
+        base_url = (base_url or "").rstrip("/")
+        if not api_key:
+            raise GatewayError("NEBIUS_API_KEY is required for the Nebius gateway")
+        self.base_url = base_url
+        self._session = requests.Session()
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+    # -- generation ---------------------------------------------------------
+
+    def complete(
+        self,
+        *,
+        system: str,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+        timeout: float,
+        model: str,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> GenerationResult:
+        payload: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "system", "content": system}, *messages],
+        }
+        if tools:
+            payload["tools"] = tools
+
+        started = time.perf_counter()
+        last_error: Exception | None = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = self._session.post(
+                    f"{self.base_url}/chat/completions",
+                    json=payload,
+                    headers=self._headers,
+                    timeout=timeout,
+                )
+                if response.status_code == 200:
+                    body = response.json()
+                    return self._parse(body, elapsed_ms=int((time.perf_counter() - started) * 1000))
+                if response.status_code in RETRYABLE_STATUS:
+                    last_error = GatewayError(f"HTTP {response.status_code}: {response.text[:300]}")
+                else:
+                    raise GatewayError(f"HTTP {response.status_code}: {response.text[:300]}")
+            except requests.RequestException as exc:
+                last_error = exc
+
+            if attempt < MAX_ATTEMPTS:
+                delay = RETRY_BACKOFF_SECONDS * attempt
+                logger.warning(
+                    "Nebius generation attempt %d/%d failed (%s); retrying in %.1fs",
+                    attempt, MAX_ATTEMPTS, last_error, delay,
+                )
+                time.sleep(delay)
+
+        raise GatewayError(
+            f"Generation failed after {MAX_ATTEMPTS} attempts: {last_error}"
+        ) from last_error
+
+    # -- embeddings ----------------------------------------------------------
+
+    def embed_query(self, text: str, model: str, timeout: float, dimensions: int | None = None) -> list[float]:
+        """Embed one query text. Dimension must match the document_chunks column."""
+        payload: dict[str, Any] = {"model": model, "input": [text]}
+        if dimensions:
+            payload["dimensions"] = dimensions
+        last_error: Exception | None = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = self._session.post(
+                    f"{self.base_url}/embeddings",
+                    json=payload,
+                    headers=self._headers,
+                    timeout=timeout,
+                )
+                if response.status_code == 200:
+                    data = response.json().get("data") or []
+                    vector = data[0]["embedding"] if data else None
+                    if not vector:
+                        raise GatewayError("Embedding API returned no vector")
+                    if dimensions and len(vector) != dimensions:
+                        raise GatewayError(
+                            f"Embedding dimension mismatch: API returned {len(vector)}, "
+                            f"expected {dimensions}"
+                        )
+                    return [float(v) for v in vector]
+                if response.status_code in RETRYABLE_STATUS:
+                    last_error = GatewayError(f"HTTP {response.status_code}: {response.text[:300]}")
+                else:
+                    raise GatewayError(f"HTTP {response.status_code}: {response.text[:300]}")
+            except requests.RequestException as exc:
+                last_error = exc
+
+            if attempt < MAX_ATTEMPTS:
+                delay = RETRY_BACKOFF_SECONDS * attempt
+                logger.warning(
+                    "Nebius embedding attempt %d/%d failed (%s); retrying in %.1fs",
+                    attempt, MAX_ATTEMPTS, last_error, delay,
+                )
+                time.sleep(delay)
+
+        raise GatewayError(f"Embedding failed after {MAX_ATTEMPTS} attempts: {last_error}") from last_error
+
+    # -- helpers ---------------------------------------------------------------
+
+    def _parse(self, body: dict[str, Any], elapsed_ms: int) -> GenerationResult:
+        try:
+            choice = body["choices"][0]
+            message = choice["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise GatewayError(f"Unexpected generation response shape: {str(body)[:300]}") from exc
+
+        usage = body.get("usage") or {}
+        tool_calls = message.get("tool_calls")
+        return GenerationResult(
+            text=(message.get("content") or "").strip(),
+            model=body.get("model", ""),
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            total_tokens=usage.get("total_tokens"),
+            provider=self.provider_name,
+            tool_calls=tool_calls,
+            raw={"finish_reason": choice.get("finish_reason"), "latency_ms": elapsed_ms},
+        )

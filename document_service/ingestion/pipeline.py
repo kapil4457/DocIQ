@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,6 @@ from document_service.intelligence.classification.page_classifier import (
 )
 from document_service.intelligence.extraction.docling_parser import DoclingParser
 from document_service.intelligence.extraction.image_processor import ImageProcessor, ImageProcessingResult
-from document_service.intelligence.extraction.text_parser import TextParser
 from document_service.intelligence.routing.extraction_router import ExtractionRoutingResult
 from document_service.intelligence.profiling.document_profiler import DocumentProfiler
 from document_service.intelligence.profiling.pdf_profiler import PDFProfiler
@@ -549,8 +548,12 @@ class IngestionPipeline:
         del calls[start:]
         return drained
 
-    def _fallback_provenance(self, output: Any) -> dict[str, Any]:
-        """Provenance for one fallback output: engine + the VLM model if used."""
+    def _fallback_provenance(self) -> dict[str, Any]:
+        """Provenance for fallback outputs: engine + the VLM model.
+
+        Currently uniform across all fallback kinds (same VLM provider). When
+        per-kind fallback providers land, parameterize this by output kind.
+        """
         provenance: dict[str, Any] = {"engine": "nebius_vlm"}
         provider = getattr(self.router, "ocr_processor", None)
         vision_provider = getattr(provider, "__self__", None)
@@ -648,7 +651,7 @@ class IngestionPipeline:
                     **output.metadata,
                     "source_asset": output.source_asset,
                     "fallback_generated": True,
-                    "extraction": self._fallback_provenance(output),
+                    "extraction": self._fallback_provenance(),
                 },
             ))
             # Re-number every element by page-aware reading order so the

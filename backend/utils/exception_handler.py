@@ -33,6 +33,11 @@ class ConflictError(AppError):
     default_detail = "Resource state conflict"
 
 
+class BadRequestError(AppError):
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "Invalid request"
+
+
 class ObjectStorageError(AppError):
     status_code = status.HTTP_502_BAD_GATEWAY
     default_detail = "Failed to initialize file upload"

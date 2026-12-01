@@ -6,6 +6,7 @@ from controllers.organization_controller import router as organization_router
 from controllers.user_controller import router as user_router
 from controllers.workspace_controller import router as workspace_router
 from controllers.document_controller import router as document_router
+from controllers.chat_controller import router as chat_router
 from utils.logger import setup_logging
 from utils.exception_handler import global_exception_handler, AppError
 from utils.object_storage import ensure_bucket
@@ -49,3 +50,4 @@ app.include_router(organization_router)
 app.include_router(user_router)
 app.include_router(workspace_router)
 app.include_router(document_router)
+app.include_router(chat_router)

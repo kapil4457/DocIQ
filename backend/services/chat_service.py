@@ -1,0 +1,158 @@
+"""Chat service handlers — conversation CRUD + RAG turn orchestration.
+
+Authorization model:
+- Conversations are per-user: only the owner can read/write their threads.
+- Retrieval scope comes from the conversation's organization/workspace, so a
+  conversation can never see another tenant's documents.
+"""
+
+import logging
+import uuid
+
+from sqlalchemy.orm import Session
+
+from database.models.chat import ChatConversation, ChatMessage, MessageCategory, MessageRole
+from database.models.document import Document
+from services.ai.config import get_ai_config
+from services.ai.rag.orchestrator import RagOrchestrator
+from utils.exception_handler import NotFoundError, ForbiddenError, BadRequestError
+
+logger = logging.getLogger("app.services.chat")
+
+_config = get_ai_config()
+
+
+def _validate_scope(db: Session, *, organization_id, workspace_id) -> None:
+    """Guardrail: workspace must exist and belong to the caller's organization."""
+    if workspace_id is None:
+        return
+    from database.models.workspace import Workspace
+
+    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    if ws is None or str(ws.organizationId) != str(organization_id):
+        raise NotFoundError("Workspace not found in your organization")
+
+
+def create_conversation_handler(db: Session, user, payload) -> ChatConversation:
+    _validate_scope(
+        db, organization_id=user.organizationId, workspace_id=payload.workspaceId
+    )
+    conversation = ChatConversation(
+        organization_id=user.organizationId,
+        workspace_id=payload.workspaceId,
+        user_id=user.id,
+        title=payload.title or "New conversation",
+    )
+    db.add(conversation)
+    db.commit()
+    db.refresh(conversation)
+    return conversation
+
+
+def list_conversations_handler(db: Session, user) -> list[ChatConversation]:
+    return (
+        db.query(ChatConversation)
+        .filter(ChatConversation.user_id == user.id, ChatConversation.is_archived == False)  # noqa: E712
+        .order_by(ChatConversation.created_at.desc())
+        .limit(100)
+        .all()
+    )
+
+
+def _get_owned_conversation(db: Session, conversation_id: uuid.UUID, user) -> ChatConversation:
+    conversation = db.query(ChatConversation).filter(
+        ChatConversation.id == conversation_id
+    ).first()
+    if conversation is None:
+        raise NotFoundError("Conversation not found")
+    if str(conversation.user_id) != str(user.id):
+        raise ForbiddenError("You do not have access to this conversation")
+    return conversation
+
+
+def get_messages_handler(db: Session, conversation_id: uuid.UUID, user) -> list[ChatMessage]:
+    conversation = _get_owned_conversation(db, conversation_id, user)
+    return (
+        db.query(ChatMessage)
+        .filter(ChatMessage.conversation_id == conversation.id)
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .limit(200)
+        .all()
+    )
+
+
+def send_message_handler(
+    db: Session,
+    conversation_id: uuid.UUID,
+    user,
+    query: str,
+    document_ids: list[uuid.UUID] | None,
+) -> dict:
+    """One RAG turn. Guardrails: query length, ownership, document scope."""
+    conversation = _get_owned_conversation(db, conversation_id, user)
+
+    query = (query or "").strip()
+    if not query:
+        raise BadRequestError("Query cannot be empty")
+    if len(query) > _config.max_query_chars:
+        raise BadRequestError(
+            f"Query too long (max {_config.max_query_chars} characters)"
+        )
+
+    # Optional document restriction must reference documents in this org.
+    if document_ids:
+        found = db.query(Document.id).filter(
+            Document.id.in_(document_ids),
+            Document.organizationId == user.organizationId,
+        ).count()
+        if found != len(set(document_ids)):
+            raise ForbiddenError("One or more documents are outside your organization")
+
+    orchestrator = RagOrchestrator(_config, db_session_factory=lambda: SessionLocal())
+    assistant = orchestrator.answer_query(
+        db,
+        conversation=conversation,
+        query=query,
+        document_ids=document_ids,
+    )
+
+    citations = (assistant.citations or {}).get("sources", [])
+    retrieved = []
+    retrieval_row = (
+        db.query(ChatMessage)
+        .filter(
+            ChatMessage.conversation_id == conversation.id,
+            ChatMessage.category == MessageCategory.RETRIEVAL,
+        )
+        .order_by(ChatMessage.created_at.desc())
+        .first()
+    )
+    if retrieval_row and retrieval_row.metadata_json:
+        retrieved = retrieval_row.metadata_json.get("sources", [])
+
+    return {
+        "conversation_id": conversation.id,
+        "user_message_id": _last_user_message_id(db, conversation.id),
+        "assistant": assistant,
+        "citations": citations,
+        "retrieved": retrieved,
+    }
+
+
+def _last_user_message_id(db: Session, conversation_id: uuid.UUID) -> uuid.UUID:
+    row = (
+        db.query(ChatMessage.id)
+        .filter(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.role == MessageRole.USER,
+        )
+        .order_by(ChatMessage.created_at.desc())
+        .first()
+    )
+    return row[0] if row else None
+
+
+# Late import to avoid circulars with db_engine in tests
+def SessionLocal():
+    from database.db_engine import SessionLocal as SL
+    return SL()
