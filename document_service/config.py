@@ -31,6 +31,14 @@ class Settings(BaseSettings):
     max_file_size: int = int(os.getenv("MAX_FILE_SIZE", str(50 * 1024 * 1024)))  # 50MB
     max_processing_size: int = int(os.getenv("MAX_PROCESSING_SIZE", str(50 * 1024 * 1024)))
 
+    # Chunking guardrails: chunks shorter than this are never embedded or
+    # indexed. Ultra-short chunks (figure placeholder captions like
+    # "Figure: X reference asset.", table-header fragments, page refs) embed
+    # near-identically to each other and cluster at ~0.49 cosine distance to
+    # EVERY query — they otherwise crowd real content out of the backend's
+    # top-k. Keep this value in sync with the backend's RAG_MIN_CHUNK_CHARS.
+    min_chunk_chars: int = int(os.getenv("MIN_CHUNK_CHARS", "80"))
+
     # ClamAV
     clamav_host: str = os.getenv("CLAMAV_HOST", "127.0.0.1")
     clamav_port: int = int(os.getenv("CLAMAV_PORT", "3310"))

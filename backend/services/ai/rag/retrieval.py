@@ -88,8 +88,13 @@ class RetrievalService:
         max_per_doc: int,
         max_distance: float,
         document_ids: list[uuid.UUID] | None = None,
+        min_chunk_chars: int = 0,
     ) -> RetrievalResult:
-        """Vector search scoped to latest available versions of eligible documents."""
+        """Vector search scoped to latest available versions of eligible documents.
+
+        min_chunk_chars: noise floor — chunks shorter than this are excluded
+        (figure placeholder captions, table-header fragments, page refs embed
+        near-identically and otherwise crowd out real content)."""
         latest = self.resolve_latest_available_versions(organization_id)
         if document_ids is not None:
             latest = {k: v for k, v in latest.items() if k in {str(d) for d in document_ids}}
@@ -121,6 +126,7 @@ class RetrievalService:
                        source_engine, document_name, distance
                 FROM scoped
                 WHERE distance <= :max_distance AND doc_rank <= :per_doc
+                      AND length(content) >= :min_chars
                 ORDER BY distance ASC
                 LIMIT :top_k
             """), {
@@ -131,6 +137,7 @@ class RetrievalService:
                 "max_distance": max_distance,
                 "per_doc": max_per_doc,
                 "top_k": top_k,
+                "min_chars": max(0, int(min_chunk_chars)),
             }).mappings().all()
 
         chunks: list[RetrievedChunk] = []

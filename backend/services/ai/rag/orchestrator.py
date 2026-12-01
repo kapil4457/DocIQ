@@ -338,7 +338,8 @@ class RagOrchestrator:
                 dimensions=config.embedding_dimensions,
             )
 
-            # 6. Retrieve: latest available versions, tenant-scoped.
+            # 6. Retrieve: latest available versions, tenant-scoped,
+            # noise-floor guarded (short placeholder chunks excluded).
             retrieval = self.retrieval.search(
                 query_embedding=query_embedding,
                 organization_id=conversation.organization_id,
@@ -347,6 +348,7 @@ class RagOrchestrator:
                 max_per_doc=config.max_per_doc,
                 max_distance=config.max_distance,
                 document_ids=document_ids,
+                min_chunk_chars=config.min_chunk_chars,
             )
 
             # 7. Empty retrieval → graceful no-context answer. A RETRIEVAL
@@ -761,6 +763,7 @@ class RagOrchestrator:
                     max_per_doc=config.max_per_doc,
                     max_distance=config.max_distance,
                     document_ids=document_ids,
+                    min_chunk_chars=config.min_chunk_chars,
                 )
             except GatewayError as exc:
                 logger.warning("Sub-retrieval failed for %r (%s)", sub.sub_query, exc)

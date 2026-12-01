@@ -70,6 +70,12 @@ class AIConfig:
     max_per_doc: int = _env_int("RAG_MAX_PER_DOC", 4)
     # Max cosine distance for a chunk to be considered relevant (pgvector <=>)
     max_distance: float = _env_float("RAG_MAX_DISTANCE", 0.85)
+    # Chunks shorter than this are excluded from retrieval. Ultra-short chunks
+    # (figure placeholder captions like "Figure: X reference asset.", table
+    # header fragments, page refs) embed near-identically to each other and
+    # cluster at ~0.49 distance to EVERY query, crowding real content out of
+    # the top-k. Real answer-bearing content is never this short.
+    min_chunk_chars: int = _env_int("RAG_MIN_CHUNK_CHARS", 80)
 
     # --- Token budgeting (chars/4 heuristic; see tokens.py) ---
     max_prompt_tokens: int = _env_int("RAG_MAX_PROMPT_TOKENS", 24000)

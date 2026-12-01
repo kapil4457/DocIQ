@@ -261,6 +261,23 @@ class IngestionPipeline:
 
         chunks = self.structural_chunker.chunk_document(canonical)
         chunks.extend(self.tabular_chunker.chunk_document(canonical))
+        # Noise floor: never embed or index ultra-short chunks. Chunks that
+        # short cannot carry an answer, and near-identical short fragments
+        # (figure placeholder captions, header rows) embed almost identically
+        # to each other, so they rank above real content for every query.
+        from document_service.config import get_settings
+        min_chunk_chars = max(0, int(get_settings().min_chunk_chars))
+        dropped_short = 0
+        if min_chunk_chars > 0:
+            kept = [c for c in chunks if len(c.text) >= min_chunk_chars]
+            dropped_short = len(chunks) - len(kept)
+            if dropped_short:
+                logger.info(
+                    "Dropped %d chunk(s) shorter than %d chars for %s",
+                    dropped_short, min_chunk_chars, canonical.file_name,
+                )
+            chunks = kept
+            extraction_metrics["chunks_dropped_below_min_chars"] = dropped_short
         # Per-chunk provenance: which engine produced each chunk's text.
         # Fallback chunks carry their engine in metadata (set by
         # _merge_fallback_content); everything else came from the primary parser.

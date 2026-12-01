@@ -787,6 +787,7 @@ class AgenticRagService:
                 max_per_doc=config.max_per_doc,
                 max_distance=config.max_distance,
                 document_ids=doc_uuids,
+                min_chunk_chars=config.min_chunk_chars,
             )
             error = None
         except GatewayError as exc:
