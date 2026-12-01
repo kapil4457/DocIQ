@@ -129,9 +129,14 @@ class ExtractionRouter:
                         asset_by_page[page_no] = root / asset.relative_path
 
         # Office/HTML documents may contain standalone figures without a
-        # stable PDF-style page image. Route their picture assets individually.
+        # stable PDF-style page image. Route their picture assets individually,
+        # capped: a DOCX with dozens of decorative images must not trigger
+        # dozens of external VLM calls (cost + sending business imagery to a
+        # third-party API). Overflow becomes manual-review pending actions.
+        MAX_PICTURE_VISION_CALLS = 10
         page_based = path.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
         if not page_based and image_result is not None:
+            vision_calls_made = 0
             for asset in image_result.assets:
                 if asset.asset_type != "picture":
                     continue
@@ -146,8 +151,19 @@ class ExtractionRouter:
                         "image_path": str(image_path),
                     })
                     continue
+                if vision_calls_made >= MAX_PICTURE_VISION_CALLS:
+                    result.pending_actions.append({
+                        "page_no": page_no,
+                        "asset_id": asset.asset_id,
+                        "action": "vision_review",
+                        "status": "call_budget_exhausted",
+                        "image_path": str(image_path),
+                        "reasons": [f"Picture vision-call budget ({MAX_PICTURE_VISION_CALLS}) exhausted; queued for manual review."],
+                    })
+                    continue
                 try:
                     description = self.vision_processor(image_path)
+                    vision_calls_made += 1
                     if description and description.strip():
                         result.fallback_outputs.append(FallbackOutput(
                             page_no=page_no,
@@ -157,6 +173,7 @@ class ExtractionRouter:
                             metadata={"fallback_processor": "vision_review", "asset_id": asset.asset_id},
                         ))
                 except Exception as exc:
+                    vision_calls_made += 1
                     logger.exception("Picture visual processing failed for %s", asset.asset_id)
                     result.warnings.append(f"Picture {asset.asset_id}: vision processing failed: {exc}")
 

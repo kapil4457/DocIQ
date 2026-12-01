@@ -12,7 +12,7 @@ import os
 import socket
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 
 from document_service.config import get_settings
@@ -57,20 +57,65 @@ def get_db_session():
 
 
 def fetch_pending_versions(limit: int = 10) -> list:
-    """Fetch document versions queued for security checks, oldest first.
+    """Atomically claim document versions queued for security checks, oldest first.
 
     UPLOADED is the canonical queue state (fresh uploads AND retries -
-    retries are distinguished by retry_count > 0).
-    SECURITY_PENDING is only ever found on crash recovery: it means a worker
-    marked a version as claimed but died before finishing. Re-picking it is
-    safe (checks are idempotent).
+    retries are distinguished by retry_count > 0). SECURITY_PENDING only ever
+    appears as a crash-recovery leftover.
+
+    Claiming is atomic: FOR UPDATE SKIP LOCKED + status flip to
+    SECURITY_RUNNING in the same transaction. Two workers can never claim the
+    same version, and a claimed version is recoverable because the claim
+    itself is the state change (no separate "mark running" step to crash on).
     """
+    from sqlalchemy import text
+
+    from document_service.database import engine
+
+    with engine.begin() as connection:
+        # Crash recovery first: a worker that died mid-check leaves rows in
+        # security_running with a stale lease; requeue them for re-claiming.
+        connection.execute(text("""
+            UPDATE document_versions
+            SET status = 'security_pending'::document_version_status,
+                "modifiedAt" = :now
+            WHERE status = 'security_running'::document_version_status
+              AND security_lease_expires_at IS NOT NULL
+              AND security_lease_expires_at <= :now
+        """), {"now": datetime.now(timezone.utc)})
+
+        rows = connection.execute(text("""
+            WITH candidates AS (
+                SELECT dv."versionId"
+                FROM document_versions AS dv
+                WHERE dv.status IN ('uploaded', 'security_pending')
+                ORDER BY dv."createdAt" ASC, dv."versionId" ASC
+                LIMIT :batch_size
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE document_versions AS dv
+            SET status = 'security_running'::document_version_status,
+                security_claimed_at = :now,
+                security_lease_expires_at = :lease_expires,
+                "modifiedAt" = :now
+            FROM candidates
+            WHERE dv."versionId" = candidates."versionId"
+            RETURNING dv."versionId"
+        """), {
+            "batch_size": limit,
+            "now": datetime.now(timezone.utc),
+            "lease_expires": datetime.now(timezone.utc) + timedelta(seconds=900),
+        }).fetchall()
+
+    if not rows:
+        return []
+    claimed_ids = [row[0] for row in rows]
+
+    # Load the claimed versions through the ORM (detached, like before).
     with get_db_session() as db:
         versions = db.query(DocumentVersion).filter(
-            DocumentVersion.status.in_([DocumentVersionStatus.UPLOADED, DocumentVersionStatus.SECURITY_PENDING])
-        ).order_by(DocumentVersion.createdAt.asc()).limit(limit).all()
-
-        # Detach from session
+            DocumentVersion.versionId.in_(claimed_ids)
+        ).order_by(DocumentVersion.createdAt.asc()).all()
         for v in versions:
             db.expunge(v)
         return versions
@@ -274,15 +319,12 @@ def run_security_checks_on_version(version, security_orchestrator: DocumentSecur
 
 
 def process_version(version, security_orchestrator: DocumentSecurityOrchestrator) -> bool:
-    """Process a single document version through security checks."""
-    logger.info(f"Processing version {version.versionId} (document: {version.documentId})")
+    """Process a single document version through security checks.
 
-    # Claim: SECURITY_RUNNING means "a worker is actively checking this".
-    # (UPLOADED is the queue state; SECURITY_PENDING only ever appears as a
-    # crash-recovery leftover, and claiming it works the same way.)
-    if not update_version_status(version.versionId, DocumentVersionStatus.SECURITY_RUNNING):
-        return False
-    logger.info(f"Version {version.versionId} claimed for security checks (SECURITY_RUNNING)")
+    The version is already claimed (status=security_running, lease set by
+    fetch_pending_versions); this function must not re-claim.
+    """
+    logger.info(f"Processing version {version.versionId} (document: {version.documentId})")
 
     # Run security checks
     result = run_security_checks_on_version(version, security_orchestrator)

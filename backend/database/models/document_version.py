@@ -15,6 +15,8 @@ class MediaType(str, Enum):
     PNG = "png"
     HTML = "html"
     CSV = "csv"
+    XLSX = "xlsx"
+    PPTX = "pptx"
 
 class DocumentVersionStatus(str, Enum):
     PENDING = "pending"

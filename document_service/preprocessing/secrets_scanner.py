@@ -66,6 +66,13 @@ class SecretsScanner:
                 for cell_index, cell in enumerate(element.table_data.get("cells", [])):
                     cell_text = str(cell.get("text", ""))
                     cell["text"] = scan_value(cell_text, f"{element.element_id}:cell:{cell_index}")
+            # original_text (raw docling item.orig copied by from_docling) can
+            # contain secrets that element.text redacted — scan it too.
+            original = element.metadata.get("original_text")
+            if isinstance(original, str) and original:
+                element.metadata["original_text"] = scan_value(
+                    original, f"{element.element_id}:original_text"
+                )
 
         document.metadata["secret_scan"] = {
             "finding_count": len(findings),

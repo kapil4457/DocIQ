@@ -2,11 +2,16 @@
 
 Creates a real DB row + real R2 object (mimicking backend register+complete),
 runs the real process_version with the real orchestrator + ClamAV, then audits:
-  1. Status transitions in DB: uploaded -> security_pending -> security_running -> available
-  2. R2 folder shift: unprocessed/ -> safe/ on PASS
+  1. Status transitions in DB: uploaded -> security_running -> ingesting
+     (clean) or security_failed (infected)
+  2. R2 folder shift: uploaded/ -> ingesting/ on PASS, security_failed/ on
+     quarantine
   3. objectKey/storage_path updated to the new location
   4. File actually exists at the new key (and not at the old one)
-  5. Quarantine path: infected file -> security_failed + reason + file in quarantined/
+  5. Reason persisted for the quarantine path
+
+NOTE: a clean document ends INGESTING, not AVAILABLE — the ingestion
+pipeline is a separate stage that must run before AVAILABLE is set.
 
 Usage:  python e2e_flow_test.py
 Requires: document service deps, ClamAV container running, R2 credentials in .env
@@ -57,7 +62,8 @@ def cleanup_version(db, version_id: uuid.UUID, document_id: uuid.UUID):
     v = db.query(DocumentVersion).filter(DocumentVersion.versionId == version_id).first()
     d = db.query(Document).filter(Document.id == document_id).first()
     if v:
-        for folder in ("unprocessed", "safe", "quarantined", "pending"):
+        for folder in ("unprocessed", "safe", "quarantined", "pending",
+                       "ingesting", "security_failed", "uploaded"):
             try:
                 delete_object(f"{folder}/{v.objectKey.split('/', 1)[1]}")
             except Exception:
@@ -75,6 +81,13 @@ def cleanup_version(db, version_id: uuid.UUID, document_id: uuid.UUID):
 
 def run_case(db, name: str, content: bytes, expect_status: DocumentVersionStatus,
              expect_folder: str, expect_reason: bool):
+    """Run one security-check case.
+
+    NOTE: expect_status is the status IMMEDIATELY after process_version().
+    A clean document ends as INGESTING (not AVAILABLE) — it only becomes
+    AVAILABLE after the separate ingestion pipeline claims and finishes it.
+    The R2 folder shift still mirrors the new status value (ingesting/).
+    """
     from document_service import main as svc
 
     org_id = uuid.UUID("3409d0ed-bbc8-447f-b1ec-df2d2ff33eaf")
@@ -153,13 +166,14 @@ def run_case(db, name: str, content: bytes, expect_status: DocumentVersionStatus
 def main():
     db = get_db_sync()
     try:
-        # Case 1: clean file -> AVAILABLE in safe/
+        # Case 1: clean file -> INGESTING (the ingestion pipeline is a separate
+        # stage; the version becomes AVAILABLE only after that worker finishes).
         run_case(db, "e2e_clean.txt", SAFE_CONTENT,
-                 DocumentVersionStatus.AVAILABLE, "safe", expect_reason=False)
+                 DocumentVersionStatus.INGESTING, "ingesting", expect_reason=False)
 
         # Case 2: EICAR test file -> ClamAV INFECTED -> SECURITY_FAILED in quarantined/
         run_case(db, "e2e_eicar.txt", CLAMAV_TEST_FILE,
-                 DocumentVersionStatus.SECURITY_FAILED, "quarantined", expect_reason=True)
+                 DocumentVersionStatus.SECURITY_FAILED, "security_failed", expect_reason=True)
     finally:
         db.close()
     log.info("=== ALL END-TO-END CASES PASSED ===")

@@ -34,7 +34,10 @@ from document_service.intelligence.profiling.pdf_profiler import PDFProfiler
 from document_service.intelligence.routing.extraction_router import ExtractionRouter
 from document_service.preprocessing.normalizer import TextNormalizer
 from document_service.preprocessing.pii_detector import PIIDetector
-from document_service.preprocessing.quality_checker import ExtractionQualityChecker
+from document_service.preprocessing.quality_checker import (
+    ExtractionQualityChecker,
+    QualityIssue,
+)
 from document_service.preprocessing.secrets_scanner import SecretsScanner
 from document_service.ingestion.state_manager import IngestionJob, IngestionStateManager
 from document_service.vector_store.repository import VectorRepository
@@ -129,6 +132,9 @@ class IngestionPipeline:
             raise ValueError(
                 "Provide both embedding_manager and vector_repository, or neither."
             )
+        # Per-document usage tracking (set around router.route in process_file)
+        self._usage_delta: dict[str, int] = {}
+        self._document_vision_calls: list = []
 
     def process_file(
         self,
@@ -202,12 +208,23 @@ class IngestionPipeline:
                 pdf_profile,
                 image_result=images,
             )
+            # Snapshot provider state before routing: the provider instance is
+            # long-lived across batch jobs, so per-document metrics need
+            # before/after deltas (review finding #7).
+            usage_before = self._provider_usage_snapshot()
             routing = self.router.route(
                 source_path=path,
                 classification=classification,
                 image_result=images,
                 docling_document=extraction.document,
             )
+            usage_after = self._provider_usage_snapshot()
+            self._usage_delta = {
+                key: usage_after.get(key, 0) - usage_before.get(key, 0)
+                for key in usage_after
+            }
+            # Keep only THIS document's vision calls for attribution.
+            self._document_vision_calls = self._drain_vision_calls(usage_before)
             canonical = CanonicalDocument.from_docling(
                 extraction.document,
                 source_path=path,
@@ -278,22 +295,40 @@ class IngestionPipeline:
                 source_engines=source_engines,
             )
 
-        # Embedding usage metrics (remote providers accumulate token counts).
-        embedding_metrics: dict[str, Any] | None = None
+        # Embedding usage metrics — PER-DOCUMENT DELTA (review finding #7):
+        # the provider is long-lived across batch jobs, so read the before/after
+        # snapshot taken around this document, not cumulative counters.
         provider = getattr(self.embedding_manager, "provider", None)
         if provider is not None and hasattr(provider, "total_prompt_tokens"):
+            delta = getattr(self, "_usage_delta", {}) or {}
             embedding_metrics = {
                 "provider": type(provider).__name__,
                 "model": getattr(provider, "model", None),
-                "requests": provider.total_requests,
-                "prompt_tokens": provider.total_prompt_tokens,
+                "requests": delta.get("embedding_requests", 0),
+                "prompt_tokens": delta.get("embedding_prompt_tokens", 0),
                 "chunks_embedded": len(chunks),
             }
             extraction_metrics["engines"].append({
                 "engine": "remote_embeddings",
                 **embedding_metrics,
             })
-            extraction_metrics["totals"]["embedding_prompt_tokens"] = provider.total_prompt_tokens
+            extraction_metrics["totals"].setdefault("embedding_prompt_tokens", 0)
+
+        # Zero-chunk guard: an image-only document with no VLM fallback
+        # configured produces no searchable content at all. Do not fail the
+        # version (the file is still stored), but record the error loudly in
+        # both the quality report and the summary so the operator can
+        # re-ingest after configuring fallbacks.
+        if not chunks:
+            quality_report.issues.append(QualityIssue(
+                "no_chunks_indexed", "error",
+                "No chunks were produced; document is not searchable. "
+                "Check extraction metrics and fallback provider configuration.",
+            ))
+        extraction_metrics.setdefault("totals", {})
+        extraction_metrics["totals"]["chunks_created"] = len(chunks)
+        extraction_metrics["totals"]["chunks_indexed"] = indexed_count
+        extraction_metrics["totals"]["pending_actions"] = len(routing.pending_actions)
 
         # Persist canonical output and processing reports as a local derived artifact.
         self._write_json(artifact_dir / "canonical_document.json", canonical.to_dict())
@@ -432,6 +467,88 @@ class IngestionPipeline:
             metadata={"encoding": text_result.encoding},
         )
 
+    @staticmethod
+    def _fallback_insert_order(canonical: CanonicalDocument, page_no: int | None) -> int:
+        """Order value that places the fallback at the end of its page.
+
+        Returns an order value just before the first element of any LATER
+        page (or the document max + margin when the page is the last one).
+        Pageless fallbacks (text_parser outputs) go to the very end.
+        """
+        if page_no is None:
+            return max((e.order for e in canonical.elements), default=0) + 1
+        later_orders = [
+            e.order for e in canonical.elements
+            if e.page_numbers and min(e.page_numbers) > page_no and e.order > 0
+        ]
+        if later_orders:
+            return min(later_orders) - 0.5  # fractional: before later pages
+        # No later page content: after everything currently on/before this page
+        same_or_earlier = [
+            e.order for e in canonical.elements
+            if not e.page_numbers or min(e.page_numbers) <= page_no
+        ]
+        return (max(same_or_earlier, default=-1) + 0.5) if same_or_earlier else 0
+
+    @staticmethod
+    def _renumber_by_page_order(canonical: CanonicalDocument) -> None:
+        """Sort elements into page-aware reading order and re-number `order`.
+
+        Stable sort by (first page number, original order). Fractions from
+        _fallback_insert_order resolve through the renumbering. Elements with
+        no page (pageless fallbacks) sort last within their group.
+        """
+        def sort_key(e: CanonicalElement) -> tuple:
+            return (min(e.page_numbers) if e.page_numbers else 10**9, e.order)
+
+        canonical.elements.sort(key=sort_key)
+        for position, element in enumerate(canonical.elements):
+            element.order = position
+
+    def _provider_usage_snapshot(self) -> dict[str, int]:
+        """Snapshot cumulative provider counters (vision calls + embedding tokens).
+
+        Called before and after routing so per-document metrics use deltas
+        instead of cumulative totals (batch workers would otherwise attribute
+        earlier documents' usage to the current one).
+        """
+        snapshot: dict[str, int] = {}
+        provider = getattr(self.router, "ocr_processor", None)
+        vision_provider = getattr(provider, "__self__", None)
+        if vision_provider is not None:
+            snapshot["vision_calls"] = len(getattr(vision_provider, "calls", []) or [])
+            for record in getattr(vision_provider, "calls", []) or []:
+                if record.status == "ok":
+                    snapshot["vision_prompt_tokens"] = (
+                        snapshot.get("vision_prompt_tokens", 0) + (record.prompt_tokens or 0)
+                    )
+                    snapshot["vision_completion_tokens"] = (
+                        snapshot.get("vision_completion_tokens", 0) + (record.completion_tokens or 0)
+                    )
+        emb = getattr(self.embedding_manager, "provider", None)
+        if emb is not None and hasattr(emb, "total_prompt_tokens"):
+            snapshot["embedding_prompt_tokens"] = emb.total_prompt_tokens
+            snapshot["embedding_requests"] = emb.total_requests
+        return snapshot
+
+    def _drain_vision_calls(self, usage_before: dict[str, int]) -> list:
+        """Pop and return only the vision calls made since the snapshot.
+
+        Draining keeps the provider's calls list bounded in long-running
+        batch workers and makes per-document attribution exact.
+        """
+        provider = getattr(self.router, "ocr_processor", None)
+        vision_provider = getattr(provider, "__self__", None)
+        if vision_provider is None:
+            return []
+        calls = getattr(vision_provider, "calls", None)
+        if calls is None:
+            return []
+        start = usage_before.get("vision_calls", 0)
+        drained = calls[start:]
+        del calls[start:]
+        return drained
+
     def _fallback_provenance(self, output: Any) -> dict[str, Any]:
         """Provenance for one fallback output: engine + the VLM model if used."""
         provenance: dict[str, Any] = {"engine": "nebius_vlm"}
@@ -447,6 +564,12 @@ class IngestionPipeline:
         Vision call records come from the provider instance (if wired); page_no
         and asset_id are joined back by image path against routing outputs.
         Vectors/tokens only - no USD math (rates change; tokens don't).
+
+        The provider instance is long-lived across batch jobs, so the CALLER
+        must snapshot usage before/after each document (see _provider_usage_
+        snapshot) and pass the deltas via ``usage_delta``. Only calls recorded
+        during THIS document are attributable; the provider's calls list is
+        drained by the caller to keep it from growing unboundedly.
         """
         metrics: dict[str, Any] = {
             "engines": [],
@@ -460,38 +583,50 @@ class IngestionPipeline:
 
         provider = getattr(self.router, "ocr_processor", None)
         vision_provider = getattr(provider, "__self__", None)
-        records: list[Any] = getattr(vision_provider, "calls", []) if vision_provider else []
-        if not records:
-            return metrics
-
-        # Join call records to pages/assets by image path.
-        path_to_page: dict[str, tuple[int | None, str | None]] = {}
-        for output in routing.fallback_outputs:
-            if output.source_asset:
-                path_to_page[output.source_asset] = (output.page_no, output.metadata.get("asset_id"))
-
-        vision_records = []
+        # Per-document calls were drained right after routing; embedding deltas
+        # were captured in _usage_delta. Never read cumulative provider state here.
+        records: list[Any] = getattr(self, "_document_vision_calls", []) or []
+        if vision_provider is not None:
+            vision_records = [record.to_dict() for record in records]
+            metrics["engines"].append({
+                "engine": "vision_fallback",
+                "provider": type(vision_provider).__name__,
+                "model": vision_provider.model,
+                "calls": vision_records,
+            })
         for record in records:
-            page_no, asset_id = path_to_page.get(record.image_path, (None, None))
-            entry = record.to_dict()
-            entry["page_no"] = page_no
-            entry["asset_id"] = asset_id
-            vision_records.append(entry)
             if record.status == "ok":
                 metrics["totals"]["vision_calls"] += 1
                 metrics["totals"]["vision_prompt_tokens"] += record.prompt_tokens or 0
                 metrics["totals"]["vision_completion_tokens"] += record.completion_tokens or 0
 
-        metrics["engines"].append({
-            "engine": "vision_fallback",
-            "provider": type(vision_provider).__name__,
-            "model": vision_provider.model,
-            "calls": vision_records,
-        })
+        # Join call records to pages/assets by image path (mutates entries).
+        path_to_page: dict[str, tuple[int | None, str | None]] = {}
+        for output in routing.fallback_outputs:
+            if output.source_asset:
+                path_to_page[output.source_asset] = (output.page_no, output.metadata.get("asset_id"))
+        for entry in metrics["engines"][-1]["calls"] if vision_provider else []:
+            page_no, asset_id = path_to_page.get(entry["image_path"], (None, None))
+            entry["page_no"] = page_no
+            entry["asset_id"] = asset_id
+
+        delta = getattr(self, "_usage_delta", None) or {}
+        if delta:
+            metrics["totals"]["embedding_prompt_tokens"] = delta.get("embedding_prompt_tokens", 0)
+            metrics["totals"]["embedding_requests"] = delta.get("embedding_requests", 0)
         return metrics
 
     def _merge_fallback_content(self, canonical: CanonicalDocument, routing: Any) -> None:
-        """Merge OCR/VLM or plain-text fallback outputs without replacing Docling items."""
+        """Merge OCR/VLM or plain-text fallback outputs without replacing Docling items.
+
+        Fallback elements are INSERTED at their page position (not appended):
+        the chunker processes elements by ``order``, so an OCR transcription
+        appended at the end would read as the last section of the document
+        instead of sitting where it belongs (e.g. between the paragraphs of
+        page 3 it was transcribed from). Position heuristic: before the first
+        element that belongs to a LATER page — i.e. the fallback lands at the
+        end of its own page's content, preserving reading order.
+        """
         for index, output in enumerate(routing.fallback_outputs):
             kind = output.kind
             element_type = (
@@ -500,11 +635,13 @@ class IngestionPipeline:
                 else ElementType.PICTURE if kind == "vision_description"
                 else ElementType.TEXT
             )
+            element_id = f"fallback-{index:08d}"
+            insert_order = self._fallback_insert_order(canonical, output.page_no)
             canonical.elements.append(CanonicalElement(
-                element_id=f"fallback-{index:08d}",
+                element_id=element_id,
                 element_type=element_type,
                 text=output.text,
-                order=len(canonical.elements) + index,
+                order=insert_order,
                 page_numbers=[output.page_no] if output.page_no is not None else [],
                 label=kind,
                 metadata={
@@ -514,13 +651,18 @@ class IngestionPipeline:
                     "extraction": self._fallback_provenance(output),
                 },
             ))
+            # Re-number every element by page-aware reading order so the
+            # chunker (which sorts by `order`) sees a consistent sequence:
+            # fallback elements sort before the first element of any LATER
+            # page, and ties preserve original relative order.
+            self._renumber_by_page_order(canonical)
             if output.page_no is not None:
                 page = next((p for p in canonical.pages if p.page_no == output.page_no), None)
                 if page is None:
                     page = CanonicalPage(page_no=output.page_no)
                     canonical.pages.append(page)
                     canonical.pages.sort(key=lambda p: p.page_no)
-                page.element_ids.append(f"fallback-{index:08d}")
+                page.element_ids.append(element_id)
 
         # Preserve exact CSV rows if Docling did not identify a table.
         if routing.csv_data and not any(e.element_type == ElementType.TABLE for e in canonical.elements):

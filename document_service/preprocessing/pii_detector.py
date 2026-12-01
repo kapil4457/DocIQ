@@ -69,6 +69,14 @@ class PIIDetector:
                 for cell_index, cell in enumerate(element.table_data.get("cells", [])):
                     cell_text = str(cell.get("text", ""))
                     cell["text"] = scan_value(cell_text, f"{element.element_id}:cell:{cell_index}")
+            # original_text (raw docling item.orig copied by from_docling) can
+            # contain PII that element.text redacted — scan and redact it too,
+            # otherwise redacted content leaks back via canonical JSON.
+            original = element.metadata.get("original_text")
+            if isinstance(original, str) and original:
+                element.metadata["original_text"] = scan_value(
+                    original, f"{element.element_id}:original_text"
+                )
 
         document.metadata["pii_detection"] = {
             "finding_count": len(findings),
