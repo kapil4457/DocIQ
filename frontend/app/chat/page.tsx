@@ -3,7 +3,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { Loader2, MessageSquare, Plus, Globe } from "lucide-react";
+import { Loader2, MessageSquare, Plus, Globe, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { useAuthState } from "@/lib/auth";
 import { apiFetch } from "@/lib/api";
-import { createConversation, listConversations, type ConversationDTO } from "@/lib/chat";
+import { createConversation, deleteConversation, listConversations, type ConversationDTO } from "@/lib/chat";
 import { useToastHelpers } from "@/components/ui/toast";
 
 interface WorkspaceRow {
@@ -31,6 +31,12 @@ export default function ChatPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ConversationDTO | null>(null);
+
+  const handleDeleted = (id: string) => {
+    setConversations((prev) => (prev ? prev.filter((c) => c.id !== id) : prev));
+    setDeleteTarget(null);
+  };
 
   useEffect(() => {
     if (!ready) return; // wait for localStorage hydration before guarding
@@ -90,10 +96,10 @@ export default function ChatPage() {
       ) : (
         <ul className="space-y-2">
           {conversations.map((c) => (
-            <li key={c.id}>
+            <li key={c.id} className="relative">
               <Link
                 href={`/chat/${c.id}`}
-                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
+                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 pr-12 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
               >
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-medium text-zinc-950 dark:text-zinc-50">
@@ -111,12 +117,26 @@ export default function ChatPage() {
                   </Badge>
                 )}
               </Link>
+              <button
+                type="button"
+                aria-label={`Delete conversation ${c.title}`}
+                onClick={() => setDeleteTarget(c)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 flex size-8 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+              >
+                <Trash2 className="size-4" />
+              </button>
             </li>
           ))}
         </ul>
       )}
 
-      <NewConversationModal key={newOpen ? "open" : "closed"} open={newOpen} onOpenChange={setNewOpen} />
+      <NewConversationModal key={newOpen ? "new-open" : "new-closed"} open={newOpen} onOpenChange={setNewOpen} />
+      <DeleteConversationModal
+        key={deleteTarget ? `delete-${deleteTarget.id}` : "delete-closed"}
+        conversation={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={handleDeleted}
+      />
     </main>
   );
 }
@@ -254,6 +274,70 @@ function NewConversationModal({
             {creating ? "Creating…" : "Create"}
           </Button>
         </div>
+      </div>
+    </Dialog>
+  );
+}
+
+function DeleteConversationModal({
+  conversation,
+  onClose,
+  onDeleted,
+}: {
+  conversation: ConversationDTO | null;
+  onClose: () => void;
+  onDeleted: (id: string) => void;
+}) {
+  const { success, error: toastError } = useToastHelpers();
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleDelete = async () => {
+    if (!conversation) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      const res = await deleteConversation(conversation.id);
+      success("Conversation deleted", res.message);
+      onDeleted(conversation.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete conversation";
+      setError(msg);
+      toastError("Failed", msg);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <Dialog open={conversation !== null} onOpenChange={(v) => !v && onClose()}>
+      <DialogHeader>
+        <DialogTitle>Delete conversation</DialogTitle>
+        <DialogDescription>
+          {conversation
+            ? `This permanently deletes "${conversation.title}" and its entire message history. This cannot be undone.`
+            : ""}
+        </DialogDescription>
+      </DialogHeader>
+      <DialogClose onClose={onClose} />
+      {error && (
+        <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-2 pt-1">
+        <Button variant="outline" onClick={onClose} className="cursor-pointer">
+          Cancel
+        </Button>
+        <Button
+          variant="destructive"
+          onClick={handleDelete}
+          disabled={deleting}
+          className="cursor-pointer disabled:cursor-not-allowed"
+        >
+          {deleting && <Loader2 className="size-4 animate-spin" />}
+          {deleting ? "Deleting…" : "Delete"}
+        </Button>
       </div>
     </Dialog>
   );

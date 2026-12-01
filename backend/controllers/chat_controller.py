@@ -14,6 +14,7 @@ from dto.response.chat import (
     CitationDTO,
     ConversationDTO,
     CreateConversationResponse,
+    DeleteConversationResponse,
     ListConversationsResponse,
     ListMessagesResponse,
     MessageDTO,
@@ -109,6 +110,23 @@ def send_message(
         citations=[CitationDTO(**c) for c in result["citations"]],
         retrieved=[RetrievedSourceDTO(**r) for r in result["retrieved"]],
         message="Answer generated successfully",
+    )
+
+
+@router.delete("/conversations/{conversation_id}", response_model=DeleteConversationResponse)
+def delete_conversation(
+    conversation_id: uuid.UUID,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    try:
+        result = chat_service.delete_conversation_handler(db, conversation_id, user)
+    except Exception as exc:
+        _raise_mapped(exc)
+    return DeleteConversationResponse(
+        conversation_id=conversation_id,
+        deleted_messages=result["message_count"],
+        message=result["message"],
     )
 
 

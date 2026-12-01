@@ -75,3 +75,8 @@ class SendMessageResponse(BaseResponse):
 class ListMessagesResponse(BaseResponse):
     conversation_id: uuid.UUID
     messages: list[MessageDTO]
+
+
+class DeleteConversationResponse(BaseResponse):
+    conversation_id: uuid.UUID
+    deleted_messages: int

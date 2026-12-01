@@ -89,6 +89,13 @@ export function getMessages(conversationId: string) {
   }>(`/chat/conversations/${conversationId}/messages`);
 }
 
+export function deleteConversation(conversationId: string) {
+  return apiFetch<{ conversation_id: string; deleted_messages: number; message: string }>(
+    `/chat/conversations/${conversationId}`,
+    { method: "DELETE" },
+  );
+}
+
 export function sendMessage(conversationId: string, query: string, documentIds?: string[]) {
   return apiFetch<SendMessageResponse>(`/chat/conversations/${conversationId}/messages`, {
     method: "POST",

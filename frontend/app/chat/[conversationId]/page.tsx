@@ -9,12 +9,21 @@ import {
   Send,
   Sparkles,
   SlidersHorizontal,
+  Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogClose,
+} from "@/components/ui/dialog";
 import { useAuthState } from "@/lib/auth";
 import {
+  deleteConversation,
   getMessages,
   listGlobalDocuments,
   listWorkspaceDocuments,
@@ -22,6 +31,7 @@ import {
   type ChatMessageDTO,
   type DocumentOption,
 } from "@/lib/chat";
+import { useToastHelpers } from "@/components/ui/toast";
 import { SourcesDialog, type SourcesDialogState } from "@/components/chat/sources-dialog";
 
 export default function ConversationPage({
@@ -59,6 +69,24 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
     workspaceId: string | null;
     title: string;
   } | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const { success, error: toastError } = useToastHelpers();
+
+  const handleDelete = async () => {
+    setDeleting(true);
+    try {
+      const res = await deleteConversation(conversationId);
+      success("Conversation deleted", res.message);
+      router.push("/chat");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete conversation";
+      toastError("Failed", msg);
+    } finally {
+      setDeleting(false);
+      setDeleteOpen(false);
+    }
+  };
 
   useEffect(() => {
     if (!ready) return; // wait for localStorage hydration before guarding
@@ -218,21 +246,57 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
             {conversationScope?.workspaceId ? "Workspace documents + global" : "Global documents"}
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          className="cursor-pointer"
-          onClick={() => setDocFilterOpen((v) => !v)}
-        >
-          <SlidersHorizontal className="size-4" />
-          Documents
-          {selectedDocIds.size > 0 && (
-            <Badge className="bg-zinc-950 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
-              {selectedDocIds.size}
-            </Badge>
-          )}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label="Delete conversation"
+            className="cursor-pointer text-zinc-500 hover:bg-red-50 hover:text-red-600 dark:text-zinc-400 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+            onClick={() => setDeleteOpen(true)}
+          >
+            <Trash2 className="size-4" />
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="cursor-pointer"
+            onClick={() => setDocFilterOpen((v) => !v)}
+          >
+            <SlidersHorizontal className="size-4" />
+            Documents
+            {selectedDocIds.size > 0 && (
+              <Badge className="bg-zinc-950 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
+                {selectedDocIds.size}
+              </Badge>
+            )}
+          </Button>
+        </div>
       </header>
+
+      <Dialog open={deleteOpen} onOpenChange={(v) => !v && setDeleteOpen(false)}>
+        <DialogHeader>
+          <DialogTitle>Delete conversation</DialogTitle>
+          <DialogDescription>
+            This permanently deletes this conversation and its entire message
+            history. This cannot be undone.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogClose onClose={() => setDeleteOpen(false)} />
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="outline" onClick={() => setDeleteOpen(false)} className="cursor-pointer">
+            Cancel
+          </Button>
+          <Button
+            variant="destructive"
+            onClick={handleDelete}
+            disabled={deleting}
+            className="cursor-pointer disabled:cursor-not-allowed"
+          >
+            {deleting && <Loader2 className="size-4 animate-spin" />}
+            {deleting ? "Deleting…" : "Delete"}
+          </Button>
+        </div>
+      </Dialog>
 
       {docFilterOpen && (
         <DocumentFilter

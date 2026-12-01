@@ -36,7 +36,7 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogHeader, DialogTitle, DialogDescription, DialogClose } from "@/components/ui/dialog";
 import { useAuth } from "@/lib/auth";
 import { apiFetch } from "@/lib/api";
-import { createConversation, listConversations, type ConversationDTO } from "@/lib/chat";
+import { createConversation, deleteConversation, listConversations, type ConversationDTO } from "@/lib/chat";
 
 interface WorkspaceDetail {
   id: string;
@@ -74,6 +74,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
   const [workspace, setWorkspace] = useState<WorkspaceDetail | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [conversations, setConversations] = useState<ConversationDTO[] | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ConversationDTO | null>(null);
   const [creatingConversation, setCreatingConversation] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
@@ -263,7 +264,21 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
                       </span>
                     </span>
                   </span>
-                  <ChevronRight className="size-4 shrink-0 text-zinc-400" />
+                  <span className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      aria-label={`Delete conversation ${c.title}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDeleteTarget(c);
+                      }}
+                      className="flex size-8 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                    >
+                      <Trash2 className="size-4" />
+                    </button>
+                    <ChevronRight className="size-4 shrink-0 text-zinc-400" />
+                  </span>
                 </Link>
               </li>
             ))}
@@ -276,6 +291,15 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
         workspace={workspace}
         onClose={() => setRenameOpen(false)}
         onRenamed={(name) => setWorkspace({ ...workspace, name })}
+      />
+      <DeleteConversationModal
+        key={deleteTarget ? `delete-${deleteTarget.id}` : "delete-closed"}
+        conversation={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={(id) => {
+          setConversations((prev) => (prev ? prev.filter((c) => c.id !== id) : prev));
+          setDeleteTarget(null);
+        }}
       />
       <ShareDialog open={shareOpen} workspaceId={workspace.id} canManage={canManage} onClose={() => setShareOpen(false)} />
       <DeleteDialog open={deleteOpen} workspaceId={workspace.id} name={workspace.name} onClose={() => setDeleteOpen(false)} />
@@ -589,6 +613,61 @@ function DeleteDialog({
           <Button variant="destructive" onClick={remove} disabled={deleting}>
             {deleting && <Loader2 className="size-4 animate-spin" />}
             {deleting ? "Deleting…" : "Delete workspace"}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+function DeleteConversationModal({
+  conversation,
+  onClose,
+  onDeleted,
+}: {
+  conversation: ConversationDTO | null;
+  onClose: () => void;
+  onDeleted: (id: string) => void;
+}) {
+  const { success, error: toastError } = useToastHelpers();
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleDelete = async () => {
+    if (!conversation) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      const res = await deleteConversation(conversation.id);
+      success("Conversation deleted", res.message);
+      onDeleted(conversation.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete conversation";
+      setError(msg);
+      toastError("Failed", msg);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <Dialog open={conversation !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogHeader>
+        <DialogTitle>Delete conversation</DialogTitle>
+        <DialogDescription>
+          {conversation
+            ? `This permanently deletes "${conversation.title}" and its entire message history. This cannot be undone.`
+            : ""}
+        </DialogDescription>
+      </DialogHeader>
+      <DialogClose onClose={onClose} />
+      <div className="space-y-4">
+        {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button variant="destructive" onClick={handleDelete} disabled={deleting}>
+            {deleting && <Loader2 className="size-4 animate-spin" />}
+            {deleting ? "Deleting…" : "Delete conversation"}
           </Button>
         </div>
       </div>

@@ -9,12 +9,14 @@ Authorization model:
 import logging
 import uuid
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from database.models.chat import ChatConversation, ChatMessage, MessageCategory, MessageRole
 from database.models.document import Document
 from services.ai.config import get_ai_config
 from services.ai.rag.orchestrator import RagOrchestrator
+from services.shared import log_event
 from utils.exception_handler import NotFoundError, ForbiddenError, BadRequestError
 
 logger = logging.getLogger("app.services.chat")
@@ -167,6 +169,33 @@ def send_message_handler(
         "assistant": assistant,
         "citations": citations,
         "retrieved": retrieved,
+    }
+
+
+def delete_conversation_handler(db: Session, conversation_id: uuid.UUID, user) -> dict:
+    """Delete one conversation and its entire message history.
+
+    Cascade: chat_messages.conversation_id is FK ON DELETE CASCADE, so
+    removing the conversation row removes every query/answer/retrieval/tool
+    row atomically in the same transaction — no orphaned audit rows."""
+    conversation = _get_owned_conversation(db, conversation_id, user)
+
+    message_count = db.query(func.count(ChatMessage.id)).filter(
+        ChatMessage.conversation_id == conversation.id
+    ).scalar() or 0
+
+    db.delete(conversation)
+    db.commit()
+    log_event(
+        logger,
+        "Conversation deleted",
+        conversationId=conversation.id,
+        deletedBy=str(user.id),
+        messageCount=message_count,
+    )
+    return {
+        "message": f"Conversation deleted ({message_count} message(s))",
+        "message_count": message_count,
     }
 
 

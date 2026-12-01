@@ -171,14 +171,96 @@ def update_workspace_handler(db: Session, workspace_id: uuid.UUID, request: Upda
 
 
 def delete_workspace_handler(db: Session, workspace_id: uuid.UUID, current_user) -> dict:
+    """Delete a workspace and everything that belongs to it.
+
+    Cascade design (the DB FKs only cover part of this — see each step):
+      1. Documents in the workspace are deleted EXPLICITLY: the
+         documents.workspace_id FK is SET NULL, so a plain workspace delete
+         would leave them as org-wide orphans — scope leakage (they would
+         become visible to every global conversation). Each version's R2
+         object is deleted best-effort first (mirroring
+         delete_document_handler), in-flight multipart uploads are aborted,
+         and the document row's DB cascades remove versions and vector
+         chunks.
+      2. Chat conversations of the workspace cascade in the DB
+         (chat_conversations.workspace_id → CASCADE), and their messages
+         cascade from the conversation (chat_messages.conversation_id →
+         CASCADE). Counted here for the audit log only.
+      3. Workspace members cascade in the DB (workspace_members → CASCADE).
+    """
     workspace = get_workspace_or_404(db, workspace_id)
     assert_workspace_access(db, workspace, current_user)
     assert_workspace_admin(db, workspace, current_user)
 
+    from database.models.document import Document
+    from database.models.document_version import DocumentVersion
+    from database.models.chat import ChatConversation
+    from utils.object_storage import abort_upload, delete_object
+
+    counts = {"documents": 0, "conversations": 0, "storage_objects": 0}
+    storage_failures = 0
+
+    documents = db.scalars(
+        select(Document).where(Document.workspaceId == workspace.id)
+    ).all()
+    for document in documents:
+        versions = db.scalars(
+            select(DocumentVersion).where(DocumentVersion.documentId == document.id)
+        ).all()
+        for version in versions:
+            # Abort in-flight multipart uploads first so storage never
+            # accumulates orphaned partial objects.
+            if version.uploadId and version.objectKey:
+                try:
+                    abort_upload(version.objectKey, version.uploadId)
+                except Exception:
+                    logger.warning(
+                        "Failed to abort in-flight upload %s during workspace deletion; continuing",
+                        version.versionId,
+                    )
+            if version.objectKey:
+                try:
+                    delete_object(version.objectKey)
+                    counts["storage_objects"] += 1
+                except Exception:
+                    storage_failures += 1
+                    logger.warning(
+                        "Failed to delete storage object %s during workspace deletion; "
+                        "continuing with database removal",
+                        version.objectKey,
+                    )
+        # DB cascades: document_versions → document_chunks.
+        db.delete(document)
+        counts["documents"] += 1
+
+    # Conversations (and, via the DB cascade, their messages) are removed by
+    # the FK when the workspace row goes; count them for the audit record.
+    counts["conversations"] = db.scalar(
+        select(func.count()).select_from(ChatConversation).where(
+            ChatConversation.workspace_id == workspace.id
+        )
+    ) or 0
+
+    # DB cascades: workspace_members, chat_conversations.
     db.delete(workspace)
     db.commit()
-    log_event(logger, "Workspace deleted", workspaceId=workspace_id, deletedBy=str(current_user.id))
-    return {"message": "Workspace deleted successfully"}
+    log_event(
+        logger,
+        "Workspace deleted",
+        workspaceId=workspace_id,
+        deletedBy=str(current_user.id),
+        documents=counts["documents"],
+        conversations=counts["conversations"],
+        storage_objects=counts["storage_objects"],
+        storage_failures=storage_failures,
+    )
+    message = (
+        "Workspace deleted successfully"
+        f" ({counts['documents']} document(s), {counts['conversations']} conversation(s))"
+    )
+    if storage_failures:
+        message += f"; {storage_failures} storage object(s) could not be deleted"
+    return {"message": message}
 
 
 def get_workspace_members_handler(db: Session, workspace_id: uuid.UUID, current_user) -> dict:

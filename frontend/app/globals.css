@@ -89,3 +89,9 @@ body {
     animation-delay: 0ms !important;
   }
 }
+
+/* Toast auto-dismiss progress: bar shrinks over the toast's lifetime. */
+@keyframes toast-timer {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}

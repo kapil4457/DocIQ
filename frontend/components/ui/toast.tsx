@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useState, useCallback, ReactNode } from "react";
+import { createContext, useContext, useState, useCallback, useEffect, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X, CheckCircle, AlertCircle, Info, AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -84,7 +84,16 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string)
   };
   const Icon = icons[toast.type];
 
-  const baseStyles = "flex items-start gap-3 p-4 rounded-xl border shadow-lg backdrop-blur-sm pointer-events-auto animate-in slide-in-from-right duration-300 ease-out";
+  // Auto-dismiss after the toast's duration (default 5s, 8s for errors;
+  // duration <= 0 means "stay until dismissed").
+  const autoDismiss = toast.duration !== undefined && toast.duration > 0;
+  useEffect(() => {
+    if (!autoDismiss || !toast.duration) return;
+    const timer = setTimeout(() => onDismiss(toast.id), toast.duration);
+    return () => clearTimeout(timer);
+  }, [toast.id, toast.duration, autoDismiss, onDismiss]);
+
+  const baseStyles = "relative overflow-hidden flex items-start gap-3 p-4 rounded-xl border shadow-lg backdrop-blur-sm pointer-events-auto animate-in slide-in-from-right duration-300 ease-out";
   const typeStyles = {
     success: "bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-100",
     error: "bg-red-50 border-red-200 text-red-900 dark:bg-red-950/30 dark:border-red-800 dark:text-red-100",
@@ -94,6 +103,13 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string)
 
   return (
     <div className={cn(baseStyles, typeStyles[toast.type])} role="alert">
+      {autoDismiss && (
+        <span
+          aria-hidden="true"
+          className="absolute bottom-0 left-0 h-0.5 w-full origin-left bg-current opacity-30"
+          style={{ animation: `toast-timer ${toast.duration}ms linear forwards` }}
+        />
+      )}
       <Icon className="size-5 shrink-0 mt-0.5" aria-hidden="true" />
       <div className="flex-1 min-w-0">
         <p className="font-medium">{toast.title}</p>
