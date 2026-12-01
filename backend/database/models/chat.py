@@ -19,7 +19,7 @@ from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, Enum 
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from database.models.base_model import Base, AuditMixin
+from database.models.base_model import Base
 
 
 class MessageRole(str, PyEnum):
@@ -36,7 +36,27 @@ class MessageCategory(str, PyEnum):
     SYSTEM = "system"
 
 
-class ChatConversation(Base, AuditMixin):
+class _ChatAuditMixin:
+    """Audit columns for chat tables.
+
+    Deliberately NOT the shared AuditMixin: chat rows are system-generated
+    (retrieval/tool records have no human author), so the NOT NULL
+    createdBy/modifiedBy contract doesn't apply. camelCase names follow the
+    rest of the backend schema.
+    """
+
+    createdAt: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    modifiedAt: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class ChatConversation(Base, _ChatAuditMixin):
     """One user's chat thread within an organization / workspace."""
 
     __tablename__ = "chat_conversations"
@@ -66,7 +86,7 @@ class ChatConversation(Base, AuditMixin):
     )
 
 
-class ChatMessage(Base, AuditMixin):
+class ChatMessage(Base, _ChatAuditMixin):
     """One message in a conversation — query, answer, retrieval record, or
     (future) MCP tool interaction. Category drives UI rendering and flow logic."""
 

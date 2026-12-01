@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { MessageSquare, FolderOpen, LogIn, Upload, LogOut, ChevronDown, FileText, Loader2, Building2, Users } from "lucide-react";
+import { MessageSquare, FolderOpen, LogIn, Upload, LogOut, ChevronDown, FileText, Loader2, Building2, Users, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -30,6 +30,14 @@ export function Navbar() {
 
         <nav className="flex items-center gap-1.5">
           {user && user.role !== "super_admin" && <WorkspacesButton />}
+          {user && user.organizationId && (
+            <Link href="/chat">
+              <Button variant="ghost" size="sm" className="cursor-pointer">
+                <Sparkles className="size-4" />
+                Chat
+              </Button>
+            </Link>
+          )}
           {canUploadDocuments(user) && <UploadButton open={uploadOpen} onOpenChange={setUploadOpen} />}
           {user?.role === "super_admin" && (
             <Link href="/manage-organizations">

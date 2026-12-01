@@ -35,7 +35,7 @@ def _conversation_dto(conversation) -> ConversationDTO:
         workspace_id=conversation.workspace_id,
         user_id=conversation.user_id,
         title=conversation.title,
-        created_at=conversation.created_at,
+        created_at=conversation.createdAt,
     )
 
 
@@ -61,8 +61,9 @@ def create_conversation(
 def list_conversations(
     user: CurrentUser,
     db: Annotated[Session, Depends(get_db)],
+    workspaceId: uuid.UUID | None = None,
 ):
-    conversations = chat_service.list_conversations_handler(db, user)
+    conversations = chat_service.list_conversations_handler(db, user, workspace_id=workspaceId)
     return ListConversationsResponse(
         conversations=[_conversation_dto(c) for c in conversations],
         message="Conversations fetched successfully",
@@ -126,7 +127,7 @@ def _message_dto(message: ChatMessage) -> dict:
         "model": message.model,
         "provider": message.provider,
         "status": message.status,
-        "created_at": message.created_at,
+        "created_at": message.createdAt,
     }
 
 

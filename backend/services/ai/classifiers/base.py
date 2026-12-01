@@ -42,6 +42,32 @@ class SubQuery:
     confidence: float = 1.0
 
 
+# Deterministic greeting detection: pure greetings are ALWAYS chit_chat,
+# even when every classifier is down (out of credits, network down). Checked
+# before any model call.
+import re as _re
+
+_GREETING_RE = _re.compile(
+    r"^(hi|hello|hey|heya|hiya|hola|yo|sup|greetings|namaste|good\s*"
+    "(?:morning|afternoon|evening|day)|thanks|thank\s*you|thankyou)"
+    r"(\s+(there|documate|documate!|team|everyone|all|folks))?"
+    r"[!.,?\s]*$",
+    _re.IGNORECASE,
+)
+
+
+def is_greeting(query: str) -> bool:
+    """True when the ENTIRE query is a greeting/thanks — no other content.
+
+    Collapses repeated characters first ("hiiiii" → "hi", "heyyyy" → "hey").
+    """
+    text = (query or "").strip()
+    if not text or len(text) > 40:
+        return False
+    collapsed = _re.sub(r"(.)\1+", r"\1", text)
+    return bool(_GREETING_RE.fullmatch(collapsed.strip()))
+
+
 class IntentClassifierError(RuntimeError):
     pass
 

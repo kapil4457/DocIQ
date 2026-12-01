@@ -2,7 +2,7 @@
 
 Prerequisites:
   - NEBIUS_API_KEY set (generation + embeddings)
-  - TYPESAFE_API_KEY set (Jev intent classification) — or INTENT_CLASSIFIER=llm
+  - JEV_AI_API_KEY set (Jev intent classification) — or INTENT_CLASSIFIER=llm
   - Database reachable, with at least one ingested document (chunks in
     document_chunks whose version status = 'available')
 
@@ -33,10 +33,11 @@ from services.chat_service import send_message_handler, SessionLocal  # noqa: E4
 
 
 def find_seed_context() -> tuple[uuid.UUID, str]:
-    """Pick the org of the most recent ingested document + a real user id."""
+    """Pick the org of the most recent ingested document + its workspace + a real user id."""
     with engine.begin() as conn:
         row = conn.execute(text("""
-            SELECT d."organizationId" AS org_id, d.document_name, d.id AS doc_id
+            SELECT d."organizationId" AS org_id, d.document_name, d.id AS doc_id,
+                   d."workspaceId" AS workspace_id
             FROM documents d
             JOIN document_versions dv ON dv."documentId" = d.id
             WHERE dv.status = 'available'
@@ -45,7 +46,11 @@ def find_seed_context() -> tuple[uuid.UUID, str]:
         """)).mappings().first()
     if not row:
         raise SystemExit("No ingested document found — ingest something first.")
-    return uuid.UUID(str(row["org_id"])), str(row["document_name"])
+    return (
+        uuid.UUID(str(row["org_id"])),
+        str(row["document_name"]),
+        uuid.UUID(str(row["workspace_id"])) if row["workspace_id"] else None,
+    )
 
 
 def find_user(org_id: uuid.UUID) -> uuid.UUID:
@@ -64,17 +69,20 @@ def main() -> None:
     if not config.nebius_api_key:
         raise SystemExit("NEBIUS_API_KEY missing in backend/.env")
     if config.intent_classifier == "jev" and not config.typesafe_api_key:
-        log.warning("TYPESAFE_API_KEY missing — Jev will fail over to the LLM classifier")
+        log.warning("JEV_AI_API_KEY missing — Jev will fail over to the LLM classifier")
 
-    org_id, doc_name = find_seed_context()
+    org_id, doc_name, workspace_id = find_seed_context()
     user_id = find_user(org_id)
-    log.info("Seeded against document %r in org %s", doc_name, org_id)
+    log.info(
+        "Seeded against document %r in org %s (workspace scope: %s)",
+        doc_name, org_id, workspace_id,
+    )
 
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.id == user_id).first()
         conversation = ChatConversation(
-            organization_id=org_id, workspace_id=None, user_id=user_id,
+            organization_id=org_id, workspace_id=workspace_id, user_id=user_id,
             title="verify-rag",
         )
         db.add(conversation)

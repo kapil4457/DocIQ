@@ -43,7 +43,6 @@ _SUMMARY_SYSTEM = (
 class HistoryContext:
     """Resolved history for one generation request."""
 
-    standalone_question: str
     recent_turns: list[dict[str, str]]     # [{"role": "user"|"assistant", "content": ...}]
     older_summary: str                      # cached/generated summary of older turns
     turns_used: int
@@ -55,26 +54,33 @@ class HistoryService:
         self.gateway = gateway
         self.config = config
 
-    def fetch_turns(self, db: Session, conversation_id: uuid.UUID) -> list[dict]:
+    def fetch_turns(
+        self,
+        db: Session,
+        conversation_id: uuid.UUID,
+        exclude_message_id: uuid.UUID | None = None,
+    ) -> list[dict]:
         """Fetch recent conversation turns, oldest first (roles user/assistant only).
 
         Includes created_at so the summary cache can track its boundary.
+        exclude_message_id: the just-persisted current user message — excluded
+        so history ends before it and the caller appends the query exactly once.
         """
+        query = db.query(ChatMessage).filter(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.role.in_([MessageRole.USER, MessageRole.ASSISTANT]),
+            ChatMessage.category.in_([MessageCategory.QUERY, MessageCategory.ANSWER]),
+            ChatMessage.status != "failed",
+        )
+        if exclude_message_id is not None:
+            query = query.filter(ChatMessage.id != exclude_message_id)
         rows = (
-            db.query(ChatMessage)
-            .filter(
-                ChatMessage.conversation_id == conversation_id,
-                ChatMessage.role == MessageRole.USER
-                | MessageRole.ASSISTANT,
-                ChatMessage.category.in_([MessageCategory.QUERY, MessageCategory.ANSWER]),
-                ChatMessage.status != "failed",
-            )
-            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            query.order_by(ChatMessage.createdAt.desc(), ChatMessage.id.desc())
             .limit(self.config.max_history_turns_fetch)
             .all()
         )
         rows.reverse()  # chronological
-        return [{"role": r.role.value, "content": r.content, "created_at": r.created_at}
+        return [{"role": r.role.value, "content": r.content, "created_at": r.createdAt}
                 for r in rows]
 
     def rewrite_standalone_question(
@@ -139,7 +145,6 @@ class HistoryService:
                 db, conversation, older_turns, gateway_timeout
             )
         return HistoryContext(
-            standalone_question="",  # set by caller via rewrite_standalone_question
             recent_turns=verbatim,
             older_summary=older_summary,
             turns_used=len(verbatim) + len(older_turns),

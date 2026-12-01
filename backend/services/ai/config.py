@@ -8,6 +8,15 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 
+from dotenv import load_dotenv
+
+# Load backend/.env before ANY os.getenv read below. This module can be
+# imported (and get_ai_config() called at chat_service import time) BEFORE
+# backend/config.py runs its own load_dotenv — without this, the first
+# get_ai_config() freezes an empty key into the lru_cache for the process.
+from pathlib import Path
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -30,7 +39,7 @@ class AIConfig:
     nebius_api_key: str = os.getenv("NEBIUS_API_KEY", "")
     nebius_base_url: str = os.getenv("NEBIUS_BASE_URL", "https://api.studio.nebius.ai/v1")
     response_model: str = os.getenv(
-        "RAG_RESPONSE_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        "RAG_RESPONSE_MODEL", "google/gemma-3-27b-it"
     )
     generation_timeout: float = _env_float("RAG_GENERATION_TIMEOUT", 120.0)
     max_output_tokens: int = _env_int("RAG_MAX_OUTPUT_TOKENS", 2000)
@@ -59,8 +68,13 @@ class AIConfig:
     intent_classifier: str = os.getenv("INTENT_CLASSIFIER", "jev")
     intent_confidence_floor: float = _env_float("RAG_INTENT_CONFIDENCE_FLOOR", 0.6)
     intent_timeout: float = _env_float("RAG_INTENT_TIMEOUT", 8.0)
-    typesafe_api_key: str = os.getenv("TYPESAFE_API_KEY", "")
-    typesafe_base_url: str = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai/v1")
+    # Official docs name the key JEV_AI_API_KEY; TYPESAFE_* kept as fallback.
+    typesafe_api_key: str = os.getenv("JEV_AI_API_KEY", "") or os.getenv(
+        "TYPESAFE_API_KEY", ""
+    )
+    typesafe_base_url: str = os.getenv("JEV_BASE_URL", "") or os.getenv(
+        "TYPESAFE_BASE_URL", "https://jev-ai.pro/api"
+    )
     typesafe_model: str = os.getenv("TYPESAFE_MODEL", "jev-latest")
 
     # --- Multi-intent decomposition (compound queries) ---

@@ -53,23 +53,49 @@ class _PassthroughClassifier(BaseIntentClassifier):
 
 
 class IntentClassifierService:
-    """Wraps the configured classifier with the fail-open guardrail:
+    """Guardrailed classifier with a full failover chain:
 
-    classification errors, unknown labels and sub-threshold confidence all
-    fall back to the default intent — a broken classifier must never break
-    the chat flow.
+    1. deterministic greeting rule (no model call) → chit_chat — greetings
+       are answered as greetings even with every provider down
+    2. primary classifier (Jev)
+    3. fallback classifier (LLM via gateway)
+    4. default document_qa — a broken classifier never breaks the chat flow.
     """
 
-    def __init__(self, classifier: BaseIntentClassifier, confidence_floor: float) -> None:
+    def __init__(
+        self,
+        classifier: BaseIntentClassifier,
+        confidence_floor: float,
+        fallback: BaseIntentClassifier | None = None,
+    ) -> None:
         self.classifier = classifier
+        self.fallback = fallback
         self.confidence_floor = confidence_floor
 
     def classify(self, query: str, history_snippet: str, timeout: float) -> ClassificationResult:
+        from services.ai.classifiers.base import is_greeting
+
+        if is_greeting(query):
+            return ClassificationResult(INTENT_CHIT_CHAT, 1.0, "rule")
+
         try:
             result = self.classifier.classify(query, history_snippet, timeout)
         except Exception as exc:
-            logger.warning("Intent classification failed (%s); defaulting to document_qa", exc)
-            return normalize_intent(INTENT_DOCUMENT_QA, 0.0, "fail_open")
+            logger.warning(
+                "Intent classifier %r failed (%s); trying fallback",
+                getattr(self.classifier, "name", "?"), exc,
+            )
+            if self.fallback is not None:
+                try:
+                    return self._apply_floor(
+                        self.fallback.classify(query, history_snippet, timeout)
+                    )
+                except Exception as fallback_exc:
+                    logger.warning("Fallback intent classifier failed (%s)", fallback_exc)
+            return ClassificationResult(INTENT_DOCUMENT_QA, 0.0, "fail_open")
+        return self._apply_floor(result)
+
+    def _apply_floor(self, result: ClassificationResult) -> ClassificationResult:
         if result.confidence < self.confidence_floor:
             logger.info(
                 "Intent confidence %.2f below floor %.2f; defaulting to document_qa",
@@ -85,4 +111,21 @@ def get_intent_classifier_service() -> IntentClassifierService:
     return IntentClassifierService(
         classifier=build_intent_classifier(),
         confidence_floor=config.intent_confidence_floor,
+        fallback=get_llm_fallback_classifier(),
     )
+
+
+def get_llm_fallback_classifier() -> BaseIntentClassifier | None:
+    try:
+        from services.ai.classifiers.llm import LLMIntentClassifier
+        from services.ai.gateways.registry import build_generation_gateway
+
+        config = get_ai_config()
+        classifier = LLMIntentClassifier(
+            gateway=build_generation_gateway(), model=config.response_model
+        )
+        logger.info("LLM fallback intent classifier ready (%s)", config.response_model)
+        return classifier
+    except Exception as exc:
+        logger.warning("LLM fallback classifier unavailable (%s)", exc)
+        return None

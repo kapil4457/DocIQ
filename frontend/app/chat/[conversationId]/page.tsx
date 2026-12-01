@@ -1,0 +1,462 @@
+"use client";
+
+import { Suspense, use, useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import Link from "next/link";
+import {
+  FileText,
+  Loader2,
+  Send,
+  Sparkles,
+  SlidersHorizontal,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { useAuth } from "@/lib/auth";
+import {
+  getMessages,
+  listGlobalDocuments,
+  listWorkspaceDocuments,
+  sendMessage,
+  type ChatMessageDTO,
+  type DocumentOption,
+} from "@/lib/chat";
+import { SourcesDialog, type SourcesDialogState } from "@/components/chat/sources-dialog";
+
+export default function ConversationPage({
+  params,
+}: PageProps<"/chat/[conversationId]">) {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex flex-1 items-center justify-center">
+          <Loader2 className="size-6 animate-spin text-zinc-400" />
+        </div>
+      }
+    >
+      <ConversationInner params={params} />
+    </Suspense>
+  );
+}
+
+function ConversationInner({ params }: { params: Promise<{ conversationId: string }> }) {
+  const { conversationId } = use(params);
+  const router = useRouter();
+  const user = useAuth();
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const [messages, setMessages] = useState<ChatMessageDTO[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [input, setInput] = useState("");
+  const [docOptions, setDocOptions] = useState<DocumentOption[] | null>(null);
+  const [docFilterOpen, setDocFilterOpen] = useState(false);
+  const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
+  const [sourcesState, setSourcesState] = useState<SourcesDialogState>(null);
+  const [conversationScope, setConversationScope] = useState<{
+    workspaceId: string | null;
+    title: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!user) {
+      router.replace("/login");
+      return;
+    }
+    getMessages(conversationId)
+      .then(async (res) => {
+        setMessages(res.messages);
+        // Conversation scope/title come from the conversations list normally;
+        // the messages payload doesn't include them, so fetch the list once
+        // for the header. Failure is non-fatal.
+        try {
+          const { listConversations } = await import("@/lib/chat");
+          const list = await listConversations();
+          const convo = list.conversations.find((c) => c.id === conversationId);
+          if (convo) {
+            setConversationScope({ workspaceId: convo.workspace_id, title: convo.title });
+          }
+        } catch {
+          // non-fatal
+        }
+      })
+      .catch((err) =>
+        setLoadError(err instanceof Error ? err.message : "Failed to load conversation")
+      )
+      .finally(() => undefined);
+  }, [user, conversationId, router]);
+
+  const scope = conversationScope?.workspaceId ?? null;
+
+  // Document options for the filter (scope-aware).
+  useEffect(() => {
+    if (conversationScope === null) return;
+    (scope ? listWorkspaceDocuments(scope) : listGlobalDocuments())
+      .then((res) => setDocOptions(res.documents))
+      .catch(() => setDocOptions([]));
+  }, [scope, conversationScope]);
+
+  const scrollToBottom = useCallback(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, []);
+
+  useEffect(() => {
+    if (messages !== null) scrollToBottom();
+  }, [messages, pending, scrollToBottom]);
+
+  const handleSend = async () => {
+    const query = input.trim();
+    if (!query || pending) return;
+    setInput("");
+    setPending(true);
+    const localId = `local-${Date.now()}`;
+    setMessages((prev) => [
+      ...(prev ?? []),
+      {
+        id: localId,
+        role: "user",
+        category: "query",
+        content: query,
+        citations: null,
+        metadata: null,
+        intent: null,
+        prompt_tokens: null,
+        completion_tokens: null,
+        latency_ms: null,
+        model: null,
+        provider: null,
+        status: "complete",
+        created_at: new Date().toISOString(),
+      },
+    ]);
+    scrollToBottom();
+    try {
+      const res = await sendMessage(
+        conversationId,
+        query,
+        selectedDocIds.size ? [...selectedDocIds] : undefined,
+      );
+      // Local optimistic user message is replaced by the server history on
+      // next load; append the retrieval + answer messages from the response.
+      const retrievalMessage: ChatMessageDTO = {
+        id: `retrieval-${res.answer.id}`,
+        role: "assistant",
+        category: "retrieval",
+        content: "[retrieval record]",
+        citations: null,
+        metadata: {
+          retrieval: {
+            chunks_found: res.retrieved.length,
+            sources: res.retrieved,
+          },
+        },
+        intent: res.answer.intent,
+        prompt_tokens: null,
+        completion_tokens: null,
+        latency_ms: null,
+        model: null,
+        provider: null,
+        status: "complete",
+        created_at: new Date().toISOString(),
+      };
+      setMessages((prev) => [
+        // Keep the optimistic user message, adopting the server's id so it
+        // matches a future history reload.
+        ...(prev ?? []).map((m) => (m.id === localId ? { ...m, id: res.user_message_id } : m)),
+        retrievalMessage,
+        res.answer,
+      ]);
+    } catch (err) {
+      // The backend persists a failed-answer row for gateway errors; reload
+      // the authoritative history so the user sees the failure state. Other
+      // errors (validation, 404) surface as a banner without losing the thread.
+      const msg = err instanceof Error ? err.message : "Failed to send";
+      try {
+        const res = await getMessages(conversationId);
+        setMessages(res.messages);
+        setLoadError(msg);
+      } catch {
+        setLoadError(msg);
+        /* keep local state */
+      }
+    } finally {
+      setPending(false);
+      inputRef.current?.focus();
+    }
+  };
+
+  if (loadError && messages === null) {
+    return (
+      <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8">
+        <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">
+          {loadError}
+        </p>
+        <p className="mt-3 text-sm text-zinc-500 dark:text-zinc-400">
+          <Link href="/chat" className="underline">
+            Back to conversations
+          </Link>
+        </p>
+      </main>
+    );
+  }
+
+  const visible = messages ?? [];
+
+  return (
+    <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-6">
+      <header className="mb-4 flex items-center justify-between">
+        <div className="min-w-0">
+          <h1 className="truncate text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+            {conversationScope?.title ?? "Conversation"}
+          </h1>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            {conversationScope?.workspaceId ? "Workspace documents + global" : "Global documents"}
+          </p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="cursor-pointer"
+          onClick={() => setDocFilterOpen((v) => !v)}
+        >
+          <SlidersHorizontal className="size-4" />
+          Documents
+          {selectedDocIds.size > 0 && (
+            <Badge className="bg-zinc-950 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
+              {selectedDocIds.size}
+            </Badge>
+          )}
+        </Button>
+      </header>
+
+      {docFilterOpen && (
+        <DocumentFilter
+          options={docOptions}
+          selected={selectedDocIds}
+          onToggle={(id) =>
+            setSelectedDocIds((prev) => {
+              const next = new Set(prev);
+              if (next.has(id)) next.delete(id);
+              else next.add(id);
+              return next;
+            })
+          }
+          onClear={() => setSelectedDocIds(new Set())}
+        />
+      )}
+
+      <div className="flex-1 space-y-4 overflow-y-auto py-2">
+        {visible.length === 0 && !pending && (
+          <div className="mt-16 flex flex-col items-center gap-3 text-center">
+            <Sparkles className="size-8 text-zinc-300 dark:text-zinc-700" />
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+              Hi, I&apos;m DocuMate — ask me anything about your documents.
+              Answers are grounded in the latest available versions with
+              citations.
+            </p>
+          </div>
+        )}
+
+        {visible.map((m) => {
+          // Retrieval audit rows stay in the database for support, but are
+          // not rendered — the end-user UI stays clean.
+          if (m.category === "retrieval") return null;
+
+          if (m.role === "user") {
+            return (
+              <div key={m.id} className="flex justify-end">
+                <div className="max-w-[80%] rounded-2xl rounded-br-sm bg-zinc-950 px-4 py-2.5 text-sm text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
+                  {m.content}
+                </div>
+              </div>
+            );
+          }
+
+          // assistant answer
+          const citations = m.citations?.sources ?? [];
+          return (
+            <div key={m.id} className="space-y-1.5">
+              <div className="flex justify-start">
+                <div
+                  className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed ${
+                    m.status === "failed"
+                      ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
+                      : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50"
+                  }`}
+                >
+                  <AnswerText content={m.content} onCitation={(n) => {
+                    const c = citations.find((x) => x.source_no === n);
+                    if (c) setSourcesState({ title: "Source", citations: [c] });
+                  }} />
+                  {m.status === "degraded" && (
+                    <p className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-700 dark:bg-amber-950/40 dark:text-amber-400">
+                      Some sources could not be matched to the answer — showing all sources.
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pl-1">
+                {m.latency_ms !== null && (
+                  <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                    {(m.latency_ms / 1000).toFixed(1)}s
+                  </span>
+                )}
+                {m.status === "degraded" && citations.length > 0 && (
+                  <button
+                    onClick={() =>
+                      setSourcesState({ title: "Sources", citations })
+                    }
+                    className="flex cursor-pointer items-center gap-1 rounded-full border border-zinc-200/80 px-2 py-0.5 text-[10px] text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                  >
+                    <FileText className="size-3" />
+                    View sources
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+        {pending && (
+          <div className="flex justify-start">
+            <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
+              <Loader2 className="size-4 animate-spin text-zinc-400" />
+              <span className="text-sm text-zinc-400">Searching documents and drafting…</span>
+            </div>
+          </div>
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      <div className="sticky bottom-0 mt-2 bg-zinc-50/90 pt-2 backdrop-blur dark:bg-zinc-950/90">
+        <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white p-2 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+          <Input
+            ref={inputRef}
+            placeholder="Ask about your documents…"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            disabled={pending}
+            maxLength={2000}
+            className="border-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
+          />
+          <Button
+            size="icon"
+            onClick={handleSend}
+            disabled={pending || !input.trim()}
+            className="cursor-pointer disabled:cursor-not-allowed"
+            aria-label="Send"
+          >
+            <Send className="size-4" />
+          </Button>
+        </div>
+      </div>
+
+      <SourcesDialog state={sourcesState} onOpenChange={(o) => !o && setSourcesState(null)} />
+    </main>
+  );
+}
+
+/** Renders answer text with clickable [n] citation markers. */
+function AnswerText({
+  content,
+  onCitation,
+}: {
+  content: string;
+  onCitation: (n: number) => void;
+}) {
+  // Matches single [1] and combined [1, 3] citation markers.
+  const parts = content.split(/(\[\s*\d{1,2}(?:\s*,\s*\d{1,2})*\s*\])/g);
+  return (
+    <p className="whitespace-pre-wrap">
+      {parts.map((part, i) => {
+        const group = part.match(/^\[\s*(\d{1,2}(?:\s*,\s*\d{1,2})*)\s*\]$/);
+        if (group) {
+          const numbers = group[1].split(",").map((n) => Number(n.trim()));
+          return (
+            <span key={i}>
+              {numbers.map((n, j) => (
+                <button
+                  key={j}
+                  onClick={() => onCitation(n)}
+                  title={`Show source [${n}]`}
+                  className="mx-0.5 -translate-y-0.5 inline-flex h-3.5 min-w-3.5 cursor-pointer items-center justify-center rounded-full bg-zinc-950/10 px-1 align-super text-[9px] font-semibold text-zinc-700 transition-colors hover:bg-zinc-950 hover:text-zinc-50 dark:bg-zinc-100/20 dark:text-zinc-200 dark:hover:bg-zinc-100 dark:hover:text-zinc-950"
+                >
+                  {n}
+                </button>
+              ))}
+            </span>
+          );
+        }
+        return <span key={i}>{part}</span>;
+      })}
+    </p>
+  );
+}
+
+function DocumentFilter({
+  options,
+  selected,
+  onToggle,
+  onClear,
+}: {
+  options: DocumentOption[] | null;
+  selected: Set<string>;
+  onToggle: (id: string) => void;
+  onClear: () => void;
+}) {
+  return (
+    <div className="mb-3 rounded-2xl border border-zinc-200/80 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
+      <div className="mb-2 flex items-center justify-between">
+        <p className="text-xs font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+          Search scope
+        </p>
+        {selected.size > 0 && (
+          <button
+            onClick={onClear}
+            className="cursor-pointer text-xs text-zinc-500 underline hover:text-zinc-700 dark:text-zinc-400"
+          >
+            Clear ({selected.size} selected)
+          </button>
+        )}
+      </div>
+      {options === null ? (
+        <Loader2 className="size-4 animate-spin text-zinc-400" />
+      ) : options.length === 0 ? (
+        <p className="text-sm text-zinc-400">No documents available yet.</p>
+      ) : (
+        <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+          {options.map((d) => {
+            const active = selected.has(d.documentId);
+            return (
+              <button
+                key={d.documentId}
+                onClick={() => onToggle(d.documentId)}
+                className={`flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                  active
+                    ? "border-zinc-950 bg-zinc-950 text-zinc-50 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-950"
+                    : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                }`}
+              >
+                <FileText className="size-3" />
+                <span className="max-w-52 truncate">{d.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <p className="mt-2 text-[11px] text-zinc-400 dark:text-zinc-500">
+        {selected.size === 0
+          ? "All documents in scope are searched."
+          : `Restricted to ${selected.size} selected document${selected.size === 1 ? "" : "s"}.`}
+      </p>
+    </div>
+  );
+}

@@ -41,7 +41,7 @@ class JevIntentClassifier(BaseIntentClassifier):
     def __init__(self, api_key: str, base_url: str, model: str) -> None:
         base_url = (base_url or "").rstrip("/")
         if not api_key:
-            raise IntentClassifierError("TYPESAFE_API_KEY is required for the Jev classifier")
+            raise IntentClassifierError("JEV_AI_API_KEY is required for the Jev classifier")
         self.base_url = base_url
         self.model = model
         self._session = requests.Session()
@@ -57,6 +57,8 @@ class JevIntentClassifier(BaseIntentClassifier):
             "state": state,
             "questions": {
                 "intent": {
+                    # Official SDK `choice(question, options)` serializes the
+                    # option set as an object map with null values.
                     "type": "choice",
                     "instructions": (
                         "Classify the user's latest message intent. "
@@ -65,7 +67,7 @@ class JevIntentClassifier(BaseIntentClassifier):
                         "ACROSS document versions or over time. "
                         "'chit_chat' = greetings, small talk, or anything unrelated to documents."
                     ),
-                    "criteria": list(KNOWN_INTENTS),
+                    "criteria": {label: None for label in KNOWN_INTENTS},
                 },
                 # Same request, second question: multi-intent gate. Jev's
                 # calibrated Bool is what decides whether the (more expensive)
@@ -84,8 +86,9 @@ class JevIntentClassifier(BaseIntentClassifier):
 
         started = time.perf_counter()
         try:
+            # The SDK appends /v1/systemone to the baseURL — same wire contract.
             response = self._session.post(
-                f"{self.base_url}/systemone",
+                f"{self.base_url}/v1/systemone",
                 json=payload,
                 headers=self._headers,
                 timeout=timeout,
@@ -110,39 +113,65 @@ class JevIntentClassifier(BaseIntentClassifier):
         )
         return normalize_intent(label, confidence, self.name, is_compound=is_compound)
 
-    # -- response parsing (defensive; docs don't fix the Choice shape) ---------
+    # -- response parsing (defensive; docs show answers.<name>.choice via the
+    #    SDK, but the raw JSON shape for confidence fields isn't fixed) -------
 
     @staticmethod
     def _extract_decision(body: Any, question_name: str) -> tuple[str | None, float | None]:
-        """Walk the response JSON looking for our intent labels and a confidence.
+        """Resolve the Choice decision for one question.
 
-        Prefers the value under ``question_name`` when the shape is a keyed
-        questions dict; falls back to a whole-body search otherwise.
+        Order of preference (all defensive):
+        1. body["answers"][question_name]  — documented SDK response path
+           (response.answers.category.choice)
+        2. body[question_name]             — flat keyed shape
+        3. whole-body recursive scan       — last resort
         """
-        question = body.get(question_name) if isinstance(body, dict) else None
-        if question is not None:
-            label, confidence = JevIntentClassifier._scan(question)
-            if label is not None:
-                return label, confidence
+        if isinstance(body, dict):
+            answers = body.get("answers")
+            if isinstance(answers, dict) and question_name in answers:
+                label, confidence = JevIntentClassifier._scan(answers[question_name])
+                if label is not None:
+                    return label, confidence
+            question = body.get(question_name)
+            if question is not None:
+                label, confidence = JevIntentClassifier._scan(question)
+                if label is not None:
+                    return label, confidence
         return JevIntentClassifier._scan(body)
 
     @staticmethod
     def _extract_bool(body: Any, question_name: str) -> bool | None:
-        """Defensive Bool (noul) extraction: prefer the keyed question, then
-        search the whole body for a boolean under a matching name."""
-        question = body.get(question_name) if isinstance(body, dict) else None
-        if question is not None:
-            found = JevIntentClassifier._scan_bool(question)
-            if found is not None:
-                return found
+        """Defensive Bool (noul) extraction, same preference order as Choice."""
+        if isinstance(body, dict):
+            answers = body.get("answers")
+            if isinstance(answers, dict) and question_name in answers:
+                found = JevIntentClassifier._scan_bool(answers[question_name])
+                if found is not None:
+                    return found
+            question = body.get(question_name)
+            if question is not None:
+                found = JevIntentClassifier._scan_bool(question)
+                if found is not None:
+                    return found
         return JevIntentClassifier._scan_bool(body, name_hint=question_name)
 
     @staticmethod
     def _scan(node: Any) -> tuple[str | None, float | None]:
+        """Find a Choice label + its confidence.
+
+        Verified live response shape (per question):
+          {"type": "choice", "choice": "<label>",
+           "probabilities": {label: p, ...}, "confidence": <aggregate p>}
+        Two-pass per dict: collect numeric confidence/probabilities FIRST,
+        then search values for the label — otherwise the label's early return
+        skips the sibling confidence field. When a per-label probabilities map
+        exists, the chosen label's own probability wins over the aggregate.
+        """
         confidence: float | None = None
+        probabilities: dict | None = None
 
         def walk(inner: Any) -> str | None:
-            nonlocal confidence
+            nonlocal confidence, probabilities
             if isinstance(inner, str):
                 for known in KNOWN_INTENTS:
                     if inner.strip().lower() == known:
@@ -150,11 +179,14 @@ class JevIntentClassifier(BaseIntentClassifier):
                 return None
             if isinstance(inner, dict):
                 for key, value in inner.items():
-                    if isinstance(value, (int, float)) and key.lower() in (
+                    lk = str(key).lower()
+                    if isinstance(value, (int, float)) and lk in (
                         "confidence", "probability", "calibrated_probability", "score",
                     ):
                         if confidence is None:
                             confidence = float(value)
+                    if lk == "probabilities" and isinstance(value, dict):
+                        probabilities = value
                 for value in inner.values():
                     found = walk(value)
                     if found:
@@ -168,17 +200,29 @@ class JevIntentClassifier(BaseIntentClassifier):
             return None
 
         label = walk(node)
+        if label is not None and probabilities and isinstance(probabilities, dict):
+            per_label = probabilities.get(label)
+            if isinstance(per_label, (int, float)):
+                confidence = float(per_label)
         return label, confidence
 
     @staticmethod
     def _scan_bool(node: Any, name_hint: str | None = None) -> bool | None:
-        """Find a boolean decision; keyed lookup first, then a loose search."""
+        """Find a Bool (noul) decision; keyed lookup first, then a loose search.
+
+        Verified live shape: {"type": "noul", "noul": <probability>} — the
+        numeric noul field is P(true), so >= 0.5 means true.
+        """
         if isinstance(node, bool):
             return node
         if isinstance(node, dict):
             for key, value in node.items():
+                lk = str(key).lower()
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    if lk == "noul" or (name_hint is not None and name_hint.lower() == lk):
+                        return value >= 0.5
                 if isinstance(value, bool) and (
-                    name_hint is None or name_hint.lower() in str(key).lower()
+                    name_hint is None or name_hint.lower() in lk
                 ):
                     return value
             for value in node.values():

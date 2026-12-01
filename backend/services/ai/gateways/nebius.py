@@ -140,8 +140,31 @@ class NebiusGateway(BaseGateway):
 
         usage = body.get("usage") or {}
         tool_calls = message.get("tool_calls")
+
+        text = (message.get("content") or "").strip()
+        if not text and choice.get("finish_reason") == "length":
+            # Reasoning models spend the completion budget on thinking before
+            # emitting content — make that diagnosable instead of a silent
+            # empty answer.
+            reasoning_tokens = (usage.get("completion_tokens_details") or {}).get(
+                "reasoning_tokens"
+            )
+            if reasoning_tokens:
+                raise GatewayError(
+                    f"Model {self.provider_name}/{self.model if hasattr(self, 'model') else ''} "
+                    f"spent {reasoning_tokens} tokens on reasoning and hit the "
+                    f"output cap before answering — raise RAG_MAX_OUTPUT_TOKENS "
+                    f"or switch RAG_RESPONSE_MODEL to a non-reasoning model "
+                    f"(e.g. google/gemma-3-27b-it)."
+                )
+        if not text and choice.get("finish_reason") == "length":
+            raise GatewayError(
+                "Generation hit the output cap before producing content — "
+                "raise RAG_MAX_OUTPUT_TOKENS."
+            )
+
         return GenerationResult(
-            text=(message.get("content") or "").strip(),
+            text=text,
             model=body.get("model", ""),
             prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"),

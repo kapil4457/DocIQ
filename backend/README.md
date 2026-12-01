@@ -65,7 +65,7 @@ See [.env.example](.env.example). Key invariants:
 
 - `RAG_EMBEDDING_DIMENSIONS` must equal the `document_chunks.embedding` column
   dimension and the ingestion-side model — mismatch fails fast at startup.
-- `INTENT_CLASSIFIER=jev` uses TypeSafe Jev (`TYPESAFE_API_KEY`); the LLM
+- `INTENT_CLASSIFIER=jev` uses TypeSafe Jev (`JEV_AI_API_KEY`); the LLM
   fallback (`INTENT_CLASSIFIER=llm`) routes through the Nebius gateway.
 - Intent misses fail open to `document_qa` — wrong routing is always the safe
   kind of wrong (old document versions are never mixed into normal answers).
@@ -80,6 +80,6 @@ uvicorn main:app --reload
 ## Verification
 
 - `e2e-style check` for ingestion side: see `../document_service/e2e_flow_test.py`
-- RAG live check (requires `NEBIUS_API_KEY` + `TYPESAFE_API_KEY` in `.env`):
+- RAG live check (requires `NEBIUS_API_KEY` + `JEV_AI_API_KEY` in `.env`):
   `python verify_rag.py` — runs one real query end-to-end and prints the
   answer, citations and usage.

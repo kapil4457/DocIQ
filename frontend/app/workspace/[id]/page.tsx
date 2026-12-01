@@ -5,7 +5,6 @@ import { createPortal } from "react-dom";
 import { uploadDocument, createUploadKeyTracker, mediaTypeFor } from "@/lib/upload";
 import { useToastHelpers } from "@/components/ui/toast";
 import {
-  SendHorizontal,
   ArrowLeft,
   Loader2,
   FileText,
@@ -23,10 +22,13 @@ import {
   Download,
   ShieldAlert,
   Info,
+  MessageSquare,
+  Plus,
 } from "lucide-react";
 
 const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -34,13 +36,7 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogHeader, DialogTitle, DialogDescription, DialogClose } from "@/components/ui/dialog";
 import { useAuth } from "@/lib/auth";
 import { apiFetch } from "@/lib/api";
-
-interface Message {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  pending?: boolean;
-}
+import { createConversation, listConversations, type ConversationDTO } from "@/lib/chat";
 
 interface WorkspaceDetail {
   id: string;
@@ -77,9 +73,8 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
   const user = useAuth();
   const [workspace, setWorkspace] = useState<WorkspaceDetail | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState("");
-  const [sending, setSending] = useState(false);
+  const [conversations, setConversations] = useState<ConversationDTO[] | null>(null);
+  const [creatingConversation, setCreatingConversation] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
@@ -89,7 +84,6 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
   const [docCount, setDocCount] = useState<number | null>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
 
   const isCreator = workspace?.creatorId === user?.userId;
   const canManage = isCreator || user?.role === "org_super_admin";
@@ -112,9 +106,41 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
     loadWorkspace();
   }, [loadWorkspace]);
 
+  // Conversations linked to THIS workspace (the current user's threads only —
+  // conversations are user-owned). The standalone /chat page is the hub for
+  // global-scope and cross-scope browsing.
+  const loadConversations = useCallback(() => {
+    if (id === "new") return;
+    listConversations(id)
+      .then((res) => setConversations(res.conversations))
+      .catch(() => setConversations([]));
+  }, [id]);
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    loadConversations();
+  }, [loadConversations]);
+
+  // Document count is visible from the start — fetched independently of the
+  // Documents panel (which only loads its full list once opened).
+  useEffect(() => {
+    if (id === "new") return;
+    apiFetch<{ total: number }>(`/document/list?workspaceId=${id}&page=1&pageSize=1`)
+      .then((res) => setDocCount(res.total))
+      .catch(() => setDocCount(null));
+  }, [id, workspace?.id]);
+
+  const startConversation = async () => {
+    if (creatingConversation) return;
+    setCreatingConversation(true);
+    try {
+      const res = await createConversation(id, "New conversation");
+      router.push(`/chat/${res.conversation.id}`);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setCreatingConversation(false);
+    }
+  };
 
   const openMenu = () => {
     if (menuOpen) {
@@ -127,43 +153,6 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
       setMenuPos({ top: rect.bottom + 4, left: rect.right - 224 });
     }
     setMenuOpen(true);
-  };
-
-  const send = async () => {
-    const content = input.trim();
-    if (!content || sending) return;
-    const userMsg: Message = { id: crypto.randomUUID(), role: "user", content };
-    setMessages((m) => [...m, userMsg]);
-    setInput("");
-    setSending(true);
-
-    const pendingId = crypto.randomUUID();
-    setMessages((m) => [...m, { id: pendingId, role: "assistant", content: "", pending: true }]);
-
-    try {
-      // TODO: stream assistant responses from the chat endpoint
-      await new Promise((r) => setTimeout(r, 1200));
-      setMessages((m) =>
-        m.map((msg) =>
-          msg.id === pendingId
-            ? {
-                ...msg,
-                pending: false,
-                content:
-                  "This is a placeholder response. The chat backend isn't connected yet. Once it is, answers will cite your uploaded documents here.",
-              }
-            : msg
-        )
-      );
-    } catch {
-      setMessages((m) =>
-        m.map((msg) =>
-          msg.id === pendingId ? { ...msg, pending: false, content: "Something went wrong. Try again." } : msg
-        )
-      );
-    } finally {
-      setSending(false);
-    }
   };
 
   if (workspaceError) {
@@ -224,69 +213,62 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
       </div>
 
       <div className="flex-1 overflow-y-auto py-6">
-        {messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center text-center">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+            Conversations
+          </h2>
+          <Button
+            size="sm"
+            onClick={startConversation}
+            disabled={creatingConversation}
+            className="cursor-pointer disabled:cursor-not-allowed"
+          >
+            {creatingConversation ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
+            New conversation
+          </Button>
+        </div>
+
+        {conversations === null ? (
+          <div className="flex justify-center py-10">
+            <Loader2 className="size-5 animate-spin text-zinc-400" />
+          </div>
+        ) : conversations.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center py-10 text-center">
             <span className="flex size-12 items-center justify-center rounded-2xl bg-zinc-950/5 dark:bg-white/10">
-              <FileText className="size-6 text-zinc-500 dark:text-zinc-400" />
+              <MessageSquare className="size-6 text-zinc-500 dark:text-zinc-400" />
             </span>
-            <h2 className="mt-4 text-base font-semibold">Start the conversation</h2>
+            <h3 className="mt-4 text-base font-semibold">No conversations yet</h3>
             <p className="mt-1.5 max-w-sm text-sm text-zinc-500 dark:text-zinc-400">
-              Ask a question about your documents, or upload some first for grounded answers.
+              Start one and DocuMate will answer questions about this
+              workspace&apos;s documents — with citations from the latest
+              available versions.
             </p>
           </div>
         ) : (
-          <ul className="space-y-6">
-            {messages.map((msg) => (
-              <li key={msg.id} className={`flex animate-in rise-in-sm duration-300 ease-out-soft ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
-                <div
-                  className={
-                    msg.role === "user"
-                      ? "max-w-[80%] rounded-2xl rounded-br-md bg-zinc-950 px-4 py-2.5 text-sm leading-6 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950"
-                      : "max-w-[80%] rounded-2xl rounded-bl-md border border-zinc-200/70 bg-white px-4 py-2.5 text-sm leading-6 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
-                  }
+          <ul className="space-y-2">
+            {conversations.map((c) => (
+              <li key={c.id}>
+                <Link
+                  href={`/chat/${c.id}`}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
                 >
-                  {msg.pending ? (
-                    <span className="flex items-center gap-1.5 py-0.5">
-                      <span className="size-1.5 animate-bounce rounded-full bg-zinc-400 [animation-delay:0ms]" />
-                      <span className="size-1.5 animate-bounce rounded-full bg-zinc-400 [animation-delay:150ms]" />
-                      <span className="size-1.5 animate-bounce rounded-full bg-zinc-400 [animation-delay:300ms]" />
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <MessageSquare className="size-4 shrink-0 text-zinc-400" />
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-medium text-zinc-950 dark:text-zinc-50">
+                        {c.title}
+                      </span>
+                      <span className="block text-xs text-zinc-500 dark:text-zinc-400">
+                        {new Date(c.created_at).toLocaleString()}
+                      </span>
                     </span>
-                  ) : (
-                    msg.content
-                  )}
-                </div>
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-zinc-400" />
+                </Link>
               </li>
             ))}
           </ul>
         )}
-        <div ref={bottomRef} />
-      </div>
-
-      <div className="sticky bottom-0 bg-gradient-to-t from-zinc-50 via-zinc-50 to-transparent pb-4 pt-2 dark:from-zinc-950 dark:via-zinc-950">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            send();
-          }}
-          className="flex items-end gap-2 rounded-2xl border border-zinc-200 bg-white p-2 shadow-lg shadow-zinc-950/5 dark:border-zinc-800 dark:bg-zinc-900"
-        >
-          <textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                send();
-              }
-            }}
-            placeholder="Ask about your documents…"
-            rows={1}
-            className="max-h-32 min-h-10 flex-1 resize-none bg-transparent px-3 py-2 text-sm outline-none placeholder:text-zinc-400"
-          />
-          <Button type="submit" size="icon" disabled={!input.trim() || sending} aria-label="Send message">
-            {sending ? <Loader2 className="size-4 animate-spin" /> : <SendHorizontal className="size-4" />}
-          </Button>
-        </form>
       </div>
 
       <RenameDialog

@@ -36,7 +36,11 @@ from services.ai.rag.history import HistoryService
 from services.ai.rag.answer import AnswerService
 from services.ai.tokens import PromptBudget
 from services.ai.classifiers.registry import get_intent_classifier_service
-from services.ai.classifiers.base import INTENT_DOCUMENT_QA, INTENT_CHIT_CHAT
+from services.ai.classifiers.base import (
+    INTENT_DOCUMENT_QA,
+    INTENT_CHIT_CHAT,
+    is_greeting,
+)
 from services.ai.rag.answer import synthesize_answers
 
 logger = logging.getLogger("app.ai.rag.orchestrator")
@@ -98,9 +102,34 @@ class RagOrchestrator:
             # ("did they change anything about it?" → "...about clause 4.2
             # of the supplier agreement?"), which is what makes anaphoric
             # queries classifiable at all.
-            recent_turns = self.history.fetch_turns(db, conversation.id)
+            recent_turns = self.history.fetch_turns(
+                db, conversation.id, exclude_message_id=user_message.id
+            )
 
             budget = PromptBudget.resolve(config)
+
+            # 3a. Deterministic greeting short-circuit: a pure greeting is
+            # ALWAYS answered conversationally — no rewrite, no classification
+            # call, no retrieval. Works even with every AI provider down.
+            if is_greeting(query):
+                intent_label = INTENT_CHIT_CHAT
+                retrieval_metadata["intent"] = {
+                    "label": INTENT_CHIT_CHAT,
+                    "confidence": 1.0,
+                    "classifier": "rule",
+                }
+                history_context = self.history.build_history_context(
+                    db, conversation, recent_turns, budget,
+                    gateway_timeout=config.generation_timeout,
+                )
+                return self._answer_chit_chat(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    history_context=history_context,
+                    retrieval_metadata=retrieval_metadata,
+                    started=started,
+                )
 
             # 3. Standalone question + verbatim/summary history split.
             standalone = self.history.rewrite_standalone_question(
@@ -110,7 +139,6 @@ class RagOrchestrator:
                 db, conversation, recent_turns, budget,
                 gateway_timeout=config.generation_timeout,
             )
-            history_context.standalone_question = standalone
             db.commit()  # persist cached history summary if rebuilt
 
             # 4. Intent classification on the REWRITTEN question + snippet.
@@ -150,6 +178,19 @@ class RagOrchestrator:
                     budget=budget,
                     started=started,
                     document_ids=document_ids,
+                )
+
+            # 5b. Chit-chat flow: greetings/small talk get a conversational
+            # reply — no retrieval, no citations (a "hello" should never be
+            # answered with "couldn't find anything in your documents").
+            if intent_label == INTENT_CHIT_CHAT:
+                return self._answer_chit_chat(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    history_context=history_context,
+                    retrieval_metadata=retrieval_metadata,
+                    started=started,
                 )
 
             # 5. Embed the standalone question (dimension-guarded).
@@ -265,6 +306,99 @@ class RagOrchestrator:
             db.add(assistant)
             db.commit()
             raise
+
+    # -- chit-chat path ---------------------------------------------------------
+
+    _CHAT_SYSTEM = (
+        "You are DocuMate, DocIQ's document chat assistant. Your name is "
+        "DocuMate — introduce yourself as DocuMate if asked who you are. "
+        "The user is greeting or making small talk. Respond warmly but "
+        "professionally. Never use emojis or decorative symbols. "
+        "You can briefly mention that you answer questions about their "
+        "uploaded documents, but do not invent document content and do "
+        "not run through a search for this message."
+    )
+
+    _CHAT_FOLLOWUP_SYSTEM = (
+        "You are DocuMate, DocIQ's document chat assistant. You have ALREADY "
+        "introduced yourself earlier in this conversation — do not repeat "
+        "your name or introduction. The user is greeting or making small "
+        "talk again. Reply with a brief, warm, professional acknowledgment "
+        "(one or two sentences). Never use emojis or decorative symbols. "
+        "Do not give the user instructions or commands — no 'please upload', "
+        "'now tell me' or similar imperative phrasing; instead acknowledge "
+        "their message kindly and let them know you are happy to help with "
+        "their documents whenever they need it. Do not invent document "
+        "content and do not run a document search for this message."
+    )
+
+    def _answer_chit_chat(
+        self,
+        db: Session,
+        *,
+        conversation: ChatConversation,
+        query: str,
+        history_context,
+        retrieval_metadata: dict,
+        started: float,
+    ) -> ChatMessage:
+        """Conversational reply for greetings/small talk: no retrieval, no citations.
+
+        First chit-chat exchange uses the intro prompt; any later greeting in
+        the SAME conversation switches to the short follow-up prompt so DocuMate
+        never repeats the full self-introduction turn after turn.
+        """
+        config = self.config
+        gateway = self._gateway_lazy()
+
+        prior_chit_chat = (
+            db.query(ChatMessage)
+            .filter(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.category == MessageCategory.ANSWER,
+                ChatMessage.intent == INTENT_CHIT_CHAT,
+            )
+            .count()
+        )
+        system = (
+            self._CHAT_FOLLOWUP_SYSTEM
+            if prior_chit_chat > 0
+            else self._CHAT_SYSTEM
+        )
+
+        messages = [
+            {"role": turn["role"], "content": turn["content"]}
+            for turn in history_context.recent_turns
+        ]
+        messages.append({"role": "user", "content": query})
+
+        result = gateway.complete(
+            system=system,
+            messages=messages,
+            max_tokens=min(256, config.max_output_tokens),
+            temperature=0.5,
+            timeout=config.generation_timeout,
+            model=config.response_model,
+        )
+
+        assistant = ChatMessage(
+            conversation_id=conversation.id,
+            role=MessageRole.ASSISTANT,
+            category=MessageCategory.ANSWER,
+            content=result.text,
+            citations={"sources": []},
+            intent=INTENT_CHIT_CHAT,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            model=result.model or config.response_model,
+            provider=result.provider,
+            status="complete",
+            metadata_json={"chit_chat": True, **retrieval_metadata},
+        )
+        db.add(assistant)
+        db.commit()
+        return assistant
 
     # -- compound-query path ---------------------------------------------------
 

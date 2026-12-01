@@ -49,14 +49,21 @@ def create_conversation_handler(db: Session, user, payload) -> ChatConversation:
     return conversation
 
 
-def list_conversations_handler(db: Session, user) -> list[ChatConversation]:
-    return (
-        db.query(ChatConversation)
-        .filter(ChatConversation.user_id == user.id, ChatConversation.is_archived == False)  # noqa: E712
-        .order_by(ChatConversation.created_at.desc())
-        .limit(100)
-        .all()
+def list_conversations_handler(
+    db: Session, user, workspace_id: uuid.UUID | None = None
+) -> list[ChatConversation]:
+    """List the calling user's conversations.
+
+    workspace_id filter: only conversations linked to that workspace.
+    Without it: all the user's conversations (global + workspace) — the
+    /chat hub view.
+    """
+    query = db.query(ChatConversation).filter(
+        ChatConversation.user_id == user.id, ChatConversation.is_archived == False  # noqa: E712
     )
+    if workspace_id is not None:
+        query = query.filter(ChatConversation.workspace_id == workspace_id)
+    return query.order_by(ChatConversation.createdAt.desc()).limit(100).all()
 
 
 def _get_owned_conversation(db: Session, conversation_id: uuid.UUID, user) -> ChatConversation:
@@ -75,7 +82,7 @@ def get_messages_handler(db: Session, conversation_id: uuid.UUID, user) -> list[
     return (
         db.query(ChatMessage)
         .filter(ChatMessage.conversation_id == conversation.id)
-        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .order_by(ChatMessage.createdAt.asc(), ChatMessage.id.asc())
         .limit(200)
         .all()
     )
@@ -124,7 +131,7 @@ def send_message_handler(
             ChatMessage.conversation_id == conversation.id,
             ChatMessage.category == MessageCategory.RETRIEVAL,
         )
-        .order_by(ChatMessage.created_at.desc())
+        .order_by(ChatMessage.createdAt.desc())
         .first()
     )
     if retrieval_row and retrieval_row.metadata_json:
@@ -146,7 +153,7 @@ def _last_user_message_id(db: Session, conversation_id: uuid.UUID) -> uuid.UUID:
             ChatMessage.conversation_id == conversation_id,
             ChatMessage.role == MessageRole.USER,
         )
-        .order_by(ChatMessage.created_at.desc())
+        .order_by(ChatMessage.createdAt.desc())
         .first()
     )
     return row[0] if row else None
