@@ -79,9 +79,15 @@ def _get_owned_conversation(db: Session, conversation_id: uuid.UUID, user) -> Ch
 
 def get_messages_handler(db: Session, conversation_id: uuid.UUID, user) -> list[ChatMessage]:
     conversation = _get_owned_conversation(db, conversation_id, user)
+    # Tool interaction rows (TOOL_CALL/TOOL_RESULT) are persisted for support/
+    # debugging but are not part of the user-facing transcript.
     return (
         db.query(ChatMessage)
-        .filter(ChatMessage.conversation_id == conversation.id)
+        .filter(
+            ChatMessage.conversation_id == conversation.id,
+            ChatMessage.category != MessageCategory.TOOL_CALL,
+            ChatMessage.category != MessageCategory.TOOL_RESULT,
+        )
         .order_by(ChatMessage.createdAt.asc(), ChatMessage.id.asc())
         .limit(200)
         .all()
@@ -125,6 +131,19 @@ def send_message_handler(
 
     citations = (assistant.citations or {}).get("sources", [])
     retrieved = []
+    # Only THIS turn's retrieval record counts. The user message is the first
+    # row persisted in a turn, so a retrieval row from an earlier turn is
+    # always older than it — e.g. after a chit-chat turn (which writes no
+    # retrieval row), the previous QA turn's sources must not resurface.
+    last_user = (
+        db.query(ChatMessage)
+        .filter(
+            ChatMessage.conversation_id == conversation.id,
+            ChatMessage.role == MessageRole.USER,
+        )
+        .order_by(ChatMessage.createdAt.desc(), ChatMessage.id.desc())
+        .first()
+    )
     retrieval_row = (
         db.query(ChatMessage)
         .filter(
@@ -134,7 +153,12 @@ def send_message_handler(
         .order_by(ChatMessage.createdAt.desc())
         .first()
     )
-    if retrieval_row and retrieval_row.metadata_json:
+    if (
+        retrieval_row
+        and retrieval_row.metadata_json
+        and last_user is not None
+        and retrieval_row.createdAt >= last_user.createdAt
+    ):
         retrieved = retrieval_row.metadata_json.get("sources", [])
 
     return {

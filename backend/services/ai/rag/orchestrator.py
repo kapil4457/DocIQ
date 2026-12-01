@@ -2,17 +2,24 @@
 
 Step order and crash-safety:
   1. persist user message (category=query)          ← audit FIRST
-  2. classify intent (Jev → LLM fallback → default)  ← fail-open
-  3. history: standalone-question rewrite + verbatim/summary split
-  4. embed standalone question (dimension-guarded)
-  5. retrieve latest-available-version chunks (tenant-scoped)
-  6. empty retrieval → graceful no-context answer (zero citations)
-  7. generate answer, parse citations
-  8. persist retrieval row + assistant row (even on failure)
+  2. deterministic short-circuits (greeting, capability) — provider-free
+  3. history: verbatim recent turns + cached older-turn summary
+  4. routing:
+     - RAG_MODE=agentic: the agent loop IS the router — it decides
+       search / re-search / ask-user / reply-conversationally / submit,
+       validated by the guards safety net (services/ai/rag/guards.py)
+     - RAG_MODE=pipeline: one unified router call (RAG_ROUTER=unified)
+       produces standalone question + intent + compound flag; the legacy
+       two-step rewrite + Jev classifier remains under RAG_ROUTER=legacy
+  5. embed standalone question (dimension-guarded)
+  6. retrieve latest-available-version chunks (tenant-scoped)
+  7. empty retrieval → graceful no-context answer (zero citations)
+  8. generate answer, parse citations
+  9. persist retrieval row + assistant row (even on failure)
 
-Unsupported intents (version_comparison, future flows) are classified but
-currently fall through to document_qa handling — old document versions never
-leak into normal answers.
+Invariants that never move into the model: tenant scoping (retrieval SQL),
+citation validation, termination caps, audit persistence, and the exact
+not-found protocol.
 """
 
 from __future__ import annotations
@@ -33,7 +40,8 @@ from services.ai.config import AIConfig
 from services.ai.gateways.base import GatewayError
 from services.ai.rag.retrieval import RetrievalService
 from services.ai.rag.history import HistoryService
-from services.ai.rag.answer import AnswerService
+from services.ai.rag.answer import AnswerService, synthesize_answers, with_greeting
+from services.ai.rag.history import _FOLLOWUP_REWRITE_NOTE
 from services.ai.tokens import PromptBudget
 from services.ai.classifiers.registry import get_intent_classifier_service
 from services.ai.classifiers.base import (
@@ -41,7 +49,12 @@ from services.ai.classifiers.base import (
     INTENT_CHIT_CHAT,
     is_greeting,
 )
-from services.ai.rag.answer import synthesize_answers
+from services.ai.rag.guards import (
+    CAPABILITY_RE as _CAPABILITY_RE,
+    SMALL_TALK_QUESTION_RE as _SMALL_TALK_QUESTION_RE,
+    contains_substantive_question as _contains_substantive_question,
+    is_pure_acknowledgment as _is_pure_acknowledgment,
+)
 
 logger = logging.getLogger("app.ai.rag.orchestrator")
 
@@ -60,6 +73,7 @@ class RagOrchestrator:
         self.answer = AnswerService(gateway=None, config=config)
         self._gateway = None
         self._decomposer = None
+        self._router = None
         self.db_session_factory = db_session_factory
 
     def _gateway_lazy(self):
@@ -69,6 +83,64 @@ class RagOrchestrator:
             self.history.gateway = self._gateway
             self.answer.gateway = self._gateway
         return self._gateway
+
+    def _route(self, query, recent_turns, history_snippet, followup_note):
+        """One routing decision for pipeline mode.
+
+        RAG_ROUTER=unified (default): a single structured LLM call produces
+        the standalone question AND the intent/compound decision — one
+        round-trip instead of two. RAG_ROUTER=legacy: the original
+        rewrite_standalone_question + intent classifier two-step, unchanged.
+        Both fail open to document_qa; the guards re-vet chit_chat decisions
+        downstream."""
+        if self.config.rag_router == "unified":
+            if self._router is None:
+                from services.ai.rag.router import RouterService
+                self._router = RouterService(self._gateway, self.config)
+            return self._router.route(
+                query,
+                recent_turns,
+                followup_note=followup_note,
+                timeout=self.config.intent_timeout,
+            )
+
+        standalone = self.history.rewrite_standalone_question(
+            query,
+            recent_turns,
+            timeout=self.config.generation_timeout,
+            followup_note=followup_note,
+        )
+        classification = get_intent_classifier_service().classify(
+            standalone, history_snippet, self.config.intent_timeout
+        )
+        from services.ai.rag.router import RoutingDecision
+        return RoutingDecision(
+            standalone_question=standalone,
+            intent=classification.intent,
+            is_compound=classification.is_compound,
+            confidence=classification.confidence,
+            router=f"legacy:{classification.classifier}",
+        )
+
+    def _pending_needs_info(self, db: Session, conversation_id) -> str | None:
+        """The open clarifying question, if the LAST answer asked one.
+
+        Checked before the rewrite so a user reply to "which fiscal year?"
+        is merged with that question instead of being retrieved cold.
+        """
+        last = (
+            db.query(ChatMessage)
+            .filter(
+                ChatMessage.conversation_id == conversation_id,
+                ChatMessage.category == MessageCategory.ANSWER,
+                ChatMessage.status != "failed",
+            )
+            .order_by(ChatMessage.createdAt.desc(), ChatMessage.id.desc())
+            .first()
+        )
+        if last and last.metadata_json:
+            return last.metadata_json.get("needs_info") or None
+        return None
 
     def answer_query(
         self,
@@ -131,41 +203,85 @@ class RagOrchestrator:
                     started=started,
                 )
 
-            # 3. Standalone question + verbatim/summary history split.
-            standalone = self.history.rewrite_standalone_question(
-                query, recent_turns, timeout=config.generation_timeout
-            )
+            # 3b. Deterministic capability short-circuit: "what can you do?"
+            # / "what can you help me with?" are meta-questions about the
+            # assistant — never answerable from documents, never a parametric
+            # leak risk. Answered conversationally without classification or
+            # retrieval (works with every AI provider down).
+            if _CAPABILITY_RE.match(query.strip()):
+                intent_label = INTENT_CHIT_CHAT
+                retrieval_metadata["intent"] = {
+                    "label": INTENT_CHIT_CHAT,
+                    "confidence": 1.0,
+                    "classifier": "rule:capability",
+                }
+                history_context = self.history.build_history_context(
+                    db, conversation, recent_turns, budget,
+                    gateway_timeout=config.generation_timeout,
+                )
+                return self._answer_chit_chat(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    history_context=history_context,
+                    retrieval_metadata=retrieval_metadata,
+                    started=started,
+                )
+
+            # 4. History presentation: verbatim recent turns + older-turn
+            # summary (cached). Shared by both modes.
+            pending_needs_info = self._pending_needs_info(db, conversation.id)
             history_context = self.history.build_history_context(
                 db, conversation, recent_turns, budget,
                 gateway_timeout=config.generation_timeout,
             )
             db.commit()  # persist cached history summary if rebuilt
 
-            # 4. Intent classification on the REWRITTEN question + snippet.
-            # Fail-open to document_qa on errors/low confidence — a miss never
-            # leaks old versions into the answer.
+            # 5. Agentic mode: the LOOP is the router. No rewrite call, no
+            # classifier call, no compound gate — the agent decides routing,
+            # search wording and re-searching itself. reply_conversationally
+            # covers non-document turns (validated by the guards safety net);
+            # multi-part questions are absorbed by its natural multi-search
+            # behavior. RAG_MODE=pipeline keeps the conservative routed flow.
+            if config.rag_mode == "agentic":
+                return self._answer_agentic(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    standalone=query,
+                    history_context=history_context,
+                    retrieval_metadata=retrieval_metadata,
+                    budget=budget,
+                    started=started,
+                    document_ids=document_ids,
+                    followup_hint=pending_needs_info,
+                )
+
+            # 6. Pipeline mode: one routing decision (RAG_ROUTER=unified)
+            # or the legacy two-step rewrite + classifier (RAG_ROUTER=legacy).
             history_snippet = "\n".join(
                 f"{'User' if t['role'] == 'user' else 'Assistant'}: {t['content'][:500]}"
                 for t in recent_turns[-4:]
             )
-            classification = get_intent_classifier_service().classify(
-                standalone, history_snippet, config.intent_timeout
+            followup_note = (
+                _FOLLOWUP_REWRITE_NOTE if pending_needs_info else None
             )
-            intent_label = classification.intent
+            decision = self._route(query, recent_turns, history_snippet, followup_note)
+            standalone = decision.standalone_question
+            intent_label = decision.intent
             retrieval_metadata["intent"] = {
-                "label": classification.intent,
-                "confidence": classification.confidence,
-                "classifier": classification.classifier,
+                "label": decision.intent,
+                "confidence": decision.confidence,
+                "classifier": decision.router,
                 "raw_query": query,
                 "standalone_question": standalone,
-                "is_compound": classification.is_compound,
+                "is_compound": decision.is_compound,
             }
 
-            # 5a. Compound gate: Jev's calibrated Bool (or LLM's) flags
-            # multi-part queries. Decompose into fixed-intent sub-queries,
-            # execute each once (depth-1 fan-out — sub-queries NEVER
-            # re-classify), synthesize. Chit-chat never decomposes.
-            if classification.is_compound and intent_label != INTENT_CHIT_CHAT:
+            # 6a. Compound gate (pipeline only): decompose into fixed-intent
+            # sub-queries, execute each once (depth-1 fan-out — sub-queries
+            # NEVER re-classify), synthesize. Chit-chat never decomposes.
+            if decision.is_compound and intent_label != INTENT_CHIT_CHAT:
                 return self._answer_compound(
                     db,
                     conversation=conversation,
@@ -180,18 +296,39 @@ class RagOrchestrator:
                     document_ids=document_ids,
                 )
 
-            # 5b. Chit-chat flow: greetings/small talk get a conversational
-            # reply — no retrieval, no citations (a "hello" should never be
-            # answered with "couldn't find anything in your documents").
-            if intent_label == INTENT_CHIT_CHAT:
-                return self._answer_chit_chat(
-                    db,
-                    conversation=conversation,
-                    query=query,
-                    history_context=history_context,
-                    retrieval_metadata=retrieval_metadata,
-                    started=started,
+            # 6b. Chit-chat reroutes (pipeline only) — the deterministic
+            # guards are the safety net: a router can misroute a substantive
+            # question to chit_chat because the message opens with a greeting
+            # ("Hola!! what is 401k?"), so any message containing a real
+            # question must go through retrieval — never answered
+            # conversationally, where parametric knowledge could leak.
+            if intent_label == INTENT_CHIT_CHAT and _contains_substantive_question(query):
+                retrieval_metadata["intent"]["rerouted"] = (
+                    "chit_chat → document_qa (substantive question detected)"
                 )
+                intent_label = INTENT_DOCUMENT_QA
+
+            if intent_label == INTENT_CHIT_CHAT:
+                if pending_needs_info and not _is_pure_acknowledgment(query):
+                    # The previous assistant turn asked a clarifying question
+                    # and this message is not small talk — it is very likely
+                    # the ANSWER ("Q1 2024", "yes, the supplier agreement").
+                    # Answering it conversationally would silently drop the
+                    # pending question, so route through the QA flow. Pure
+                    # acknowledgments stay conversational.
+                    retrieval_metadata["intent"]["rerouted"] = (
+                        "chit_chat → document_qa (reply to pending clarifying question)"
+                    )
+                    intent_label = INTENT_DOCUMENT_QA
+                else:
+                    return self._answer_chit_chat(
+                        db,
+                        conversation=conversation,
+                        query=query,
+                        history_context=history_context,
+                        retrieval_metadata=retrieval_metadata,
+                        started=started,
+                    )
 
             # 5. Embed the standalone question (dimension-guarded).
             query_embedding = gateway.embed_query(
@@ -212,13 +349,33 @@ class RagOrchestrator:
                 document_ids=document_ids,
             )
 
-            # 7. Empty retrieval → graceful no-context answer.
+            # 7. Empty retrieval → graceful no-context answer. A RETRIEVAL
+            # row is persisted even here: without it, the API would serve the
+            # PREVIOUS turn's retrieval row (stale sources) or none at all.
             if retrieval.empty:
+                retrieval_row = ChatMessage(
+                    conversation_id=conversation.id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.RETRIEVAL,
+                    content="[retrieval record]",
+                    metadata_json={
+                        **retrieval_metadata,
+                        "standalone_question": standalone,
+                        "top_k": config.top_k,
+                        "max_distance": config.max_distance,
+                        "chunks_found": 0,
+                        "sources": [],
+                    },
+                    intent=intent_label,
+                    model=config.embedding_model,
+                    provider=config.gateway_provider,
+                    status="complete",
+                )
                 assistant = ChatMessage(
                     conversation_id=conversation.id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
-                    content=NO_CONTEXT_ANSWER,
+                    content=with_greeting(query, NO_CONTEXT_ANSWER),
                     citations={"sources": []},
                     metadata_json={"retrieval": {**retrieval_metadata, "chunks_found": 0}},
                     intent=intent_label,
@@ -227,6 +384,7 @@ class RagOrchestrator:
                     model=config.response_model,
                     provider=config.gateway_provider,
                 )
+                db.add(retrieval_row)
                 db.add(assistant)
                 db.commit()
                 return assistant
@@ -283,6 +441,12 @@ class RagOrchestrator:
                 model=answer_result.model,
                 provider=answer_result.provider,
                 status="complete" if answer_result.citations_complete else "degraded",
+                # When the model asked a clarifying question, surface it to
+                # the UI via metadata; normal answers carry no metadata.
+                metadata_json=(
+                    {"needs_info": answer_result.needs_info}
+                    if answer_result.needs_info else None
+                ),
             )
             db.add(retrieval_row)
             db.add(assistant)
@@ -307,6 +471,126 @@ class RagOrchestrator:
             db.commit()
             raise
 
+    # -- agentic path ----------------------------------------------------------
+
+    def _answer_agentic(
+        self,
+        db: Session,
+        *,
+        conversation: ChatConversation,
+        query: str,
+        standalone: str,
+        history_context,
+        retrieval_metadata: dict,
+        budget: PromptBudget,
+        started: float,
+        document_ids: list[uuid.UUID] | None,
+        followup_hint: str | None = None,
+    ) -> ChatMessage:
+        """Bounded tool-calling loop (RAG_MODE=agentic). The loop is the
+        router: the model decides search / re-search / ask-user /
+        reply-conversationally / submit; the guards safety net, tenant
+        scoping, citation validation and termination stay in code. Every
+        tool step is persisted (TOOL_CALL/TOOL_RESULT) alongside the final
+        answer row."""
+        from services.ai.rag.agent import AgenticRagService
+
+        config = self.config
+        gateway = self._gateway_lazy()
+
+        agent = AgenticRagService(
+            config=config, gateway=gateway,
+            retrieval=self.retrieval, history=self.history,
+        )
+        result = agent.run_turn(
+            conversation=conversation,
+            recent_turns=history_context.recent_turns,
+            older_summary=history_context.older_summary,
+            standalone=standalone,
+            budget=budget,
+            document_ids=document_ids,
+            query=query,
+            followup_hint=followup_hint,
+        )
+
+        retrieval_metadata["intent"] = {
+            "label": result.intent,
+            "router": "agentic_loop",
+            "raw_query": query,
+        }
+
+        # Persist per-step tool audit rows (not rendered in the UI; the
+        # history fetch only reads QUERY/ANSWER rows, so they don't pollute
+        # future context).
+        for step in result.steps:
+            db.add(ChatMessage(
+                conversation_id=conversation.id,
+                role=MessageRole.ASSISTANT,
+                category=step["category"],
+                content=step["content"],
+                metadata_json={
+                    **retrieval_metadata,
+                    "agent_turn": True,
+                    **step["metadata"],
+                },
+                intent="agentic",
+                model=config.response_model,
+                provider=config.gateway_provider,
+                status="complete",
+            ))
+
+        # Persist one RETRIEVAL audit row for the whole agentic turn (pool
+        # summary). Without it the API's `retrieved` would fall back to a
+        # PREVIOUS turn's retrieval row — stale sources shown for this turn.
+        db.add(ChatMessage(
+            conversation_id=conversation.id,
+            role=MessageRole.ASSISTANT,
+            category=MessageCategory.RETRIEVAL,
+            content="[retrieval record]",
+            metadata_json={
+                **retrieval_metadata,
+                "standalone_question": standalone,
+                "top_k": config.top_k,
+                "max_distance": config.max_distance,
+                "chunks_found": len(result.turn_sources),
+                "sources": result.turn_sources,
+                "agentic": True,
+            },
+            intent="agentic",
+            model=config.embedding_model,
+            provider=config.gateway_provider,
+            status="complete",
+        ))
+
+        assistant = ChatMessage(
+            conversation_id=conversation.id,
+            role=MessageRole.ASSISTANT,
+            category=MessageCategory.ANSWER,
+            content=result.answer,
+            citations={"sources": result.citations},
+            # A conversational reply keeps the chit_chat intent so the
+            # follow-up chit-chat prompt selection (prior_chit_chat count)
+            # treats it identically to the pipeline's chit-chat turns.
+            intent=result.intent,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            model=result.model,
+            provider=result.provider,
+            status=result.status,
+            metadata_json={
+                **({"needs_info": result.needs_info} if result.needs_info else {}),
+                **({"chit_chat": True} if result.intent == INTENT_CHIT_CHAT else {}),
+                "agentic": {
+                    "iterations": len(result.steps),
+                    **retrieval_metadata,
+                },
+            },
+        )
+        db.add(assistant)
+        db.commit()
+        return assistant
+
     # -- chit-chat path ---------------------------------------------------------
 
     _CHAT_SYSTEM = (
@@ -316,7 +600,17 @@ class RagOrchestrator:
         "professionally. Never use emojis or decorative symbols. "
         "You can briefly mention that you answer questions about their "
         "uploaded documents, but do not invent document content and do "
-        "not run through a search for this message."
+        "not run through a search for this message.\n"
+        "HARD RULE: this turn has NO document search behind it. If the "
+        "user's message contains ANY factual or substantive question about "
+        "documents or the world, do NOT answer it — not even a general "
+        "definition. Reply with one short sentence inviting them to ask it "
+        "so you can search their documents.\n"
+        "ONLY EXCEPTION: when the user asks what you are or what you can "
+        "help with, answer it briefly (one to three short sentences): you "
+        "are DocuMate — you search the documents uploaded to this workspace "
+        "and answer questions about them with cited sources; anything "
+        "outside that knowledge base you cannot answer."
     )
 
     _CHAT_FOLLOWUP_SYSTEM = (
@@ -329,7 +623,17 @@ class RagOrchestrator:
         "'now tell me' or similar imperative phrasing; instead acknowledge "
         "their message kindly and let them know you are happy to help with "
         "their documents whenever they need it. Do not invent document "
-        "content and do not run a document search for this message."
+        "content and do not run a document search for this message.\n"
+        "HARD RULE: this turn has NO document search behind it. If the "
+        "user's message contains ANY factual or substantive question about "
+        "documents or the world, do NOT answer it — not even a general "
+        "definition. Reply with one short sentence inviting them to ask it "
+        "so you can search their documents.\n"
+        "ONLY EXCEPTION: when the user asks what you are or what you can "
+        "help with, answer it briefly (one to three short sentences): you "
+        "are DocuMate — you search the documents uploaded to this workspace "
+        "and answer questions about them with cited sources; anything "
+        "outside that knowledge base you cannot answer."
     )
 
     def _answer_chit_chat(

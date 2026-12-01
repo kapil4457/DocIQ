@@ -54,6 +54,7 @@ class MessageDTO(BaseModel):
     citations: Optional[dict] = None
     metadata: Optional[dict] = None
     intent: Optional[str] = None
+    needs_info: Optional[str] = None
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
     latency_ms: Optional[int] = None

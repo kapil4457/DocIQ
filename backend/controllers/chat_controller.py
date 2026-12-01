@@ -113,14 +113,16 @@ def send_message(
 
 
 def _message_dto(message: ChatMessage) -> dict:
+    metadata = message.metadata_json
     return {
         "id": message.id,
         "role": message.role.value if hasattr(message.role, "value") else message.role,
         "category": message.category.value if hasattr(message.category, "value") else message.category,
         "content": message.content,
         "citations": message.citations,
-        "metadata": message.metadata_json,
+        "metadata": metadata,
         "intent": message.intent,
+        "needs_info": (metadata or {}).get("needs_info"),
         "prompt_tokens": message.prompt_tokens,
         "completion_tokens": message.completion_tokens,
         "latency_ms": message.latency_ms,

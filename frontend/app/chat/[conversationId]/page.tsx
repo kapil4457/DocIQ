@@ -123,6 +123,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         citations: null,
         metadata: null,
         intent: null,
+        needs_info: null,
         prompt_tokens: null,
         completion_tokens: null,
         latency_ms: null,
@@ -154,6 +155,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
           },
         },
         intent: res.answer.intent,
+        needs_info: res.answer.needs_info ?? null,
         prompt_tokens: null,
         completion_tokens: null,
         latency_ms: null,
@@ -261,9 +263,12 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         )}
 
         {visible.map((m) => {
-          // Retrieval audit rows stay in the database for support, but are
-          // not rendered — the end-user UI stays clean.
-          if (m.category === "retrieval") return null;
+          // Retrieval audit rows and agentic tool interactions stay in the
+          // database for support, but are not rendered — the end-user UI
+          // stays clean.
+          if (m.category === "retrieval" || m.category === "tool_call" || m.category === "tool_result") {
+            return null;
+          }
 
           if (m.role === "user") {
             return (
@@ -292,6 +297,19 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
                   }`}
                 >
                   <p className="whitespace-pre-wrap">{stripCitationMarkers(m.content)}</p>
+                  {m.needs_info && (
+                    <div className="mt-2 flex items-start gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/70 px-3 py-2 dark:border-indigo-900/60 dark:bg-indigo-950/40">
+                      <Sparkles className="mt-0.5 size-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                      <div>
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-indigo-600 dark:text-indigo-400">
+                          Need more information
+                        </p>
+                        <p className="mt-0.5 text-sm text-indigo-900 dark:text-indigo-200">
+                          {m.needs_info}
+                        </p>
+                      </div>
+                    </div>
+                  )}
                   {m.status === "degraded" && (
                     <p className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-700 dark:bg-amber-950/40 dark:text-amber-400">
                       Some sources could not be matched to the answer — showing all sources.

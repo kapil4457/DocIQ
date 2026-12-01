@@ -38,7 +38,17 @@ _SYSTEM_TEMPLATE = (
     "show where each claim comes from.\n"
     "6. If two sources CONTRADICT each other (different values for the same "
     "fact, or conflicting rankings), say so explicitly and cite both — never "
-    "silently pick one side."
+    "silently pick one side.\n"
+    "7. MISSING INFORMATION: if the sources only partially answer the question "
+    "and the answer DEPENDS on a specific fact the user can supply (a date, "
+    "period, party name, region, product, version, quantity or similar), end "
+    "your reply with a single line in this exact format:\n"
+    "[NEEDS_INFO] <one short, polite question asking for the missing "
+    "information>\n"
+    "Include the partial findings from the sources BEFORE that line (with "
+    "their [n] markers). Use it ONLY when the missing fact is specific and "
+    "the user can realistically provide it — never for general vagueness. "
+    "Ask at most ONE question."
 )
 
 
@@ -52,6 +62,7 @@ class AnswerResult:
     model: str = ""
     provider: str = ""
     citations_complete: bool = True
+    needs_info: str | None = None  # the clarifying question, when asked
 
 
 class AnswerService:
@@ -136,13 +147,19 @@ class AnswerService:
 
         answer, cited_numbers, complete = _extract_citations(result.text, len(included))
 
+        # Missing-information check FIRST: the model asked the user a
+        # clarifying question (rule 7). Keep the partial findings (citations
+        # still ground them), surface the question via needs_info.
+        partial, needs_info = _split_needs_info(answer)
+        if needs_info:
+            answer, cited_numbers, complete = partial, cited_numbers, True
         # "Not found" guardrail: when the model states the answer is not in
         # the sources, it sometimes still sprays [n] markers over that
         # statement. A not-found answer is genuinely ungrounded: replace the
         # text with a polished canned reply and return zero citations instead
         # of the all-sources fallback.
-        if _is_pure_not_found(answer):
-            answer = NOT_FOUND_ANSWER
+        elif _is_pure_not_found(answer):
+            answer = with_greeting(query, NOT_FOUND_ANSWER)
             cited_numbers, complete = set(), True
         else:
             # Inline [n] markers are parsed out above; drop them from the
@@ -163,10 +180,32 @@ class AnswerService:
             model=result.model or self.config.response_model,
             provider=result.provider,
             citations_complete=complete,
+            needs_info=needs_info,
         )
 
 
 _CITE_GROUP = re.compile(r"\[\s*(\d{1,2}(?:\s*,\s*\d{1,2})*)\s*\]")
+
+# Clarifying-question marker emitted by the model (rule 7) when the answer
+# depends on a specific fact the user can supply. Everything after the marker
+# is the question to show the user.
+_NEEDS_INFO_RE = re.compile(r"^\s*\[NEEDS_INFO\]\s*", re.MULTILINE)
+
+
+def _split_needs_info(answer: str) -> tuple[str, str | None]:
+    """Split a trailing [NEEDS_INFO] line off the answer.
+
+    Returns (visible_answer, clarifying_question_or_None). Tolerates the
+    marker appearing anywhere as its own line/paragraph.
+    """
+    parts = _NEEDS_INFO_RE.split(answer)
+    if len(parts) < 2:
+        return answer, None
+    question = parts[-1].strip().strip('"').strip()
+    partial = "".join(parts[:-1]).strip()
+    if not question:
+        return partial, None
+    return partial, question
 
 
 def _strip_citation_markers(answer: str) -> str:
@@ -199,10 +238,49 @@ NOT_FOUND_ANSWER = (
     "knowledge base in this workspace."
 )
 
+# A greeting at the START of the message ("Hola amigos!! what is 401k ?").
+# Unlike is_greeting() (which requires the ENTIRE query to be a greeting),
+# this matches a prefix — the rest of the message is a real question.
+_GREETING_PREFIX_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|heya|hiya|hola|yo|sup|greetings|namaste|"
+    r"good\s*(?:morning|afternoon|evening|day))"
+    r"(?:\s+(?:there|team|everyone|all|folks|amigos|friends|documate))?"
+    r"[!.,?;:\s]+",
+    re.IGNORECASE,
+)
+
+
+def with_greeting(query: str | None, text: str) -> str:
+    """Prepend a greeting acknowledgment to a canned reply when the user's
+    message opened with one.
+
+    A message like "Hola amigos!! what is 401k ?" that ends in a canned
+    not-found reply should not ignore the greeting the user opened with —
+    the acknowledgment is deterministic (no model call) and only ever
+    PREPENDS to system-authored canned text, never to model-generated
+    answers, so it cannot alter a real answer's content.
+    """
+    if query and _GREETING_PREFIX_RE.match(query):
+        return f"Hi there! {text}"
+    return text
+
 
 def _is_pure_not_found(answer: str) -> bool:
-    """True when the answer is a short not-found statement with no real content."""
-    return bool(_NOT_FOUND_RE.search(answer)) and len(answer) <= 300
+    """True when the answer is a short not-found statement with no real content.
+
+    Guarded against false positives: rule 2 requires an [n] marker on every
+    claim, so an answer carrying citation markers is citing real content —
+    e.g. "The agreement does not specify a deadline, but the notice period
+    is 30 days [2]." is a valid PARTIAL answer, not a not-found statement,
+    and must never be replaced by the canned reply. Only a marker-free,
+    short not-found statement is "pure". Callers must invoke this BEFORE
+    stripping citation markers (the agent loop checks the raw tool arg).
+    """
+    if not _NOT_FOUND_RE.search(answer):
+        return False
+    if len(answer) > 300:
+        return False
+    return not _CITE_GROUP.search(answer)
 
 
 def _extract_citations(answer: str, source_count: int) -> tuple[str, set[int], bool]:
@@ -321,7 +399,7 @@ def synthesize_answers(
     # it with the canned reply and drop all citations.
     if _is_pure_not_found(answer):
         return SynthesisResult(
-            answer=NOT_FOUND_ANSWER,
+            answer=with_greeting(original_query, NOT_FOUND_ANSWER),
             citations=[],
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,

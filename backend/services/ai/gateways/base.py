@@ -52,12 +52,16 @@ class BaseGateway(ABC):
         timeout: float,
         model: str,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> GenerationResult:
         """Generate one assistant response.
 
-        `messages` is a list of {"role": "user"|"assistant", "content": str}.
-        `tools` is reserved for future MCP tool-calling; providers that don't
-        support it should raise GatewayError when tools are passed.
+        `messages` is a list of OpenAI-style messages (user/assistant/tool).
+        `tools` are OpenAI-format tool schemas; providers that don't support
+        tool calling should raise GatewayError when tools are passed.
+        `tool_choice` forces a specific tool ("auto" | "none" | {"type":
+        "function", "function": {"name": ...}}) — used by the agentic loop to
+        force the final submit_answer call when the iteration cap is reached.
         """
         raise NotImplementedError
 

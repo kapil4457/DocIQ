@@ -45,6 +45,21 @@ class AIConfig:
     max_output_tokens: int = _env_int("RAG_MAX_OUTPUT_TOKENS", 2000)
     temperature: float = _env_float("RAG_TEMPERATURE", 0.2)
 
+    # --- RAG orchestration mode ---
+    # "pipeline" → fixed rewrite→retrieve→generate flow (legacy default).
+    # "agentic"  → bounded tool-calling loop: the model decides when to search,
+    #              re-search, ask the user, reply conversationally, or submit.
+    rag_mode: str = os.getenv("RAG_MODE", "pipeline")
+    # Hard cap on agent tool iterations (search/ask/submit requests) per turn.
+    agent_max_tool_iterations: int = _env_int("RAG_AGENT_MAX_TOOL_ITERATIONS", 6)
+
+    # --- Pipeline router (RAG_MODE=pipeline only) ---
+    # "unified" → ONE structured LLM call per turn producing the standalone
+    #             question AND the intent/compound decision (default).
+    # "legacy"  → the original two-step flow: rewrite_standalone_question +
+    #             intent classifier (Jev → LLM fallback).
+    rag_router: str = os.getenv("RAG_ROUTER", "unified")
+
     # --- Query embedding (must match the chunk table's model + dimension) ---
     embedding_model: str = os.getenv("RAG_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B")
     embedding_dimensions: int = _env_int("RAG_EMBEDDING_DIMENSIONS", 4096)

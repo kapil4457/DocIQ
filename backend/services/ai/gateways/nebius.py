@@ -43,6 +43,7 @@ class NebiusGateway(BaseGateway):
         timeout: float,
         model: str,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> GenerationResult:
         payload: dict[str, Any] = {
             "model": model,
@@ -52,6 +53,8 @@ class NebiusGateway(BaseGateway):
         }
         if tools:
             payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
 
         started = time.perf_counter()
         last_error: Exception | None = None

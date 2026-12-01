@@ -38,6 +38,17 @@ _SUMMARY_SYSTEM = (
     "conclusions reached. Be concise but lose nothing important."
 )
 
+# Prepended to the standalone-question rewrite when the previous assistant
+# turn asked the user a clarifying question: the latest user message is the
+# ANSWER to that question, and the question itself is what needs answering.
+_FOLLOWUP_REWRITE_NOTE = (
+    "The assistant's last message asked the user a clarifying question "
+    "(marked [NEEDS_INFO]). The user's latest message is their ANSWER to "
+    "that question. Rewrite the latest message as a standalone question by "
+    "COMBINING the user's answer with the assistant's question and the "
+    "partial answer already given. Output ONLY the rewritten question."
+)
+
 
 @dataclass(frozen=True)
 class HistoryContext:
@@ -84,19 +95,30 @@ class HistoryService:
                 for r in rows]
 
     def rewrite_standalone_question(
-        self, query: str, recent_turns: list[dict[str, str]], timeout: float
+        self,
+        query: str,
+        recent_turns: list[dict[str, str]],
+        timeout: float,
+        followup_note: str | None = None,
     ) -> str:
         """Query rewrite for retrieval. Guardrail: on ANY failure, fall back to
-        the raw query — a failed rewrite must never block the request."""
-        if not recent_turns:
+        the raw query — a failed rewrite must never block the request.
+
+        followup_note: extra instruction for the rewrite when the previous
+        assistant turn asked a clarifying question (the user's message answers it).
+        """
+        if not recent_turns and not followup_note:
             return query
         try:
             history_block = "\n".join(
                 f"{'User' if t['role'] == 'user' else 'Assistant'}: {t['content'][:1500]}"
                 for t in recent_turns[-6:]
             )
+            system = (
+                f"{_REWRITE_SYSTEM} {followup_note}" if followup_note else _REWRITE_SYSTEM
+            )
             result = self.gateway.complete(
-                system=_REWRITE_SYSTEM,
+                system=system,
                 messages=[{
                     "role": "user",
                     "content": f"Chat history:\n{history_block}\n\nLatest message: {query}",

@@ -30,6 +30,8 @@ export interface ChatMessageDTO {
   citations: { sources: Citation[] } | null;
   metadata: Record<string, unknown> | null;
   intent: string | null;
+  /** Set when the assistant asked a clarifying question (missing information). */
+  needs_info: string | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
   latency_ms: number | null;
