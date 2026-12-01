@@ -31,24 +31,43 @@ export function SourcesDialog({
   const groups = state
     ? Object.entries(
         state.citations.reduce<Record<string, Set<number>>>((acc, c) => {
-          (acc[c.document_name] ??= new Set<number>());
-          for (const p of c.pages) acc[c.document_name].add(p);
+          const entry = acc[c.document_name] ??= new Set<number>();
+          // Defensive: some citations have no pages at all (chunk-level
+          // sources like CSV tables) — render those without a page label
+          // instead of "page undefined".
+          for (const p of c.pages ?? []) {
+            if (typeof p === "number") entry.add(p);
+          }
           return acc;
         }, {})
-      ).map(([name, pages]) => ({
-        name,
-        pages: [...pages].sort((a, b) => a - b),
-      }))
+      ).map(([name, pages]) => {
+        const sorted = [...pages].sort((a, b) => a - b);
+        // Compress consecutive pages into ranges: 1, 3, 4, 5 -> "1, 3-5"
+        const parts: string[] = [];
+        let rangeStart = sorted[0];
+        let prev = sorted[0];
+        for (const p of sorted.slice(1)) {
+          if (p === prev + 1) {
+            prev = p;
+            continue;
+          }
+          parts.push(rangeStart === prev ? `${rangeStart}` : `${rangeStart}-${prev}`);
+          rangeStart = p;
+          prev = p;
+        }
+        parts.push(rangeStart === prev ? `${rangeStart}` : `${rangeStart}-${prev}`);
+        return { name, pages: parts };
+      })
     : [];
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={onOpenChange} contentClassName="max-w-lg">
       <DialogHeader>
         <DialogTitle>{state?.title ?? "Sources"}</DialogTitle>
         <DialogDescription>Documents this answer came from.</DialogDescription>
       </DialogHeader>
       <DialogClose onClose={() => onOpenChange(false)} />
-      <div className="max-h-[50vh] space-y-2 overflow-y-auto pr-1">
+      <div className="max-h-[50vh] space-y-2 overflow-x-hidden overflow-y-auto pr-1">
         {groups.length === 0 ? (
           <p className="text-sm text-zinc-500 dark:text-zinc-400">
             This answer was not grounded in any document content.
@@ -57,14 +76,16 @@ export function SourcesDialog({
           groups.map((g) => (
             <div
               key={g.name}
-              className="flex items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/40"
+              className="flex items-start justify-between gap-3 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/40"
             >
-              <span className="flex items-center gap-2 text-sm font-medium text-zinc-950 dark:text-zinc-50">
+              <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-zinc-950 dark:text-zinc-50">
                 <FileText className="size-3.5 shrink-0 text-zinc-400" />
-                {g.name}
+                <span className="min-w-0 break-words" title={g.name}>
+                  {g.name}
+                </span>
               </span>
               {g.pages.length > 0 && (
-                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                <span className="shrink-0 text-[11px] text-zinc-500 dark:text-zinc-400">
                   page{g.pages.length === 1 ? "" : "s"} {g.pages.join(", ")}
                 </span>
               )}

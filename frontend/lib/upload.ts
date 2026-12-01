@@ -80,7 +80,8 @@ export async function uploadDocument(
 export function mediaTypeFor(filename: string): string {
   const ext = filename.split(".").pop()?.toLowerCase() ?? "";
   const map: Record<string, string> = {
-    pdf: "pdf", docx: "docx", txt: "txt", md: "md", png: "png", html: "html", csv: "csv",
+    pdf: "pdf", docx: "docx", txt: "txt", md: "md", png: "png", html: "html",
+    csv: "csv", xlsx: "xlsx", pptx: "pptx",
   };
   return map[ext] ?? "txt";
 }

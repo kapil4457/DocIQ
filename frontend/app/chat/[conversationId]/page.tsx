@@ -267,7 +267,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
           if (m.role === "user") {
             return (
               <div key={m.id} className="flex justify-end">
-                <div className="max-w-[80%] rounded-2xl rounded-br-sm bg-zinc-950 px-4 py-2.5 text-sm text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
+                <div className="max-w-[80%] rounded-2xl rounded-br-sm bg-zinc-950 px-4 py-2.5 text-sm break-words text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
                   {m.content}
                 </div>
               </div>
@@ -280,7 +280,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
             <div key={m.id} className="space-y-1.5">
               <div className="flex justify-start">
                 <div
-                  className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed ${
+                  className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed break-words ${
                     m.status === "failed"
                       ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
                       : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50"

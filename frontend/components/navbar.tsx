@@ -157,23 +157,19 @@ function UploadButton({
   open: boolean;
   onOpenChange: (v: boolean) => void;
 }) {
-  const [file, setFile] = useState<File | null>(null);
-  const [customName, setCustomName] = useState("");
+  const [items, setItems] = useState<{ file: File; name: string; versionOf: string }[]>([]);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [existingDocs, setExistingDocs] = useState<{ documentId: string; name: string }[]>([]);
-  const [versionOf, setVersionOf] = useState<string>("new");
+  const [existingDocs, setExistingDocs] = useState<{ documentId: string; name: string; mediaTypes?: string[] }[]>([]);
   const keyTracker = useRef(createUploadKeyTracker());
   const { success, error: toastError } = useToastHelpers();
 
   useEffect(() => {
     if (!open) return;
-    setFile(null);
-    setCustomName("");
+    setItems([]);
     setError(null);
-    setVersionOf("new");
     keyTracker.current.reset();
-    apiFetch<{ documents: { documentId: string; name: string }[] }>(
+    apiFetch<{ documents: { documentId: string; name: string; mediaTypes?: string[] }[] }>(
       `/document/global?page=1&pageSize=100`
     )
       .then((res) => setExistingDocs(res.documents))
@@ -182,39 +178,86 @@ function UploadButton({
 
   const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
 
+  // Row edits: the display name changes directly; a version-target change
+  // resets any OTHER row that pointed at the same document — a batch can
+  // never contain two files as versions of the same document.
+  const patchItem = (index: number, patch: Partial<{ name: string; versionOf: string }>) => {
+    setItems((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)));
+  };
+
+  const setVersionTarget = (index: number, docId: string) => {
+    setItems((prev) =>
+      prev.map((item, i) => {
+        if (i === index) return { ...item, versionOf: docId };
+        return item.versionOf === docId ? { ...item, versionOf: "new" } : item;
+      })
+    );
+  };
+
   const handleUpload = async () => {
-    if (!file) return;
-    if (file.size > MAX_FILE_SIZE) {
-      setError(`File size exceeds maximum allowed limit of ${MAX_FILE_SIZE / (1024 * 1024)} MB`);
-      toastError("Upload failed", `File size exceeds maximum allowed limit of ${MAX_FILE_SIZE / (1024 * 1024)} MB`);
+    if (items.length === 0) return;
+    const oversized = items.filter((it) => it.file.size > MAX_FILE_SIZE);
+    if (oversized.length > 0) {
+      const msg = `File size exceeds maximum allowed limit of 500 MB: ${oversized
+        .map((it) => it.file.name)
+        .join(", ")}`;
+      setError(msg);
+      toastError("Upload failed", msg);
       return;
+    }
+    // Final target-conflict check (belt and braces — the UI prevents it).
+    const targets = new Map<string, string>();
+    for (const it of items) {
+      if (it.versionOf !== "new") {
+        if (targets.has(it.versionOf)) {
+          const msg = "Two files are set as versions of the same document — each file needs a distinct target.";
+          setError(msg);
+          toastError("Upload failed", msg);
+          return;
+        }
+        targets.set(it.versionOf, it.file.name);
+      }
     }
     setUploading(true);
     setError(null);
-    try {
-      await uploadDocument(
-        file,
-        {
-          scope: "global",
-          documentId: versionOf === "new" ? null : versionOf,
-          documentName: customName || file.name,
-          mediaType: mediaTypeFor(file.name),
-          fileSize: file.size,
-        },
-        keyTracker.current.keyFor(file),
-      );
-      onOpenChange(false);
-      setFile(null);
-      setCustomName("");
-      keyTracker.current.reset();
-      success("Upload complete", "Document uploaded successfully");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Upload failed";
-      setError(msg);
-      toastError("Upload failed", msg);
-    } finally {
-      setUploading(false);
+    const failed: string[] = [];
+    let uploadedCount = 0;
+    for (const it of items) {
+      try {
+        await uploadDocument(
+          it.file,
+          {
+            scope: "global",
+            documentId: it.versionOf !== "new" ? it.versionOf : null,
+            documentName: it.name,
+            mediaType: mediaTypeFor(it.file.name),
+            fileSize: it.file.size,
+          },
+          keyTracker.current.keyFor(it.file),
+        );
+        uploadedCount += 1;
+      } catch (err) {
+        failed.push(it.file.name);
+      }
     }
+    onOpenChange(false);
+    setItems([]);
+    keyTracker.current.reset();
+    if (failed.length === 0) {
+      success(
+        uploadedCount === 1 ? "Upload complete" : `${uploadedCount} files uploaded`,
+        "Documents uploaded successfully",
+      );
+    } else {
+      if (uploadedCount > 0) {
+        success("Partially uploaded", `${uploadedCount} of ${items.length} files uploaded`);
+      }
+      toastError(
+        failed.length === 1 ? "Upload failed" : `${failed.length} uploads failed`,
+        `Failed: ${failed.join(", ")}`,
+      );
+    }
+    setUploading(false);
   };
 
   return (
@@ -236,7 +279,7 @@ function UploadButton({
             className={`
               flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors
               ${
-                file
+                items.length > 0
                   ? "border-zinc-950/20 bg-zinc-50 dark:border-zinc-100/20 dark:bg-zinc-800/40"
                   : "border-zinc-200 hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:border-zinc-600 dark:hover:bg-zinc-800/40"
               }
@@ -244,49 +287,96 @@ function UploadButton({
           >
             <input
               type="file"
+              multiple
               className="sr-only"
-              accept=".pdf,.docx,.txt,.md,.png,.html,.csv"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+              accept=".pdf,.docx,.txt,.md,.png,.html,.csv,.xlsx,.pptx"
+              onChange={(e) =>
+                setItems(
+                  Array.from(e.target.files ?? []).map((f) => ({
+                    file: f,
+                    name: f.name,
+                    versionOf: "new",
+                  }))
+                )
+              }
             />
             <FileText className="size-6 text-zinc-400" />
-            {file ? (
-              <span className="text-sm font-medium text-zinc-950 dark:text-zinc-50">{file.name}</span>
+            {items.length > 0 ? (
+              <span className="text-sm font-medium text-zinc-950 dark:text-zinc-50">
+                {items.length === 1 ? items[0].file.name : `${items.length} files selected`}
+              </span>
             ) : (
               <>
                 <span className="text-sm font-medium text-zinc-950 dark:text-zinc-50">
-                  Select a file
+                  Select file(s)
                 </span>
-                <span className="text-xs text-zinc-400">PDF, DOCX, TXT, MD, PNG, HTML or CSV · Max 500 MB</span>
+                <span className="text-xs text-zinc-400">PDF, DOCX, XLSX, PPTX, TXT, MD, PNG, HTML or CSV · Max 500 MB each</span>
               </>
             )}
           </label>
-          <div className="space-y-1.5">
-            <Label htmlFor="doc-version">Add as</Label>
-            <select
-              id="doc-version"
-              value={versionOf}
-              onChange={(e) => setVersionOf(e.target.value)}
-              className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-50"
-            >
-              <option value="new">New document</option>
-              {existingDocs.map((d) => (
-                <option key={d.documentId} value={d.documentId}>
-                  New version of: {d.name}
-                </option>
-              ))}
-            </select>
+
+          <div className="max-h-[45vh] space-y-2 overflow-y-auto pr-1">
+            {items.map((item, index) => {
+            // Documents already claimed as version targets by OTHER rows
+            // cannot be selected again.
+            const claimedByOthers = new Set(
+              items
+                .filter((_, j) => j !== index && items[j].versionOf !== "new")
+                .map((it) => it.versionOf)
+            );
+            return (
+              <div
+                key={index}
+                className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/40"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-zinc-950 dark:text-zinc-50">
+                    <FileText className="size-3.5 shrink-0 text-zinc-400" />
+                    <span className="truncate">{item.file.name}</span>
+                  </span>
+                  <span className="shrink-0 text-[11px] text-zinc-400">
+                    {item.file.size > 1024 * 1024
+                      ? `${(item.file.size / (1024 * 1024)).toFixed(1)} MB`
+                      : `${Math.max(1, Math.round(item.file.size / 1024))} KB`}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={`doc-name-${index}`}>Display name</Label>
+                  <Input
+                    id={`doc-name-${index}`}
+                    value={item.name}
+                    onChange={(e) => patchItem(index, { name: e.target.value })}
+                    placeholder={item.file.name}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={`doc-version-${index}`}>Add as</Label>
+                  <select
+                    id={`doc-version-${index}`}
+                    value={item.versionOf}
+                    onChange={(e) => setVersionTarget(index, e.target.value)}
+                    className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-50"
+                  >
+                    <option value="new">New document</option>
+                    {existingDocs
+                      .filter((d) => {
+                        const typeOk =
+                          (d.mediaTypes?.length ?? 0) === 0 ||
+                          d.mediaTypes!.includes(mediaTypeFor(item.file.name));
+                        return !claimedByOthers.has(d.documentId) && typeOk;
+                      })
+                      .map((d) => (
+                        <option key={d.documentId} value={d.documentId}>
+                          New version of: {d.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+            );
+          })}
           </div>
-          {versionOf === "new" && (
-            <div className="space-y-1.5">
-              <Label htmlFor="doc-name">Custom name</Label>
-              <Input
-                id="doc-name"
-                placeholder={file ? file.name : "Name shown in the knowledge base"}
-                value={customName}
-                onChange={(e) => setCustomName(e.target.value)}
-              />
-            </div>
-          )}
+
           {error && (
             <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">{error}</p>
           )}
@@ -294,9 +384,9 @@ function UploadButton({
             <Button variant="outline" onClick={() => onOpenChange(false)} className="cursor-pointer">
               Cancel
             </Button>
-            <Button onClick={handleUpload} disabled={!file || uploading} className="cursor-pointer disabled:cursor-not-allowed">
+            <Button onClick={handleUpload} disabled={items.length === 0 || uploading} className="cursor-pointer disabled:cursor-not-allowed">
               {uploading && <Loader2 className="size-4 animate-spin" />}
-              {uploading ? "Uploading…" : "Upload"}
+              {uploading ? "Uploading…" : `Upload${items.length > 1 ? ` (${items.length})` : ""}`}
             </Button>
           </div>
         </div>

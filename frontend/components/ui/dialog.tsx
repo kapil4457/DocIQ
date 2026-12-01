@@ -11,7 +11,7 @@ interface DialogProps {
   children: React.ReactNode;
 }
 
-function Dialog({ open, onOpenChange, children }: DialogProps) {
+function Dialog({ open, onOpenChange, children, contentClassName }: DialogProps & { contentClassName?: string }) {
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -38,7 +38,8 @@ function Dialog({ open, onOpenChange, children }: DialogProps) {
         aria-modal="true"
         className={cn(
           "relative z-10 w-full max-w-md rounded-2xl border border-zinc-200/80 bg-white p-6 shadow-xl animate-in slide-up-fade duration-300 ease-out-soft",
-          "dark:border-zinc-800 dark:bg-zinc-900"
+          "dark:border-zinc-800 dark:bg-zinc-900",
+          contentClassName
         )}
       >
         {children}
