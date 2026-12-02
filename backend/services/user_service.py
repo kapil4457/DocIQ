@@ -93,15 +93,20 @@ def create_organization_user_handler(
 
 
 def get_organization_users_handler(
-    db: Session, organization_id: uuid.UUID, page: int, page_size: int
+    db: Session, organization_id: uuid.UUID, page: int, page_size: int,
+    search: str | None = None,
 ) -> dict:
     get_or_404(db, Organization, organization_id, logger, "Organization not found")
 
-    base = select(User).where(User.organizationId == organization_id)
+    role_filter = User.organizationId == organization_id
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        role_filter = role_filter & (User.name.ilike(term) | User.email.ilike(term))
+    base = select(User).where(role_filter)
     result = paginate(
         db,
         base.order_by(User.createdAt.desc()),
-        select(func.count()).select_from(User).where(User.organizationId == organization_id),
+        select(func.count()).select_from(User).where(role_filter),
         page,
         page_size,
     )

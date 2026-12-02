@@ -53,8 +53,9 @@ def get_organization_users(
     db: Annotated[Session, Depends(get_db)],
     page: int = Query(1, ge=1),
     pageSize: int = Query(10, ge=1, le=100),
+    search: str | None = Query(None, max_length=200),
 ):
-    return get_organization_users_handler(db, organization_id, page, pageSize)
+    return get_organization_users_handler(db, organization_id, page, pageSize, search=search)
 
 
 @router.patch("/organization/{organization_id}/users/{user_id}/role", response_model=CreateUserResponse)
