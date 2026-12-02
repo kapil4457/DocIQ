@@ -79,6 +79,11 @@ class ChatConversation(Base, _ChatAuditMixin):
         DateTime(timezone=True), nullable=True
     )
     is_archived: Mapped[bool] = mapped_column(default=False, nullable=False)
+    # Soft delete: conversations are never hard-deleted; is_deleted hides
+    # them from every fetch path. Messages are kept as-is (no per-message
+    # deletion) so history remains auditable.
+    is_deleted: Mapped[bool] = mapped_column(default=False, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index("ix_chat_conversations_user", "user_id", "organization_id"),

@@ -177,7 +177,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
   }
 
   return (
-    <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-4 pb-0 self-stretch">
+    <main className="mx-auto flex w-full max-w-3xl flex-1 animate-in fade-in duration-300 flex-col px-4 pb-0 self-stretch">
       <div className="flex items-center gap-3 border-b border-zinc-200/70 py-3 dark:border-zinc-800/70">
         <Button variant="ghost" size="icon" onClick={() => router.push("/workspaces")} aria-label="Back to workspaces">
           <ArrowLeft className="size-4" />

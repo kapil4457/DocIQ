@@ -70,7 +70,7 @@ export function SourcesDialog({
         <DialogDescription>Documents this answer came from.</DialogDescription>
       </DialogHeader>
       <DialogClose onClose={() => onOpenChange(false)} />
-      <div className="max-h-[50vh] space-y-2 overflow-x-hidden overflow-y-auto pr-1">
+      <div className="scrollbar-slim max-h-[50vh] space-y-2 overflow-x-hidden overflow-y-auto pr-1">
         {groups.length === 0 ? (
           <p className="text-sm text-zinc-500 dark:text-zinc-400">
             This answer was not grounded in any document content.

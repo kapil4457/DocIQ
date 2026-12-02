@@ -67,8 +67,15 @@ class NebiusGateway(BaseGateway):
                     timeout=timeout,
                 )
                 if response.status_code == 200:
-                    body = response.json()
-                    return self._parse(body, elapsed_ms=int((time.perf_counter() - started) * 1000))
+                    try:
+                        body = response.json()
+                    except ValueError as exc:
+                        # A 200 with an unparseable body (proxy truncation,
+                        # malformed SSE-ish payload) is retryable, not fatal —
+                        # raising here would leak a non-GatewayError as a 500.
+                        last_error = GatewayError(f"Malformed 200 body: {exc}")
+                    else:
+                        return self._parse(body, elapsed_ms=int((time.perf_counter() - started) * 1000))
                 if response.status_code in RETRYABLE_STATUS:
                     last_error = GatewayError(f"HTTP {response.status_code}: {response.text[:300]}")
                 else:

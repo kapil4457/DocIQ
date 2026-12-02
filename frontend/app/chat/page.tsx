@@ -64,7 +64,7 @@ export default function ChatPage() {
   }
 
   return (
-    <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8">
+    <main className="mx-auto w-full max-w-3xl flex-1 animate-in fade-in duration-300 px-4 py-8">
       <div className="mb-6 flex items-center justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
@@ -99,7 +99,7 @@ export default function ChatPage() {
             <li key={c.id} className="relative">
               <Link
                 href={`/chat/${c.id}`}
-                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 pr-12 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
+                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 pr-12 transition-colors animate-in rise-in-sm duration-300 ease-out-soft hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
               >
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-medium text-zinc-950 dark:text-zinc-50">

@@ -25,12 +25,17 @@ _config = get_ai_config()
 
 
 def _validate_scope(db: Session, *, organization_id, workspace_id) -> None:
-    """Guardrail: workspace must exist and belong to the caller's organization."""
+    """Guardrail: workspace must exist, belong to the caller's organization,
+    and not be soft-deleted (conversations cannot be created inside a
+    deleted workspace)."""
     if workspace_id is None:
         return
     from database.models.workspace import Workspace
 
-    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    ws = db.query(Workspace).filter(
+        Workspace.id == workspace_id,
+        Workspace.is_deleted == False,  # noqa: E712
+    ).first()
     if ws is None or str(ws.organizationId) != str(organization_id):
         raise NotFoundError("Workspace not found in your organization")
 
@@ -61,7 +66,9 @@ def list_conversations_handler(
     /chat hub view.
     """
     query = db.query(ChatConversation).filter(
-        ChatConversation.user_id == user.id, ChatConversation.is_archived == False  # noqa: E712
+        ChatConversation.user_id == user.id,
+        ChatConversation.is_archived == False,  # noqa: E712
+        ChatConversation.is_deleted == False,  # noqa: E712
     )
     if workspace_id is not None:
         query = query.filter(ChatConversation.workspace_id == workspace_id)
@@ -69,8 +76,11 @@ def list_conversations_handler(
 
 
 def _get_owned_conversation(db: Session, conversation_id: uuid.UUID, user) -> ChatConversation:
+    """Owner-checked, soft-delete-aware conversation lookup. Soft-deleted
+    conversations 404 exactly like missing ones — no delete leaks anywhere."""
     conversation = db.query(ChatConversation).filter(
-        ChatConversation.id == conversation_id
+        ChatConversation.id == conversation_id,
+        ChatConversation.is_deleted == False,  # noqa: E712
     ).first()
     if conversation is None:
         raise NotFoundError("Conversation not found")
@@ -173,22 +183,21 @@ def send_message_handler(
 
 
 def delete_conversation_handler(db: Session, conversation_id: uuid.UUID, user) -> dict:
-    """Delete one conversation and its entire message history.
-
-    Cascade: chat_messages.conversation_id is FK ON DELETE CASCADE, so
-    removing the conversation row removes every query/answer/retrieval/tool
-    row atomically in the same transaction — no orphaned audit rows."""
+    """SOFT delete: mark the conversation deleted; every message row stays
+    as-is (no per-message deletion), so history remains fully auditable.
+    Soft-deleted conversations 404 on every fetch path."""
     conversation = _get_owned_conversation(db, conversation_id, user)
 
     message_count = db.query(func.count(ChatMessage.id)).filter(
         ChatMessage.conversation_id == conversation.id
     ).scalar() or 0
 
-    db.delete(conversation)
+    conversation.is_deleted = True
+    conversation.deleted_at = func.now()
     db.commit()
     log_event(
         logger,
-        "Conversation deleted",
+        "Conversation soft-deleted",
         conversationId=conversation.id,
         deletedBy=str(user.id),
         messageCount=message_count,

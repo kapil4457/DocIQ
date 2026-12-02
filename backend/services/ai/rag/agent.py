@@ -74,6 +74,79 @@ _MAX_SOURCE_NOS = 20  # sanity bound on citation numbers accepted from the model
 _CITE_GROUP = re.compile(r"\[\s*(\d{1,2}(?:\s*,\s*\d{1,2})*)\s*\]")
 
 
+def _parse_tool_args(tc: dict) -> tuple[dict, bool]:
+    """Parse a tool call's arguments defensively.
+
+    Returns (args, well_formed). args is always a dict ({} when absent).
+    well_formed=False means the provider emitted an arguments string that is
+    not valid JSON even after repair — typically truncated by the output cap
+    (finish_reason=length mid-tool-call). Callers keep working with {} and
+    may tailor their recovery message.
+    """
+    raw = ((tc.get("function") or {}).get("arguments") or "")
+    if not isinstance(raw, str):
+        # Some providers return an already-parsed object.
+        return (raw if isinstance(raw, dict) else {}), isinstance(raw, dict)
+    raw = raw.strip()
+    if not raw:
+        return {}, True
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = _repair_truncated_json(raw)
+        if parsed is None:
+            return {}, False
+    if not isinstance(parsed, dict):
+        return {}, False
+    return parsed, True
+
+
+def _repair_truncated_json(raw: str) -> dict | None:
+    """Best-effort repair of JSON truncated by the output cap.
+
+    Closes dangling strings and open brackets, so e.g. '{"answer": "The
+    penalties' becomes '{"answer": "The penalties"}'. Returns None when the
+    fragment cannot be closed into valid JSON (e.g. it ends mid-value).
+    """
+    s = raw.strip()
+    try:
+        val = json.loads(s)
+        return val if isinstance(val, dict) else None
+    except Exception:
+        pass
+    s = s.rstrip().rstrip(",")
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack:
+                return None
+            opener = stack.pop()
+            if (ch == "}" and opener != "{") or (ch == "]" and opener != "["):
+                return None
+    if in_str:
+        s += '"'
+    s += "".join("}" if opener == "{" else "]" for opener in reversed(stack))
+    try:
+        val = json.loads(s)
+    except Exception:
+        return None
+    return val if isinstance(val, dict) else None
+
+
 # --- Tool schemas (OpenAI function-calling format) ----------------------------
 
 SEARCH_DOCS_TOOL = {
@@ -91,7 +164,13 @@ SEARCH_DOCS_TOOL = {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "The search query (self-contained, no pronouns).",
+                    "description": (
+                        "The search query. Self-contained: resolve pronouns "
+                        "and vague references using the conversation history "
+                        "and name the concrete entities involved — document "
+                        "names, clause numbers, amounts, dates. Keep those "
+                        "exact terms; do not paraphrase them away."
+                    ),
                 },
                 "document_ids": {
                     "type": "array",
@@ -239,7 +318,48 @@ LIST_DOCUMENTS_TOOL = {
     },
 }
 
-TOOLS = [SEARCH_DOCS_TOOL, LIST_DOCUMENTS_TOOL, ASK_USER_TOOL, SUBMIT_ANSWER_TOOL, REPLY_CONVERSATIONALLY_TOOL]
+_QUERY_DATA_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "query_data",
+        "description": (
+            "Run a read-only PostgreSQL SELECT against workspace records to "
+            "answer questions about structured metadata: the document "
+            "inventory and versions (counts, types, dates, statuses), "
+            "workspaces, the organization, the calling user's own profile, "
+            "and their conversations. Only these SECURITY-SCOPED views are "
+            "queryable (they already contain only the rows you are allowed "
+            "to see):\n"
+            "- scoped_users(id, name, role, created_at)\n"
+            "- scoped_organization(id, name, created_at)\n"
+            "- scoped_workspaces(id, name, organization_id, user_id, is_deleted, created_at)\n"
+            "- scoped_documents(id, document_name, scope, workspace_id, organization_id, created_at)\n"
+            "- scoped_document_versions(version_id, document_id, status, media_type, file_size, created_at)\n"
+            "- scoped_chat_conversations(id, title, workspace_id, user_id, is_archived, created_at)\n"
+            "Write a single PostgreSQL SELECT referencing ONLY these views. "
+            "Results are capped at 50 rows. Use this for questions like "
+            "'how many documents do I have?', 'when was X uploaded?', "
+            "'which documents are CSV?'. For CONTENT questions, use "
+            "search_documents instead."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "sql": {
+                    "type": "string",
+                    "description": (
+                        "One PostgreSQL SELECT statement referencing only "
+                        "the scoped_* views listed in this tool's "
+                        "description. No DML/DDL, no base tables."
+                    ),
+                },
+            },
+            "required": ["sql"],
+        },
+    },
+}
+
+TOOLS = [SEARCH_DOCS_TOOL, LIST_DOCUMENTS_TOOL, _QUERY_DATA_TOOL, ASK_USER_TOOL, SUBMIT_ANSWER_TOOL, REPLY_CONVERSATIONALLY_TOOL]
 
 _FORCE_SUBMIT_CHOICE = {
     "type": "function",
@@ -263,16 +383,33 @@ _AGENT_SYSTEM = (
     "message opens with a greeting — → search first.\n"
     "- The user asks what documents/files exist or what you have access to "
     "→ list_documents.\n"
+    "- The user asks about themselves or what you know about them ('what do "
+    "you know about me?', 'my role/profile?') → query_data against "
+    "scoped_users (their name and role) and scoped_chat_conversations — "
+    "document search does NOT contain personal information.\n"
+    "- The user asks about structured record information (document counts, "
+    "types, versions, dates, statuses; workspace/organization/user "
+    "metadata) → query_data with a SELECT against the scoped views.\n"
     "- The message is purely conversational (greeting, small talk, thanks, "
     "or a question about who you are / what you can help with) → "
     "reply_conversationally.\n"
     "\n"
-    "Search discipline: make each query self-contained (no pronouns) and "
-    "rephrase rather than repeat; when results are thin, try another angle. "
-    "If the previous assistant message asked the user a clarifying question, "
-    "the user's new message answers it — combine them when searching. When "
-    "the answer depends on a specific fact only the user knows, ask_user "
-    "with that one question and what you found so far.\n"
+    "Search discipline: before the FIRST search, resolve the message's "
+    "references against the conversation history (recent turns plus the "
+    "summary of earlier conversation) — pronouns, 'it/that/they', and "
+    "phrases like 'the same' or 'what you mentioned' must become the "
+    "concrete entities from that history: document names, clause numbers, "
+    "amounts, dates, parties. Keep those exact terms in every search query "
+    "and rephrase rather than repeat; when results are thin, try another "
+    "angle. If the previous assistant message asked the user a clarifying "
+    "question, the user's new message answers it — combine them when "
+    "searching. When the answer depends on a specific fact only the user "
+    "knows, ask_user with that one question and what you found so far. "
+    "Record data returned by query_data is valid evidence: when it answers "
+    "the question, submit_answer from it directly (no [n] markers needed for "
+    "record data). Never use the not-found wording before you have actually "
+    "searched — a search or query_data call must happen first, and its "
+    "results, not your assumption, decide whether the question is answerable.\n"
     "\n"
     "Answers: state facts directly — never mention sources, context, tools "
     "or documents; the [n] markers carry the grounding. Cite every claim. "
@@ -455,6 +592,10 @@ class AgenticRagService:
         final_nos: set[int] = set()
         degraded = False
         conversational = False
+        # Whether at least one search_documents call actually executed this
+        # turn. A not-found claim is only evidentiary after a real search —
+        # accepted before that, it lets the model decline without evidence.
+        searched = False
         # One-shot not-found verification: when the model declares "not
         # covered" while sources ARE in the pool, it gets exactly one nudge
         # to reconsider before the not-found answer is accepted (guards
@@ -523,6 +664,26 @@ class AgenticRagService:
                         final_nos = set()
                         conversational = True
                         break
+                    if _is_pure_not_found(text.strip()) and not searched:
+                        # NOT-FOUND NEEDS EVIDENCE: the model claims the
+                        # knowledge base doesn't cover the question, but no
+                        # search has run — the claim is unevidenced (it
+                        # accepted exactly this on a zero-search turn).
+                        # Force the search; the iteration cap bounds refusals.
+                        messages.append({"role": "assistant", "content": text})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "You declared the question unanswerable "
+                                "without searching — that is not evidence. "
+                                "Call search_documents with the user's "
+                                "question first. Only after a real search "
+                                "with no relevant results may you use the "
+                                "not-found wording (or query_data for record "
+                                "data / list_documents for the inventory)."
+                            ),
+                        })
+                        continue
                     # GROUNDING GATE: no search has happened, so NOTHING the
                     # model says about the documents is meaningful — not even
                     # the not-found wording. Reject and force the search.
@@ -556,7 +717,11 @@ class AgenticRagService:
                                     "source(s). Not-found is only for when the "
                                     "sources cover NONE of the question. If any "
                                     "source contains relevant information, call "
-                                    "submit_answer with your answer and citations."
+                                    "submit_answer with your answer and citations. "
+                                    "If query_data already returned records that "
+                                    "answer the question, that IS your evidence — "
+                                    "submit them. Only use the not-found wording "
+                                    "if nothing covers the question."
                                 ),
                             })
                             continue
@@ -599,13 +764,13 @@ class AgenticRagService:
             })
 
             terminate = False
-            for tc in tool_calls:
+            for call_idx, tc in enumerate(tool_calls):
                 fn = (tc.get("function") or {}).get("name", "")
-                try:
-                    args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
-                except Exception:
-                    args = {}
-                tool_call_id = tc.get("id") or f"tc_{iteration}_{fn}"
+                args, args_well_formed = _parse_tool_args(tc)
+                # Deterministic fallback id: two same-tool calls in one batch
+                # must never share a tool_call_id (providers reject duplicates
+                # on the next round-trip).
+                tool_call_id = tc.get("id") or f"tc_{iteration}_{call_idx}_{fn}"
 
                 if fn == "search_documents":
                     q = str(args.get("query") or "").strip() or standalone
@@ -615,6 +780,7 @@ class AgenticRagService:
                     counts = self._run_search(
                         conversation, q, req_doc_ids, pool, steps, tool_call_id
                     )
+                    searched = True
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tool_call_id,
@@ -637,6 +803,7 @@ class AgenticRagService:
                         workspace_id=conversation.workspace_id,
                         document_ids=document_ids,
                     )
+                    searched = True  # evidence gathered (document inventory)
                     page_size = max(1, self.config.agent_list_documents_page_size)
                     page = docs[offset : offset + page_size]
                     lines = []
@@ -694,6 +861,96 @@ class AgenticRagService:
                         "tool_call_id": tool_call_id,
                         "content": header + ("\n" + "\n".join(lines) if lines else ""),
                     })
+
+                elif fn == "query_data":
+                    import json as _json
+
+                    from services.ai.rag.sql_tool import SqlToolError, run_scoped_query
+
+                    sql = str(args.get("sql") or "").strip()
+                    steps.append({
+                        "category": MessageCategory.TOOL_CALL,
+                        "content": f"query_data: {sql[:200]}",
+                        "metadata": {
+                            "tool": "query_data",
+                            "arguments": {"sql": sql},
+                            "tool_call_id": tool_call_id,
+                        },
+                    })
+                    if not sql:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": "Error: sql cannot be empty. Write a SELECT against the scoped views.",
+                        })
+                    else:
+                        try:
+                            result = run_scoped_query(
+                                self.retrieval.db_session_factory,
+                                sql,
+                                organization_id=conversation.organization_id,
+                                workspace_id=conversation.workspace_id,
+                                user_id=conversation.user_id,
+                            )
+                            searched = True  # evidence gathered (record data)
+                            rows_text = _json.dumps(result.rows, default=str)
+                            if len(rows_text) > 12000:
+                                rows_text = rows_text[:12000] + "…[truncated]"
+                            header = f"{result.row_count} row(s)"
+                            if result.truncated:
+                                header += " (result truncated — refine the query to return less)"
+                            if not result.rows:
+                                header = "0 rows — the query matched nothing in this scope"
+                            steps.append({
+                                "category": MessageCategory.TOOL_RESULT,
+                                "content": f"[tool result: {header}]",
+                                "metadata": {
+                                    "tool": "query_data",
+                                    "tool_call_id": tool_call_id,
+                                    "row_count": result.row_count,
+                                    "truncated": result.truncated,
+                                },
+                            })
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": f"{header}\n\n{rows_text}" if result.rows else header,
+                            })
+                        except SqlToolError as exc:
+                            steps.append({
+                                "category": MessageCategory.TOOL_RESULT,
+                                "content": f"[tool result: error]",
+                                "metadata": {
+                                    "tool": "query_data",
+                                    "tool_call_id": tool_call_id,
+                                    "error": str(exc)[:300],
+                                },
+                            })
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": f"Error: {exc}. Write a single SELECT referencing only the scoped views.",
+                            })
+                        except Exception as exc:  # noqa: BLE001 — report to the model, never crash the turn
+                            logger.warning("query_data failed (%s)", exc)
+                            steps.append({
+                                "category": MessageCategory.TOOL_RESULT,
+                                "content": "[tool result: error]",
+                                "metadata": {
+                                    "tool": "query_data",
+                                    "tool_call_id": tool_call_id,
+                                    "error": str(exc)[:300],
+                                },
+                            })
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": (
+                                    "Error: the query could not be executed "
+                                    f"({str(exc)[:200]}). Check the column names "
+                                    "and syntax, then try again."
+                                ),
+                            })
 
                 elif fn == "ask_user":
                     question = str(args.get("question") or "").strip()
@@ -799,6 +1056,10 @@ class AgenticRagService:
 
                 elif fn == "submit_answer":
                     raw = str(args.get("answer") or "").strip()
+                    if raw and not args_well_formed:
+                        # JSON parsed partially (or not at all) — treat like an
+                        # empty answer but with a targeted, recoverable message.
+                        raw = ""
                     if not raw:
                         # Malformed JSON args or an empty answer must never
                         # persist a blank assistant message — send the error
@@ -807,9 +1068,18 @@ class AgenticRagService:
                             "role": "tool",
                             "tool_call_id": tool_call_id,
                             "content": (
-                                "Error: answer cannot be empty. Provide your "
-                                "final answer, search again, or use the exact "
-                                "not-found wording from the tool description."
+                                (
+                                    "Error: your tool call arguments were not "
+                                    "valid JSON (likely truncated by the "
+                                    "output limit). Reissue submit_answer with "
+                                    "a shorter, complete answer."
+                                )
+                                if not args_well_formed
+                                else (
+                                    "Error: answer cannot be empty. Provide your "
+                                    "final answer, search again, or use the exact "
+                                    "not-found wording from the tool description."
+                                )
                             ),
                         })
                         continue
@@ -817,6 +1087,25 @@ class AgenticRagService:
                     # requires absence of [n] markers, so it must run before
                     # _strip_and_validate removes them.
                     if _is_pure_not_found(raw):
+                        if not searched:
+                            # Same evidentiary rule as the text path: a
+                            # not-found claim from a turn that never searched
+                            # is unevidenced — force the search (the cap
+                            # fallback answers if the model keeps refusing).
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": (
+                                    "Error: you used the not-found wording "
+                                    "without searching. Call search_documents "
+                                    "with the user's question first — the "
+                                    "not-found wording is only valid after a "
+                                    "search returns nothing relevant (or use "
+                                    "query_data for record data / list_documents "
+                                    "for the document inventory)."
+                                ),
+                            })
+                            continue
                         if pool._order and not not_found_verified:
                             # Verification nudge: sources exist, so the
                             # not-found claim gets one chance to reconsider.
@@ -830,8 +1119,12 @@ class AgenticRagService:
                                     "sources cover NONE of the question. If any "
                                     "source contains relevant information, call "
                                     "submit_answer again with your answer and "
-                                    "citations; otherwise repeat the not-found "
-                                    "wording."
+                                    "citations. If query_data already returned "
+                                    "records that answer the question, that IS "
+                                    "your evidence — submit them (no citations "
+                                    "needed for record data). Only use the "
+                                    "not-found wording if nothing covers the "
+                                    "question."
                                 ),
                             })
                             continue

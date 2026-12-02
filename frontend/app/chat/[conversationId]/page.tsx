@@ -4,6 +4,7 @@ import { Suspense, use, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
+  ArrowDown,
   FileText,
   Loader2,
   Send,
@@ -55,7 +56,6 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   const { conversationId } = use(params);
   const router = useRouter();
   const { user, ready } = useAuthState();
-  const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [messages, setMessages] = useState<ChatMessageDTO[] | null>(null);
@@ -128,19 +128,59 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
       .catch(() => setDocOptions([]));
   }, [scope, conversationScope]);
 
-  const scrollToBottom = useCallback(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  const containerRef = useRef<HTMLDivElement>(null);
+  // "Stick to bottom": true while the user is at (or near) the bottom of the
+  // message list — new messages auto-scroll; scrolled-up users get a
+  // "response ready" pill instead of a forced scroll.
+  const stickToBottomRef = useRef(true);
+  const didInitialScroll = useRef(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  const scrollToBottom = useCallback((smooth = true) => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
   }, []);
 
+  const handleScroll = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    stickToBottomRef.current = atBottom;
+    if (atBottom) setShowJumpToLatest(false);
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    scrollToBottom(true);
+  }, [scrollToBottom]);
+
   useEffect(() => {
-    if (messages !== null) scrollToBottom();
-  }, [messages, pending, scrollToBottom]);
+    if (messages === null) return;
+    if (!didInitialScroll.current) {
+      // Initial load: avatars/markdown settle async — scroll instantly now
+      // and again after the next paint so the last message is fully visible.
+      didInitialScroll.current = true;
+      stickToBottomRef.current = true;
+      requestAnimationFrame(() => {
+        scrollToBottom(false);
+        requestAnimationFrame(() => scrollToBottom(false));
+      });
+    } else if (stickToBottomRef.current) {
+      scrollToBottom();
+    }
+  }, [messages, scrollToBottom]);
 
   const handleSend = async () => {
     const query = input.trim();
     if (!query || pending) return;
     setInput("");
     setPending(true);
+    // The user just initiated a turn — snap to the bottom and stay there so
+    // their question and the incoming answer are always in view.
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
     const localId = `local-${Date.now()}`;
     setMessages((prev) => [
       ...(prev ?? []),
@@ -200,6 +240,13 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         retrievalMessage,
         res.answer,
       ]);
+      if (stickToBottomRef.current) {
+        scrollToBottom();
+      } else {
+        // The user scrolled up while the answer was generating — surface a
+        // "response ready" pill instead of yanking them to the bottom.
+        setShowJumpToLatest(true);
+      }
     } catch (err) {
       // The backend persists a failed-answer row for gateway errors; reload
       // the authoritative history so the user sees the failure state. Other
@@ -237,7 +284,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   const visible = messages ?? [];
 
   return (
-    <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-6">
+    <main className="mx-auto flex h-[calc(100dvh_-_3.5rem_-_1px)] w-full max-w-3xl flex-col overflow-hidden px-4 pb-4 pt-6">
       <header className="mb-4 flex items-center justify-between">
         <div className="min-w-0">
           <h1 className="truncate text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
@@ -315,7 +362,11 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         />
       )}
 
-      <div className="flex-1 space-y-4 overflow-y-auto py-2">
+      <div
+        ref={containerRef}
+        onScroll={handleScroll}
+        className="scrollbar-slim min-h-0 flex-1 space-y-4 overflow-y-auto py-2 pr-1.5"
+      >
         {visible.length === 0 && !pending && (
           <div className="mt-16 flex flex-col items-center gap-3 text-center">
             <Sparkles className="size-8 text-zinc-300 dark:text-zinc-700" />
@@ -338,7 +389,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
           if (m.role === "user") {
             return (
               <div key={m.id} className="flex justify-end">
-                <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-zinc-950 px-4 py-2.5 text-sm break-words text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
+                <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-zinc-950 px-4 py-2.5 text-sm break-words text-zinc-50 animate-in rise-in-sm duration-300 ease-out-soft dark:bg-zinc-100 dark:text-zinc-950">
                   {m.content}
                 </div>
               </div>
@@ -355,7 +406,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
             <div key={m.id} className="space-y-1.5">
               <div className="flex justify-start">
                 <div
-                  className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed break-words ${
+                  className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed break-words animate-in rise-in-sm duration-300 ease-out-soft ${
                     m.status === "failed"
                       ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
                       : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50"
@@ -412,10 +463,21 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
             </div>
           </div>
         )}
-        <div ref={bottomRef} />
       </div>
 
-      <div className="sticky bottom-0 mt-2 bg-zinc-50/90 pt-2 backdrop-blur dark:bg-zinc-950/90">
+      <div className="sticky bottom-0 mt-2 bg-gradient-to-t from-zinc-50 via-zinc-50 to-transparent pb-0 pt-2 dark:from-zinc-950 dark:via-zinc-950">
+        {showJumpToLatest && (
+          <div className="absolute -top-11 left-1/2 z-10 -translate-x-1/2 animate-in fade-in slide-in-from-bottom-2 duration-200">
+            <button
+              type="button"
+              onClick={jumpToLatest}
+              className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-700 shadow-lg transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            >
+              Response ready
+              <ArrowDown className="size-3.5" />
+            </button>
+          </div>
+        )}
         <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white p-2 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
           <Input
             ref={inputRef}
@@ -486,7 +548,7 @@ function DocumentFilter({
       ) : options.length === 0 ? (
         <p className="text-sm text-zinc-400">No documents available yet.</p>
       ) : (
-        <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+        <div className="scrollbar-slim flex max-h-40 flex-wrap gap-1.5 overflow-y-auto pr-1">
           {options.map((d) => {
             const active = selected.has(d.documentId);
             return (
