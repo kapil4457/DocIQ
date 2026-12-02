@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { MessageSquare, FolderOpen, LogIn, Upload, LogOut, ChevronDown, FileText, Loader2, Building2, Users, Sparkles, UserRound } from "lucide-react";
+import { MessageSquare, FolderOpen, LogIn, Upload, LogOut, ChevronDown, FileText, Loader2, Building2, Users, Sparkles, UserRound, Settings } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -130,6 +130,16 @@ function AccountButton({
             >
               <UserRound className="size-4 text-zinc-400" />
               Profile
+            </button>
+            <button
+              onClick={() => {
+                onOpenChange(false);
+                router.push("/settings");
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+            >
+              <Settings className="size-4 text-zinc-400" />
+              Settings
             </button>
             <button
               onClick={() => {

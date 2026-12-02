@@ -1,0 +1,216 @@
+"""Minimal MCP (Model Context Protocol) client for remote HTTP servers.
+
+Implements the streamable-HTTP transport: JSON-RPC 2.0 over POST, with an
+SSE event-stream fallback for responses (servers that stream their replies).
+Handshake: initialize → notifications/initialized (session header carried
+through). Then tools/list and tools/call.
+
+Security: SSRF guard — before the first request the server host is resolved
+and rejected if it points at private/loopback/link-local/reserved space. User
+configs may only target public HTTPS (or explicitly opted-in HTTP) hosts.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import socket
+import time
+import uuid
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+import requests
+
+logger = logging.getLogger("app.services.mcp_client")
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+
+class McpError(Exception):
+    """Raised for transport/protocol failures against one MCP server."""
+
+
+class McpToolError(McpError):
+    """The tool executed and the SERVER reported a failure (isError)."""
+
+
+def _assert_public_host(url: str) -> None:
+    """Reject URLs whose host resolves to private/loopback/reserved space
+    (SSRF guard). Applied on the resolved addresses, so hostnames that proxy
+    to internal services are caught too."""
+    host = (urlsplit(url).hostname or "").strip()
+    if not host:
+        raise McpError(f"URL has no host: {url[:60]!r}")
+    if host in ("localhost",) or host.endswith(".localhost"):
+        raise McpError(f"Refusing to connect to local address: {host!r}")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError as exc:
+        raise McpError(f"Cannot resolve MCP server host {host!r}: {exc}") from exc
+    for info in infos:
+        ip = info[4][0]
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_reserved
+            or addr.is_multicast
+            or addr.is_unspecified
+        ):
+            raise McpError(
+                f"Refusing to connect to MCP server at private/internal address ({ip})"
+            )
+
+
+def _parse_sse_stream(response: requests.Response, want_id: int | str | None) -> dict:
+    """Read an SSE event stream and return the JSON-RPC message with the
+    requested id (or the first message when want_id is None — notifications
+    have no response)."""
+    data_lines: list[str] = []
+    for raw in response.iter_lines(decode_unicode=True):
+        if raw is None:
+            continue
+        if raw.startswith("data:"):
+            data_lines.append(raw[5:].strip())
+        elif raw == "" and data_lines:
+            payload = "\n".join(data_lines)
+            data_lines = []
+            try:
+                msg = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if want_id is None or msg.get("id") == want_id:
+                return msg
+    raise McpError("SSE stream ended without the expected JSON-RPC response")
+
+
+@dataclass
+class McpServerClient:
+    """One connection to one MCP server. Methods raise McpError; callers
+    decide whether a failure kills the turn or just drops the server."""
+
+    url: str
+    headers: dict[str, str]
+    transport: str = "http"  # "http" (streamable) | "sse"
+    connect_timeout: float = 6.0
+    call_timeout: float = 30.0
+
+    session_id: str | None = None
+    _next_id: int = 0
+    _http: requests.Session | None = None
+
+    def _post(self, payload: dict, timeout: float) -> tuple[requests.Response, bool]:
+        """POST a JSON-RPC message. Returns (response, is_notification).
+        is_notification=True for requests without an id (no response body
+        expected beyond an ack)."""
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            **self.headers,
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        resp = self._http.post(self.url, json=payload, headers=headers, timeout=timeout)
+        if resp.status_code in (200, 202):
+            if not self.session_id:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self.session_id = sid
+            return resp, "id" not in payload
+        raise McpError(f"HTTP {resp.status_code} from MCP server: {resp.text[:200]}")
+
+    def _request(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
+        """Send a JSON-RPC request and return the `result` object. Raises
+        McpError on protocol errors."""
+        self._next_id += 1
+        rid = self._next_id
+        payload: dict = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            payload["params"] = params
+        resp, _ = self._post(payload, timeout or self.call_timeout)
+
+        ctype = resp.headers.get("Content-Type", "")
+        if "text/event-stream" in ctype:
+            msg = _parse_sse_stream(resp, want_id=rid)
+        else:
+            try:
+                msg = resp.json()
+            except ValueError as exc:
+                raise McpError(f"MCP server returned a non-JSON body: {str(exc)[:120]}") from exc
+
+        if not isinstance(msg, dict):
+            raise McpError("MCP server returned an unexpected response shape")
+        if "error" in msg:
+            err = msg["error"]
+            raise McpError(f"MCP server error {err.get('code')}: {str(err.get('message'))[:200]}")
+        if "result" not in msg:
+            raise McpError("MCP server response missing 'result'")
+        return msg["result"]
+
+    def connect(self) -> None:
+        """Resolve the host (SSRF guard) and run the initialize handshake."""
+        _assert_public_host(self.url)
+        self._http = requests.Session()
+        self._next_id = 0
+        started = time.perf_counter()
+        result = self._request(
+            "initialize",
+            {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "DocIQ", "version": "1.0"},
+            },
+            timeout=self.connect_timeout,
+        )
+        # Server may negotiate a different protocol version — accept it.
+        self._post(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            timeout=self.connect_timeout,
+        )
+        logger.debug("MCP initialize to %s in %.2fs", self.url, time.perf_counter() - started)
+        return result
+
+    def list_tools(self) -> list[dict]:
+        """Return the server's tool list: [{name, description?, inputSchema?}]."""
+        result = self._request("tools/list", {})
+        tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(tools, list):
+            raise McpError("tools/list returned no tool list")
+        cleaned = []
+        for t in tools:
+            if not isinstance(t, dict) or not isinstance(t.get("name"), str):
+                continue
+            cleaned.append(t)
+        return cleaned
+
+    def call_tool(self, name: str, arguments: dict) -> str:
+        """Execute a tool. Returns the text content; raises McpToolError when
+        the server marks the result as an error (the agent loop surfaces that
+        to the model as a recoverable tool failure)."""
+        payload_result = self._request("tools/call", {"name": name, "arguments": arguments})
+        content = payload_result.get("content") if isinstance(payload_result, dict) else None
+        texts: list[str] = []
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    texts.append(item["text"])
+        if payload_result.get("isError"):
+            raise McpToolError("\n".join(texts)[:500] or "MCP tool reported an error")
+        return "\n".join(texts) if texts else "(no content returned)"
+
+    def close(self) -> None:
+        if self._http is not None:
+            try:
+                self._http.close()
+            finally:
+                self._http = None
+
+
+def new_request_id() -> str:
+    return uuid.uuid4().hex

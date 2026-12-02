@@ -1,7 +1,7 @@
 from enum import Enum
 import uuid
-from sqlalchemy import Enum as SAEnum, ForeignKey, String
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Boolean, Enum as SAEnum, ForeignKey, String
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from database.models.base_model import Base, AuditMixin
 from typing import Optional
@@ -27,3 +27,9 @@ class User(Base, AuditMixin):
         SAEnum(UserRole, name="user_role", values_callable=lambda e: [m.value for m in e]),
         nullable=False,
     )
+    # Per-user MCP integration: one validated config (Claude-style
+    # {"mcpServers": {...}} with HTTP/SSE servers only) and an account-wide
+    # kill switch. Null config = never configured; enabled without config
+    # is treated as disabled at runtime.
+    mcp_config: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    mcp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

@@ -496,6 +496,9 @@ class RagOrchestrator:
         tool step is persisted (TOOL_CALL/TOOL_RESULT) alongside the final
         answer row."""
         from services.ai.rag.agent import AgenticRagService
+        from database.models.user import User
+        from services.mcp_service import get_active_mcp_config
+        from services.mcp_gateway import build_mcp_bridge
 
         config = self.config
         gateway = self._gateway_lazy()
@@ -504,16 +507,37 @@ class RagOrchestrator:
             config=config, gateway=gateway,
             retrieval=self.retrieval, history=self.history,
         )
-        result = agent.run_turn(
-            conversation=conversation,
-            recent_turns=history_context.recent_turns,
-            older_summary=history_context.older_summary,
-            standalone=standalone,
-            budget=budget,
-            document_ids=document_ids,
-            query=query,
-            followup_hint=followup_hint,
-        )
+
+        # Per-user MCP surface: connect to the user's enabled servers and
+        # enumerate their tools. Fault-isolated — server failures shrink the
+        # tool surface, never fail the turn. Closed in `finally` below.
+        owner = db.get(User, conversation.user_id)
+        mcp_bridge = None
+        if owner is not None:
+            mcp_config = get_active_mcp_config(owner)
+            if mcp_config is not None:
+                mcp_bridge = build_mcp_bridge(
+                    mcp_config,
+                    connect_timeout=config.mcp_connect_timeout,
+                    tool_timeout=config.mcp_tool_timeout,
+                    max_tools=config.mcp_max_tools,
+                )
+
+        try:
+            result = agent.run_turn(
+                conversation=conversation,
+                recent_turns=history_context.recent_turns,
+                older_summary=history_context.older_summary,
+                standalone=standalone,
+                budget=budget,
+                document_ids=document_ids,
+                query=query,
+                followup_hint=followup_hint,
+                mcp_bridge=mcp_bridge,
+            )
+        finally:
+            if mcp_bridge is not None:
+                mcp_bridge.close()
 
         retrieval_metadata["intent"] = {
             "label": result.intent,

@@ -68,6 +68,11 @@ class AIConfig:
     embedding_dimensions: int = _env_int("RAG_EMBEDDING_DIMENSIONS", 4096)
     embedding_timeout: float = _env_float("RAG_EMBEDDING_TIMEOUT", 60.0)
 
+    # --- User MCP integrations (per-user remote HTTP/SSE servers) ---
+    mcp_connect_timeout: float = _env_float("RAG_MCP_CONNECT_TIMEOUT", 6.0)
+    mcp_tool_timeout: float = _env_float("RAG_MCP_TOOL_TIMEOUT", 30.0)
+    mcp_max_tools: int = _env_int("RAG_MCP_MAX_TOOLS", 64)
+
     # --- Retrieval guardrails ---
     top_k: int = _env_int("RAG_TOP_K", 10)
     max_per_doc: int = _env_int("RAG_MAX_PER_DOC", 4)

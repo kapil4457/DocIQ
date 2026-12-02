@@ -1,0 +1,218 @@
+"""Per-user MCP (Model Context Protocol) configuration.
+
+Phase 1: storage + validation. Each user owns exactly one MCP config —
+the industry-standard Claude-style shape:
+
+    {
+      "mcpServers": {
+        "github": {"url": "https://mcp.example.com/github", "headers": {"Authorization": "..."}}
+      }
+    }
+
+Only HTTP/SSE (remote) servers are accepted. stdio servers ({"command": ...})
+spawn user-specified executables on the backend host — arbitrary code
+execution in a multi-tenant service — and are rejected with a clear error.
+
+Phase 2 (separate step): a gateway that connects to enabled servers, lists
+their tools, and surfaces them to the agentic loop.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from database.models.user import User
+from utils.exception_handler import BadRequestError, NotFoundError
+
+logger = logging.getLogger("app.services.mcp")
+
+_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MAX_SERVERS = 20
+_MAX_JSON_CHARS = 32_000
+_MAX_HEADERS = 10
+_MAX_HEADER_VALUE_CHARS = 1_000
+
+
+@dataclass(frozen=True)
+class McpServerSpec:
+    """One validated remote MCP server from the user's config."""
+
+    name: str
+    url: str
+    transport: str = "http"        # "http" (streamable) | "sse"
+    headers: dict[str, str] = field(default_factory=dict)
+
+    def sanitized(self) -> dict[str, Any]:
+        """Config shape persisted to the DB — headers kept verbatim so the
+        config round-trips exactly as the user wrote it."""
+        return {
+            "url": self.url,
+            "transport": self.transport,
+            **({"headers": self.headers} if self.headers else {}),
+        }
+
+
+@dataclass(frozen=True)
+class McpConfig:
+    servers: list[McpServerSpec]
+
+    def sanitized(self) -> dict[str, Any]:
+        return {"mcpServers": {s.name: s.sanitized() for s in self.servers}}
+
+    @property
+    def server_names(self) -> list[str]:
+        return [s.name for s in self.servers]
+
+
+def _fail(msg: str) -> None:
+    raise BadRequestError(msg)
+
+
+def parse_mcp_config(raw: str | dict[str, Any]) -> McpConfig:
+    """Validate a user-supplied MCP config into McpConfig. Raises
+    BadRequestError with an actionable message on any violation.
+
+    Accepts a JSON string (from the settings textarea) or an already-parsed
+    dict (from the API JSON body)."""
+    if isinstance(raw, str):
+        if not raw.strip():
+            _fail("MCP config cannot be empty")
+        if len(raw) > _MAX_JSON_CHARS:
+            _fail(f"MCP config exceeds {_MAX_JSON_CHARS} characters")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            _fail(f"MCP config is not valid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})")
+    else:
+        data = raw
+
+    if not isinstance(data, dict):
+        _fail("MCP config must be a JSON object")
+
+    unknown_top = sorted(set(data.keys()) - {"mcpServers"})
+    if unknown_top:
+        _fail(f"Unknown top-level keys: {', '.join(unknown_top)}. Only 'mcpServers' is allowed.")
+
+    servers_obj = data.get("mcpServers")
+    if not isinstance(servers_obj, dict):
+        _fail("'mcpServers' must be an object mapping server names to server definitions")
+    if len(servers_obj) == 0:
+        _fail("'mcpServers' must contain at least one server")
+    if len(servers_obj) > _MAX_SERVERS:
+        _fail(f"At most {_MAX_SERVERS} MCP servers are allowed (got {len(servers_obj)})")
+
+    servers: list[McpServerSpec] = []
+    for name, definition in servers_obj.items():
+        if not isinstance(name, str) or not _SERVER_NAME_RE.match(name):
+            _fail(
+                f"Invalid server name {name!r}: use 1-64 characters, letters, "
+                "numbers, dots, dashes or underscores, starting with a letter or number"
+            )
+        if not isinstance(definition, dict):
+            _fail(f"Server {name!r} must be an object")
+        if definition.get("command") is not None or definition.get("args") is not None:
+            _fail(
+                f"Server {name!r} uses a stdio transport (command/args). Only "
+                "remote HTTP/SSE servers are supported in DocIQ."
+            )
+        url = definition.get("url")
+        if not isinstance(url, str) or not url.strip():
+            _fail(f"Server {name!r} must define a 'url'")
+        url = url.strip()
+        if not url.lower().startswith(("http://", "https://")):
+            _fail(
+                f"Server {name!r}: 'url' must start with http:// or https:// "
+                f"(got {url[:40]!r})"
+            )
+
+        transport = definition.get("transport", "http")
+        if transport not in ("http", "sse"):
+            _fail(
+                f"Server {name!r}: 'transport' must be 'http' or 'sse' (got {transport!r})"
+            )
+
+        headers: dict[str, str] = {}
+        raw_headers = definition.get("headers")
+        if raw_headers is not None:
+            if not isinstance(raw_headers, dict):
+                _fail(f"Server {name!r}: 'headers' must be an object of string values")
+            if len(raw_headers) > _MAX_HEADERS:
+                _fail(f"Server {name!r}: at most {_MAX_HEADERS} headers are allowed")
+            for hkey, hval in raw_headers.items():
+                if not isinstance(hkey, str) or not hkey.strip():
+                    _fail(f"Server {name!r}: header names must be non-empty strings")
+                if not isinstance(hval, str):
+                    _fail(f"Server {name!r}: header {hkey!r} must be a string")
+                if len(hval) > _MAX_HEADER_VALUE_CHARS:
+                    _fail(f"Server {name!r}: header {hkey!r} exceeds {_MAX_HEADER_VALUE_CHARS} characters")
+                headers[hkey.strip()] = hval
+
+        unknown = sorted(set(definition.keys()) - {"url", "transport", "headers"})
+        if unknown:
+            _fail(
+                f"Server {name!r} has unsupported keys: {', '.join(unknown)}. "
+                "Allowed: url, transport, headers."
+            )
+
+        servers.append(McpServerSpec(name=name, url=url, transport=transport, headers=headers))
+
+    if len({s.name.lower() for s in servers}) != len(servers):
+        _fail("Duplicate server names are not allowed")
+
+    return McpConfig(servers=servers)
+
+
+def get_mcp_settings(db: Session, user: User) -> dict[str, Any]:
+    """Read the user's MCP config + enabled flag (config may be null)."""
+    return {"config": user.mcp_config, "enabled": bool(user.mcp_enabled)}
+
+
+def save_mcp_config(db: Session, user: User, raw: str | dict[str, Any]) -> dict[str, Any]:
+    """Validate and persist the user's single MCP config. Enabled state is
+    preserved; an empty/null config clears the stored one (and disables)."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        user.mcp_config = None
+        user.mcp_enabled = False
+        db.commit()
+        return get_mcp_settings(db, user)
+
+    if isinstance(raw, dict) and not raw:
+        user.mcp_config = None
+        user.mcp_enabled = False
+        db.commit()
+        return get_mcp_settings(db, user)
+
+    parsed = parse_mcp_config(raw)
+    user.mcp_config = parsed.sanitized()
+    db.commit()
+    return get_mcp_settings(db, user)
+
+
+def set_mcp_enabled(db: Session, user: User, enabled: bool) -> dict[str, Any]:
+    """Account-wide kill switch. Enabling without a stored config is a no-op
+    error — the user must save a config first."""
+    if enabled and not user.mcp_config:
+        raise BadRequestError("Save an MCP configuration before enabling it")
+    user.mcp_enabled = enabled
+    db.commit()
+    return get_mcp_settings(db, user)
+
+
+def get_active_mcp_config(user: User) -> McpConfig | None:
+    """Runtime accessor for the agent loop: the user's parsed config, or None
+    when MCP is disabled/unconfigured. The stored JSONB is already validated
+    (it was parsed at save time), so parse failures here are logged, not
+    surfaced — a corrupt row must not break the chat turn."""
+    if not user.mcp_enabled or not user.mcp_config:
+        return None
+    try:
+        return parse_mcp_config(user.mcp_config)
+    except Exception as exc:  # noqa: BLE001 — degrade, never break the turn
+        logger.warning("Stored MCP config for user %s failed re-validation: %s", user.id, exc)
+        return None

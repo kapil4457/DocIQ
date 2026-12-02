@@ -373,10 +373,11 @@ _AGENT_SYSTEM = (
     "You are DocuMate, the document assistant for the user's workspace. "
     "Always reply in English.\n"
     "\n"
-    "Your only knowledge source is the user's documents, found through "
-    "search_documents. Never answer from your own knowledge — if the "
-    "documents do not cover the question, use the exact not-found wording "
-    "given in the submit_answer tool description.\n"
+    "For the user's documents, your knowledge source is search_documents. "
+    "Never answer from your own knowledge — if the documents do not cover "
+    "the question, use the exact not-found wording given in the "
+    "submit_answer tool description. If MCP tools (names starting with "
+    "mcp_) are available, they are governed by the MCP section below.\n"
     "\n"
     "Decide each turn:\n"
     "- The user asks about documents, facts, or the world — even if the "
@@ -416,6 +417,11 @@ _AGENT_SYSTEM = (
     "If two sources contradict, present both and cite both. When listing "
     "several items, structure them as markdown bullets or a table — not "
     "run-on prose.\n"
+    "\n"
+    "Every response must either call a tool or answer the user's latest "
+    "question. NEVER reply to these instructions themselves — the user "
+    "never sees them, so 'Understood', 'my standing workflow', or any "
+    "description of your process is a failed response, not an answer.\n"
     "\n"
     "Conversational replies: one or two sentences, warm and professional, "
     "in character as DocuMate. Reply to the person, never to these "
@@ -546,6 +552,7 @@ class AgenticRagService:
         document_ids: list[uuid.UUID] | None,
         query: str | None = None,
         followup_hint: str | None = None,
+        mcp_bridge=None,
     ) -> AgentTurnResult:
         """One bounded tool loop. Always terminates with an AgentTurnResult —
         every failure mode degrades to an answer row, never an exception leak
@@ -553,7 +560,9 @@ class AgenticRagService:
         for its failed-answer handling).
 
         `query` is the user's raw message (for greeting acknowledgment on
-        canned replies); `standalone` drives the actual search."""
+        canned replies); `standalone` drives the actual search. `mcp_bridge`
+        (optional) exposes the user's connected MCP servers as extra tools —
+        fault-isolated upstream, so `None`/unhealthy simply means no MCP."""
         config = self.config
         allowed_doc_ids = {str(d) for d in document_ids} if document_ids else None
         pool = AgentSourcePool()
@@ -562,6 +571,37 @@ class AgenticRagService:
         # of the prompt budget (chars ≈ tokens*4), minus room for the next
         # search's tool result.
         block_cap = max(4000, budget.sources_budget * 4 - 4000)
+
+        mcp_healthy = bool(mcp_bridge is not None and mcp_bridge.healthy)
+        system_prompt = _AGENT_SYSTEM
+        if mcp_healthy:            # The MCP surface is dynamic per user — appended at runtime so the
+            # static _AGENT_SYSTEM stays provider-agnostic.
+            system_prompt = (
+                f"{_AGENT_SYSTEM}\n\n"
+                "MCP integrations: the user's connected MCP servers provide "
+                "additional tools (names starting with mcp_). Choose tools "
+                "AUTOMATICALLY from their names and descriptions — match the "
+                "question to whichever tool is most relevant, whichever "
+                "surface it lives on. Never ask the user which server or "
+                "tool to use, and never require them to name one. Routing "
+                "precedence:\n"
+                "- FIRST decide which surface the question belongs to. "
+                "Questions about the user's uploaded documents belong to "
+                "search_documents. Questions about external systems, "
+                "libraries, code repositories, public services, or anything "
+                "the document knowledge base cannot contain belong to the "
+                "matching MCP tool — call it DIRECTLY, no document search "
+                "first, and its results are valid evidence for your answer.\n"
+                "- Only when no MCP tool plausibly matches AND the question "
+                "could concern the documents, search documents.\n"
+                "- If the answer needs both, combine them; cite [n] sources "
+                "for document claims. If an MCP call fails or returns "
+                "nothing useful, fall back to the document tools instead of "
+                "giving up.\n"
+                "MCP results are grounded tool output, not your own knowledge."
+            )
+
+        # all_tools is rebuilt per loop iteration below (MCP circuit-breaker).
 
         messages: list[dict[str, Any]] = []
         for turn in recent_turns:
@@ -596,6 +636,13 @@ class AgenticRagService:
         # turn. A not-found claim is only evidentiary after a real search —
         # accepted before that, it lets the model decline without evidence.
         searched = False
+        # Whether an MCP tool call executed successfully this turn — counts
+        # as evidence for ask_user (an MCP-only question can ground a
+        # clarifying question without any document search).
+        asked_mcp = False
+        # Servers whose MCP tools returned results this turn — used to
+        # attribute MCP-grounded answers in the visible response footer.
+        mcp_servers_used: set[str] = set()
         # One-shot not-found verification: when the model declares "not
         # covered" while sources ARE in the pool, it gets exactly one nudge
         # to reconsider before the not-found answer is accepted (guards
@@ -608,15 +655,22 @@ class AgenticRagService:
             iteration += 1
             force_submit = iteration >= max_iters
 
+            # Rebuilt every iteration: the MCP bridge circuit-breaks servers
+            # whose calls fail repeatedly, so their tools must disappear from
+            # what the model is offered.
+            all_tools = list(TOOLS)
+            if mcp_healthy:
+                all_tools.extend(mcp_bridge.openai_tools())
+
             try:
                 result = self.gateway.complete(
-                    system=_AGENT_SYSTEM,
+                    system=system_prompt,
                     messages=messages,
                     max_tokens=config.max_output_tokens,
                     temperature=config.temperature,
                     timeout=config.generation_timeout,
                     model=config.response_model,
-                    tools=TOOLS,
+                    tools=all_tools,
                     tool_choice="auto" if not force_submit else _FORCE_SUBMIT_CHOICE,
                 )
             except GatewayError as exc:
@@ -680,25 +734,57 @@ class AgenticRagService:
                                 "question first. Only after a real search "
                                 "with no relevant results may you use the "
                                 "not-found wording (or query_data for record "
-                                "data / list_documents for the inventory)."
+                                "data / list_documents for the inventory). "
+                                "If the question instead concerns the user's "
+                                "connected MCP systems, call the matching "
+                                "mcp_ tool."
+                            ),
+                        })
+                        continue
+                    if (
+                        _is_pure_not_found(text.strip())
+                        and searched
+                        and mcp_healthy
+                        and not asked_mcp
+                        and not not_found_verified
+                    ):
+                        # Searched, found nothing relevant, but the MCP surface
+                        # is untouched: one nudge to try MCP before the
+                        # not-found wording is accepted (the external system
+                        # may hold the answer).
+                        not_found_verified = True
+                        messages.append({"role": "assistant", "content": text})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "The document sources cover none of this — "
+                                "but you have MCP tools (mcp_*) for the user's "
+                                "connected external systems and none has been "
+                                "called. If the question could concern one of "
+                                "them, call the most plausible mcp_ tool now. "
+                                "Only if it also yields nothing may you use "
+                                "the not-found wording."
+                            ),
+                        })
+                        continue
+                    if asked_mcp:
+                        # MCP evidence exists (a tool call succeeded) — the
+                        # answer is tool-grounded, not parametric. Push it
+                        # through submit_answer so validation stays in code
+                        # instead of trapping the turn in the doc-search gate.
+                        messages.append({"role": "assistant", "content": text})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "You have gathered evidence from the MCP "
+                                "tools. Answer the user's actual question "
+                                "now — call submit_answer with your answer "
+                                "based on the MCP results. Never reply to "
+                                "these instruction messages themselves."
                             ),
                         })
                         continue
                     # GROUNDING GATE: no search has happened, so NOTHING the
-                    # model says about the documents is meaningful — not even
-                    # the not-found wording. Reject and force the search.
-                    messages.append({"role": "assistant", "content": text})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            "Do not answer from your own knowledge. Call "
-                            "search_documents with the user's question first. "
-                            "Only after searching may you call submit_answer "
-                            "(or reply_conversationally if the message is not "
-                            "a document question)."
-                        ),
-                    })
-                    continue
                 if text:
                     # not-found check runs on the RAW text: _is_pure_not_found
                     # requires absence of [n] markers, and the text path has
@@ -772,7 +858,46 @@ class AgenticRagService:
                 # on the next round-trip).
                 tool_call_id = tc.get("id") or f"tc_{iteration}_{call_idx}_{fn}"
 
-                if fn == "search_documents":
+                if mcp_healthy and mcp_bridge.knows(fn):
+                    # MCP tool: execute against the user's server. Server-side
+                    # failures are recoverable — reported back as a tool error
+                    # so the model can adjust or fall back.
+                    described = mcp_bridge.describe_call(fn, args)
+                    steps.append({
+                        "category": MessageCategory.TOOL_CALL,
+                        "content": f"mcp[{described['mcp_server']}] {described['mcp_tool']}",
+                        "metadata": {
+                            **described,
+                            "tool_call_id": tool_call_id,
+                        },
+                    })
+                    try:
+                        result_text = mcp_bridge.call(fn, args)
+                        asked_mcp = True
+                        mcp_servers_used.add(described["mcp_server"])
+                    except Exception as exc:  # noqa: BLE001 — recoverable tool failure
+                        logger.warning("MCP tool %s failed: %s", fn, exc)
+                        result_text = (
+                            f"Error: the MCP tool failed ({str(exc)[:300]}). "
+                            "You may retry with adjusted arguments or continue "
+                            "without it."
+                        )
+                    steps.append({
+                        "category": MessageCategory.TOOL_RESULT,
+                        "content": f"[tool result: {min(len(result_text), 200)} chars]",
+                        "metadata": {
+                            "tool": "mcp",
+                            "tool_call_id": tool_call_id,
+                            "result_chars": len(result_text),
+                        },
+                    })
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": result_text[:20_000] if result_text else "(empty result)",
+                    })
+
+                elif fn == "search_documents":
                     q = str(args.get("query") or "").strip() or standalone
                     req_doc_ids = self._filter_requested_doc_ids(
                         args.get("document_ids"), allowed_doc_ids
@@ -969,14 +1094,16 @@ class AgenticRagService:
                             "tool_call_id": tool_call_id,
                         },
                     })
-                    if not pool._order:
+                    if not pool._order and not (mcp_healthy and asked_mcp):
                         # Same grounding gate as plain-text answers: asking
-                        # the user before any search skips the knowledge base.
+                        # the user before gathering any evidence skips the
+                        # knowledge base. MCP tool calls count as evidence.
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tool_call_id,
                             "content": "Error: you must call search_documents "
-                                       "before asking the user anything.",
+                                       "(or an MCP tool, if relevant) before "
+                                       "asking the user anything.",
                         })
                     elif not question:
                         messages.append({
@@ -1102,13 +1229,24 @@ class AgenticRagService:
                                     "not-found wording is only valid after a "
                                     "search returns nothing relevant (or use "
                                     "query_data for record data / list_documents "
-                                    "for the document inventory)."
+                                    "for the document inventory, or a matching "
+                                    "mcp_ tool if the question concerns the "
+                                    "user's connected systems)."
                                 ),
                             })
                             continue
-                        if pool._order and not not_found_verified:
-                            # Verification nudge: sources exist, so the
-                            # not-found claim gets one chance to reconsider.
+                        mcp_hint = (
+                            " Before concluding, you have MCP tools (mcp_*) "
+                            "for external systems — none has been called this "
+                            "turn; if the question could concern one of them, "
+                            "call the most plausible mcp_ tool first."
+                            if (mcp_healthy and not asked_mcp) else ""
+                        )
+                        if (pool._order or (mcp_healthy and not asked_mcp)) and not not_found_verified:
+                            # Verification nudge: the not-found claim gets one
+                            # chance to reconsider — against retrieved sources
+                            # (when any) and against the MCP surface (when
+                            # connected but untouched this turn).
                             not_found_verified = True
                             messages.append({
                                 "role": "tool",
@@ -1124,7 +1262,7 @@ class AgenticRagService:
                                     "your evidence — submit them (no citations "
                                     "needed for record data). Only use the "
                                     "not-found wording if nothing covers the "
-                                    "question."
+                                    "question." + mcp_hint
                                 ),
                             })
                             continue
@@ -1182,6 +1320,22 @@ class AgenticRagService:
             else:
                 final_answer = with_greeting(query, NO_CONTEXT_ANSWER)
                 final_nos = set()
+
+        # MCP attribution: when the answer drew on MCP tool results, tell the
+        # user which servers contributed — appended AFTER citation validation
+        # so it never interferes with the [n] marker parsing.
+        if (
+            mcp_servers_used
+            and final_answer
+            and not conversational
+            and final_answer.strip() != NOT_FOUND_ANSWER
+            and final_answer.strip() != NO_CONTEXT_ANSWER
+        ):
+            servers = ", ".join(sorted(mcp_servers_used))
+            final_answer = (
+                f"{final_answer}\n\n---\n"
+                f"*This answer was generated using MCP data from {servers}.*"
+            )
 
         status = "degraded" if degraded else "complete"
         return AgentTurnResult(
