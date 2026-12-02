@@ -78,6 +78,68 @@ class RetrievalService:
             """), {"org_id": str(organization_id)}).all()
         return {str(row.document_id): str(row.version_id) for row in rows}
 
+    def list_available_documents(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        workspace_id: uuid.UUID | None,
+        document_ids: list[uuid.UUID] | None = None,
+    ) -> list[dict]:
+        """Concise summaries of every document the conversation scope can search.
+
+        Scope mirrors search() exactly: workspace conversations see that
+        workspace's documents PLUS org-global ones; global conversations see
+        org-global only. Only latest 'available' versions are listed (the
+        same versions retrieval can actually search).
+        """
+        latest = self.resolve_latest_available_versions(organization_id)
+        if document_ids is not None:
+            latest = {k: v for k, v in latest.items() if k in {str(d) for d in document_ids}}
+        if not latest:
+            return []
+        version_ids = list(latest.values())
+
+        with self.db_session_factory() as db:
+            rows = db.execute(text("""
+                SELECT d.id AS document_id,
+                       d.document_name,
+                       dv."mediaType"::text AS media_type,
+                       dv."createdAt" AS version_created_at,
+                       COUNT(c.chunk_id) AS chunk_count,
+                       (SELECT c2.content FROM document_chunks c2
+                        WHERE c2.version_id = dv."versionId"
+                        ORDER BY c2.chunk_index LIMIT 1) AS first_chunk
+                FROM documents d
+                JOIN document_versions dv ON dv."versionId" = ANY(:version_ids)
+                     AND dv."documentId" = d.id
+                LEFT JOIN document_chunks c ON c.version_id = dv."versionId"
+                WHERE d."organizationId" = :org_id
+                  AND (d."workspaceId" = :ws_id OR d."workspaceId" IS NULL)
+                GROUP BY d.id, d.document_name, dv."mediaType", dv."createdAt", dv."versionId"
+                ORDER BY d.document_name ASC
+            """), {
+                "org_id": str(organization_id),
+                "ws_id": str(workspace_id) if workspace_id else None,
+                "version_ids": version_ids,
+            }).mappings().all()
+
+        out: list[dict] = []
+        for row in rows:
+            first = str(row["first_chunk"] or "").strip()
+            if first and first.lower().startswith("figure:"):
+                # Figure-caption chunk — skip to the first real content chunk.
+                first = ""
+            about = first[:220].replace("\n", " ") if first else ""
+            out.append({
+                "document_id": str(row["document_id"]),
+                "document_name": str(row["document_name"] or "unknown"),
+                "media_type": str(row["media_type"] or "unknown"),
+                "ingested_at": row["version_created_at"].isoformat() if row["version_created_at"] else None,
+                "chunk_count": int(row["chunk_count"] or 0),
+                "about": about,
+            })
+        return out
+
     def search(
         self,
         *,

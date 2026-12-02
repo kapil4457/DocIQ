@@ -39,9 +39,12 @@ def get_workspace_documents(
     db: Annotated[Session, Depends(get_db)],
     page: int = Query(1, ge=1),
     pageSize: int = Query(10, ge=1, le=100),
+    includeGlobal: bool = Query(False),
 ):
     try:
-        result = get_workspace_documents_handler(db, workspaceId, user, page, pageSize)
+        result = get_workspace_documents_handler(
+            db, workspaceId, user, page, pageSize, include_global=includeGlobal
+        )
         return GetWorkspaceDocumentsResponse(**result, message="Documents fetched successfully")
     except (NotFoundError, ForbiddenError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)

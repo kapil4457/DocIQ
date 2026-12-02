@@ -52,6 +52,9 @@ class AIConfig:
     rag_mode: str = os.getenv("RAG_MODE", "pipeline")
     # Hard cap on agent tool iterations (search/ask/submit requests) per turn.
     agent_max_tool_iterations: int = _env_int("RAG_AGENT_MAX_TOOL_ITERATIONS", 6)
+    # Documents returned per list_documents tool page (paginated so a large
+    # workspace cannot blow the prompt budget).
+    agent_list_documents_page_size: int = _env_int("RAG_AGENT_LIST_DOCS_PAGE_SIZE", 25)
 
     # --- Pipeline router (RAG_MODE=pipeline only) ---
     # "unified" → ONE structured LLM call per turn producing the standalone

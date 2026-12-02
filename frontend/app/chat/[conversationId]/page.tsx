@@ -33,6 +33,7 @@ import {
 } from "@/lib/chat";
 import { useToastHelpers } from "@/components/ui/toast";
 import { SourcesDialog, type SourcesDialogState } from "@/components/chat/sources-dialog";
+import { Markdown } from "@/components/chat/markdown";
 
 export default function ConversationPage({
   params,
@@ -337,7 +338,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
           if (m.role === "user") {
             return (
               <div key={m.id} className="flex justify-end">
-                <div className="max-w-[80%] rounded-2xl rounded-br-sm bg-zinc-950 px-4 py-2.5 text-sm break-words text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
+                <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-zinc-950 px-4 py-2.5 text-sm break-words text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
                   {m.content}
                 </div>
               </div>
@@ -360,7 +361,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
                       : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50"
                   }`}
                 >
-                  <p className="whitespace-pre-wrap">{stripCitationMarkers(m.content)}</p>
+                  <Markdown>{stripCitationMarkers(m.content)}</Markdown>
                   {m.needs_info && (
                     <div className="mt-2 flex items-start gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/70 px-3 py-2 dark:border-indigo-900/60 dark:bg-indigo-950/40">
                       <Sparkles className="mt-0.5 size-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
@@ -448,9 +449,10 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   );
 }
 
-/** Strips [1] / [1, 3] citation markers from stored answers (legacy rows). */
+/** Strips [1] / [1, 3] citation markers from stored answers (legacy rows).
+ * Newlines and structure are preserved — answers render as markdown. */
 function stripCitationMarkers(content: string): string {
-  return content.replace(/\[\s*\d{1,2}(?:\s*,\s*\d{1,2})*\s*\]/g, "").replace(/\s{2,}/g, " ");
+  return content.replace(/\[\s*\d{1,2}(?:\s*,\s*\d{1,2})*\s*\]/g, "").replace(/[ \t]{2,}/g, " ");
 }
 
 function DocumentFilter({

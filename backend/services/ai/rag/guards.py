@@ -87,6 +87,28 @@ def is_small_talk_question(query: str) -> bool:
     return bool(_SMALL_TALK_QUESTION_RE.match((query or "").strip()))
 
 
+# Short greeting-vocabulary messages ("wad up ?", "hey how are things") —
+# typo'd or filler-prefixed greetings the anchored whitelists miss. A ≤4-word
+# message built from greeting/small-talk vocabulary is never a realistic
+# document question, so it is safe to treat conversationally.
+_GREETINGISH_TOKEN_RE = re.compile(
+    r"\b(hi|hello|hey|heya|hiya|hola|yo|sup|wad|wassup|wat.?s\s*up|what.?s\s*up|"
+    r"thanks|thank\s*you|thankyou|namaste|greetings|"
+    r"good\s*(?:morning|afternoon|evening|day))\b",
+    re.IGNORECASE,
+)
+
+
+def is_greetingish_short(query: str) -> bool:
+    """True for short (≤4-word) messages built from greeting/small-talk
+    vocabulary — catches typo'd greetings the anchored whitelists miss.
+    Longer messages never match, so real questions keep flowing to search."""
+    text = (query or "").strip()
+    if not text or len(text.split()) > 4:
+        return False
+    return bool(_GREETINGISH_TOKEN_RE.search(text))
+
+
 def contains_substantive_question(query: str) -> bool:
     """True when the message asks anything beyond greeting/small talk.
 
@@ -103,5 +125,7 @@ def contains_substantive_question(query: str) -> bool:
     if _CAPABILITY_RE.match(text):
         return False
     if _SMALL_TALK_QUESTION_RE.match(text):
+        return False
+    if is_greetingish_short(text):
         return False
     return "?" in text or bool(_INTERROGATIVE_RE.search(text))

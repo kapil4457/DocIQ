@@ -2,7 +2,7 @@
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_, and_
 from sqlalchemy.orm import Session
 
 from database.models.document import Document, Scope as DocumentScope
@@ -591,8 +591,21 @@ def delete_document_handler(db: Session, document_id: uuid.UUID, current_user) -
 
 
 def get_workspace_documents_handler(
-    db: Session, workspace_id: uuid.UUID, current_user, page: int, page_size: int
+    db: Session,
+    workspace_id: uuid.UUID,
+    current_user,
+    page: int,
+    page_size: int,
+    include_global: bool = False,
 ) -> dict:
+    """Documents list for a workspace.
+
+    include_global=False (default): the workspace's OWN documents — what the
+    workspace management page shows.
+    include_global=True: the full SEARCH scope of a workspace-scoped chat
+    conversation — the workspace's documents PLUS org-global ones, mirroring
+    retrieval.search() exactly (workspace docs + workspace_id IS NULL).
+    """
     from database.models.workspace import Workspace as WorkspaceModel
 
     workspace = get_or_404(db, WorkspaceModel, workspace_id, logger, "Workspace not found")
@@ -610,8 +623,18 @@ def get_workspace_documents_handler(
     )
     forbid(not is_member, "You are not a member of this workspace", logger, userId=str(current_user.id))
 
-    doc_scope = select(Document).where(Document.workspaceId == workspace.id)
-    doc_count = select(func.count()).select_from(Document).where(Document.workspaceId == workspace.id)
+    if include_global:
+        doc_filter = or_(
+            Document.workspaceId == workspace.id,
+            and_(
+                Document.workspaceId.is_(None),
+                Document.organizationId == workspace.organizationId,
+            ),
+        )
+    else:
+        doc_filter = Document.workspaceId == workspace.id
+    doc_scope = select(Document).where(doc_filter)
+    doc_count = select(func.count()).select_from(Document).where(doc_filter)
     result = paginate(db, doc_scope.order_by(Document.createdAt.desc()), doc_count, page, page_size)
     documents = result["items"]
 

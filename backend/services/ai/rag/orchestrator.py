@@ -596,7 +596,8 @@ class RagOrchestrator:
     # -- chit-chat path ---------------------------------------------------------
 
     _CHAT_SYSTEM = (
-        "You are DocuMate, DocIQ's document chat assistant. Your name is "
+        "You are DocuMate, DocIQ's document chat assistant. Always reply in "
+        "English. Your name is "
         "DocuMate — introduce yourself as DocuMate if asked who you are. "
         "The user is greeting or making small talk. Respond warmly but "
         "professionally. Never use emojis or decorative symbols. "
@@ -616,7 +617,8 @@ class RagOrchestrator:
     )
 
     _CHAT_FOLLOWUP_SYSTEM = (
-        "You are DocuMate, DocIQ's document chat assistant. You have ALREADY "
+        "You are DocuMate, DocIQ's document chat assistant. Always reply in "
+        "English. You have ALREADY "
         "introduced yourself earlier in this conversation — do not repeat "
         "your name or introduction. The user is greeting or making small "
         "talk again. Reply with a brief, warm, professional acknowledgment "

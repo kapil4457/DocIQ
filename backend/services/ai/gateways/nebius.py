@@ -145,7 +145,7 @@ class NebiusGateway(BaseGateway):
         tool_calls = message.get("tool_calls")
 
         text = (message.get("content") or "").strip()
-        if not text and choice.get("finish_reason") == "length":
+        if not text and choice.get("finish_reason") == "length" and not tool_calls:
             # Reasoning models spend the completion budget on thinking before
             # emitting content — make that diagnosable instead of a silent
             # empty answer.
@@ -157,14 +157,17 @@ class NebiusGateway(BaseGateway):
                     f"Model {self.provider_name}/{self.model if hasattr(self, 'model') else ''} "
                     f"spent {reasoning_tokens} tokens on reasoning and hit the "
                     f"output cap before answering — raise RAG_MAX_OUTPUT_TOKENS "
-                    f"or switch RAG_RESPONSE_MODEL to a non-reasoning model "
-                    f"(e.g. google/gemma-3-27b-it)."
+                    f"or switch RAG_RESPONSE_MODEL to a non-reasoning model."
                 )
-        if not text and choice.get("finish_reason") == "length":
+            # Empty content + cap reached with NO tool calls: nothing usable.
             raise GatewayError(
                 "Generation hit the output cap before producing content — "
                 "raise RAG_MAX_OUTPUT_TOKENS."
             )
+        # NOTE: when tool_calls ARE present but content is empty with
+        # finish_reason=length, the tool call (and its arguments) were
+        # truncated mid-JSON — the agent loop handles that as a malformed
+        # tool call and recovers; raising here would kill the whole turn.
 
         return GenerationResult(
             text=text,

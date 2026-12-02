@@ -104,10 +104,12 @@ export function sendMessage(conversationId: string, query: string, documentIds?:
 }
 
 export function listWorkspaceDocuments(workspaceId: string, page = 1, pageSize = 100) {
+  // includeGlobal mirrors the retrieval scope of a workspace-scoped
+  // conversation: the workspace's documents PLUS org-global ones.
   return apiFetch<{
     documents: (DocumentOption & { mediaTypes: string[] })[];
     total: number;
-  }>(`/document/list?workspaceId=${workspaceId}&page=${page}&pageSize=${pageSize}`);
+  }>(`/document/list?workspaceId=${workspaceId}&includeGlobal=true&page=${page}&pageSize=${pageSize}`);
 }
 
 export function listGlobalDocuments(page = 1, pageSize = 100) {
