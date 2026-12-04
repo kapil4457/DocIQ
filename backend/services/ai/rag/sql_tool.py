@@ -82,6 +82,10 @@ def validate_sql(raw_sql: str) -> str:
             raise SqlToolError(
                 f"Only SELECT statements are allowed (found {type(node).__name__})"
             )
+        if isinstance(node, exp.Select) and node.args.get("into"):
+            # SELECT INTO creates a table from the query — sqlglot parses it
+            # as a plain Select, so it must be rejected explicitly.
+            raise SqlToolError("SELECT INTO is not allowed (read-only queries only)")
         if isinstance(node, exp.Table):
             name = (node.name or "").lower()
             db = (node.db or "").lower()
@@ -152,9 +156,19 @@ def _view_definitions(params: dict) -> list[tuple[str, str]]:
     org = _uuid_literal(params["org"])
     ws = _uuid_literal(params["ws"]) if params.get("ws") else None
     user = _uuid_literal(params["user_id"])
-    ws_pred = f'("workspaceId" = {ws} OR "workspaceId" IS NULL)' if ws else "TRUE"
-    doc_ws_pred = ('(d."workspaceId" = ' + ws + ' OR d."workspaceId" IS NULL)'
-                   if ws else "TRUE")
+    # Workspace predicate mirrors retrieval.py exactly:
+    # - workspace conversation → that workspace's documents PLUS org-global
+    # - global conversation → org-global documents ONLY ("workspaceId" IS NULL).
+    # A bare TRUE would expose every workspace's documents to a global
+    # conversation — cross-workspace leakage the retrieval path forbids.
+    ws_pred = (
+        f'("workspaceId" = {ws} OR "workspaceId" IS NULL)' if ws
+        else '"workspaceId" IS NULL'
+    )
+    doc_ws_pred = (
+        ('(d."workspaceId" = ' + ws + ' OR d."workspaceId" IS NULL)') if ws
+        else 'd."workspaceId" IS NULL'
+    )
     ws_view_filter = f"AND id = {ws}" if ws else f'AND "userId" = {user}'
     return [
         ("scoped_users",

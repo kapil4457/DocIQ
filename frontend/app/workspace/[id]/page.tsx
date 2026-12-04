@@ -37,6 +37,7 @@ import { Dialog, DialogHeader, DialogTitle, DialogDescription, DialogClose } fro
 import { useAuth } from "@/lib/auth";
 import { apiFetch } from "@/lib/api";
 import { createConversation, deleteConversation, listConversations, type ConversationDTO } from "@/lib/chat";
+import { ReviewActionsPanel } from "@/components/documents/review-actions-panel";
 
 interface WorkspaceDetail {
   id: string;
@@ -1474,6 +1475,8 @@ function DocumentRow({
                 ))}
               </ol>
             </div>
+
+            {privileged && <ReviewActionsPanel documentId={doc.documentId} />}
           </td>
         </tr>
       )}

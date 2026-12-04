@@ -108,7 +108,11 @@ class McpServerClient:
     def _post(self, payload: dict, timeout: float) -> tuple[requests.Response, bool]:
         """POST a JSON-RPC message. Returns (response, is_notification).
         is_notification=True for requests without an id (no response body
-        expected beyond an ack)."""
+        expected beyond an ack).
+
+        Redirects are followed MANUALLY with SSRF re-validation per hop —
+        requests' auto-follow would happily redirect a public URL to an
+        internal address after the initial check has passed."""
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -116,14 +120,31 @@ class McpServerClient:
         }
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
-        resp = self._http.post(self.url, json=payload, headers=headers, timeout=timeout)
-        if resp.status_code in (200, 202):
-            if not self.session_id:
-                sid = resp.headers.get("Mcp-Session-Id")
-                if sid:
-                    self.session_id = sid
-            return resp, "id" not in payload
-        raise McpError(f"HTTP {resp.status_code} from MCP server: {resp.text[:200]}")
+
+        url = self.url
+        for _hop in range(4):  # bounded redirect chain
+            resp = self._http.post(url, json=payload, headers=headers, timeout=timeout,
+                                   allow_redirects=False)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                if not location:
+                    raise McpError("MCP server redirect without a Location header")
+                from urllib.parse import urljoin
+                url = urljoin(url, location)
+                if not url.lower().startswith(("http://", "https://")):
+                    raise McpError(f"MCP redirect to non-HTTP scheme: {url[:60]!r}")
+                # Re-validate the redirect target — a public host must never
+                # bounce the request to an internal address.
+                _assert_public_host(url)
+                continue
+            if resp.status_code in (200, 202):
+                if not self.session_id:
+                    sid = resp.headers.get("Mcp-Session-Id")
+                    if sid:
+                        self.session_id = sid
+                return resp, "id" not in payload
+            raise McpError(f"HTTP {resp.status_code} from MCP server: {resp.text[:200]}")
+        raise McpError("MCP server redirect loop (more than 3 hops)")
 
     def _request(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
         """Send a JSON-RPC request and return the `result` object. Raises

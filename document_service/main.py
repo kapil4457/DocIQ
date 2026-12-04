@@ -10,6 +10,7 @@ This service runs as a background worker that:
 import logging
 import os
 import socket
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -56,7 +57,7 @@ def get_db_session():
         db.close()
 
 
-def fetch_pending_versions(limit: int = 10) -> list:
+def fetch_pending_versions(limit: int = 10, worker_id: str | None = None) -> list:
     """Atomically claim document versions queued for security checks, oldest first.
 
     UPLOADED is the canonical queue state (fresh uploads AND retries -
@@ -67,6 +68,9 @@ def fetch_pending_versions(limit: int = 10) -> list:
     SECURITY_RUNNING in the same transaction. Two workers can never claim the
     same version, and a claimed version is recoverable because the claim
     itself is the state change (no separate "mark running" step to crash on).
+    The claim records `security_worker_id`, which fences every subsequent
+    status transition — an expired-lease takeover by another worker cannot
+    have its result overwritten by the previous (zombie) worker.
     """
     from sqlalchemy import text
 
@@ -75,13 +79,15 @@ def fetch_pending_versions(limit: int = 10) -> list:
     with engine.begin() as connection:
         # Crash recovery first: a worker that died mid-check leaves rows in
         # security_running with a stale lease; requeue them for re-claiming.
+        # Legacy rows (pre-fencing) may carry NO lease at all — they are
+        # recoverable too, since every new claim always sets one.
         connection.execute(text("""
             UPDATE document_versions
             SET status = 'security_pending'::document_version_status,
                 "modifiedAt" = :now
             WHERE status = 'security_running'::document_version_status
-              AND security_lease_expires_at IS NOT NULL
-              AND security_lease_expires_at <= :now
+              AND (security_lease_expires_at IS NULL
+                   OR security_lease_expires_at <= :now)
         """), {"now": datetime.now(timezone.utc)})
 
         rows = connection.execute(text("""
@@ -97,6 +103,7 @@ def fetch_pending_versions(limit: int = 10) -> list:
             SET status = 'security_running'::document_version_status,
                 security_claimed_at = :now,
                 security_lease_expires_at = :lease_expires,
+                security_worker_id = :worker_id,
                 "modifiedAt" = :now
             FROM candidates
             WHERE dv."versionId" = candidates."versionId"
@@ -105,6 +112,7 @@ def fetch_pending_versions(limit: int = 10) -> list:
             "batch_size": limit,
             "now": datetime.now(timezone.utc),
             "lease_expires": datetime.now(timezone.utc) + timedelta(seconds=900),
+            "worker_id": worker_id,
         }).fetchall()
 
     if not rows:
@@ -123,8 +131,16 @@ def fetch_pending_versions(limit: int = 10) -> list:
 
 def update_version_status(version_id: uuid.UUID, status: DocumentVersionStatus,
                           quarantine_reason: str | None = None,
-                          retry_count: int | None = None) -> bool:
+                          retry_count: int | None = None,
+                          worker_id: str | None = None) -> bool:
     """Update document version status and shift the R2 object folder to match.
+
+    Lease fencing: when `worker_id` is supplied, the transition is only
+    applied while the row is still SECURITY_RUNNING and still owned by that
+    worker — a worker whose lease expired and whose claim was taken over by
+    another worker cannot overwrite the newer owner's state. Transitions out
+    of SECURITY_RUNNING also clear the lease columns (no stale claim fields
+    on terminal states).
 
     Invariant: objectKey/storage_path always point to the key where the file
     actually exists. If the R2 move fails, the old key is kept (file still
@@ -138,6 +154,16 @@ def update_version_status(version_id: uuid.UUID, status: DocumentVersionStatus,
             if not version:
                 logger.warning(f"Version {version_id} not found")
                 return False
+
+            if worker_id is not None:
+                owner = (version.status, version.security_worker_id)
+                if owner != (DocumentVersionStatus.SECURITY_RUNNING, worker_id):
+                    logger.warning(
+                        f"Version {version_id} status change to {status.value} REJECTED: "
+                        f"lease owned by {version.security_worker_id!r} in state "
+                        f"{version.status.value!r}, claimant was {worker_id!r}"
+                    )
+                    return False
 
             old_status = version.status
             old_key = version.objectKey
@@ -182,6 +208,12 @@ def update_version_status(version_id: uuid.UUID, status: DocumentVersionStatus,
                 version.quarantine_reason = quarantine_reason
             if retry_count is not None:
                 version.retry_count = retry_count
+            if old_status == DocumentVersionStatus.SECURITY_RUNNING:
+                # Leaving the security stage: clear the claim (owner, lease)
+                # so terminal states never carry stale fencing data.
+                version.security_worker_id = None
+                version.security_claimed_at = None
+                version.security_lease_expires_at = None
             db.commit()
             return True
     except Exception as e:
@@ -190,9 +222,60 @@ def update_version_status(version_id: uuid.UUID, status: DocumentVersionStatus,
 
 
 def update_version_status_with_retry(version_id: uuid.UUID, status: DocumentVersionStatus,
-                                     retry_count: int, quarantine_reason: str | None = None) -> bool:
+                                     retry_count: int, quarantine_reason: str | None = None,
+                                     worker_id: str | None = None) -> bool:
     """Update document version status with retry count."""
-    return update_version_status(version_id, status, quarantine_reason, retry_count)
+    return update_version_status(version_id, status, quarantine_reason, retry_count,
+                                 worker_id=worker_id)
+
+
+@contextmanager
+def _security_lease_heartbeat(version_id: uuid.UUID, worker_id: str):
+    """Renew the security lease while a long scan (ClamAV, VLM) runs —
+    mirrors the ingestion lease heartbeat. If the lease is lost (another
+    worker took over), renewal fails loudly so the scan result will not be
+    accepted (fencing rejects it)."""
+    from sqlalchemy import text
+
+    from document_service.database import engine
+
+    stop = threading.Event()
+    interval = 60.0
+
+    def renew() -> None:
+        while not stop.wait(interval):
+            try:
+                with engine.begin() as connection:
+                    row = connection.execute(text("""
+                        UPDATE document_versions
+                        SET security_lease_expires_at = :expires,
+                            "modifiedAt" = :now
+                        WHERE "versionId" = :version_id
+                          AND status = 'security_running'::document_version_status
+                          AND security_worker_id = :worker_id
+                        RETURNING "versionId"
+                    """), {
+                        "expires": datetime.now(timezone.utc) + timedelta(seconds=900),
+                        "now": datetime.now(timezone.utc),
+                        "version_id": version_id,
+                        "worker_id": worker_id,
+                    }).first()
+                if row is None:
+                    logger.error(
+                        f"Security lease LOST for version {version_id} "
+                        f"(worker {worker_id}) — a takeover likely occurred"
+                    )
+                    return
+            except Exception:
+                logger.exception(f"Security lease renewal failed for version {version_id}")
+
+    thread = threading.Thread(target=renew, name="dociq-security-lease-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=2)
 
 
 def download_file_from_r2(object_key: str, local_path: str) -> bool:
@@ -318,71 +401,80 @@ def run_security_checks_on_version(version, security_orchestrator: DocumentSecur
         }
 
 
-def process_version(version, security_orchestrator: DocumentSecurityOrchestrator) -> bool:
+def process_version(version, security_orchestrator: DocumentSecurityOrchestrator,
+                    worker_id: str | None = None) -> bool:
     """Process a single document version through security checks.
 
-    The version is already claimed (status=security_running, lease set by
-    fetch_pending_versions); this function must not re-claim.
+    The version is already claimed (status=security_running, lease + worker id
+    set by fetch_pending_versions); this function must not re-claim. The
+    heartbeat renews the lease during long scans; every status transition
+    carries the worker id so fencing can reject stale claimants.
     """
     logger.info(f"Processing version {version.versionId} (document: {version.documentId})")
 
-    # Run security checks
-    result = run_security_checks_on_version(version, security_orchestrator)
-    # Normalize: result["status"] is a SecurityCheckResult enum value ("pass"/"fail"/"quarantine")
-    result_status = str(result["status"]).lower()
+    with _security_lease_heartbeat(version.versionId, worker_id):
+        # Run security checks
+        result = run_security_checks_on_version(version, security_orchestrator)
+        # Normalize: result["status"] is a SecurityCheckResult enum value ("pass"/"fail"/"quarantine")
+        result_status = str(result["status"]).lower()
 
-    if result_status == "pass":
-        # Security passed - hand off to the ingestion worker. The version only
-        # becomes AVAILABLE after ingestion completes (mark_completed in
-        # ingestion/state_manager.py sets available + ingested_at).
-        success = update_version_status(version.versionId, DocumentVersionStatus.INGESTING)
-        if success:
-            logger.info(f"Version {version.versionId} passed security checks, queued for ingestion (INGESTING)")
-        return success
+        if result_status == "pass":
+            # Security passed - hand off to the ingestion worker. The version only
+            # becomes AVAILABLE after ingestion completes (mark_completed in
+            # ingestion/state_manager.py sets available + ingested_at).
+            success = update_version_status(version.versionId, DocumentVersionStatus.INGESTING,
+                                            worker_id=worker_id)
+            if success:
+                logger.info(f"Version {version.versionId} passed security checks, queued for ingestion (INGESTING)")
+            return success
 
-    elif result_status == "quarantine":
-        # Security failed critically - mark as SECURITY_FAILED
-        reason = result.get("reason", "Security check failed")
-        success = update_version_status(
-            version.versionId,
-            DocumentVersionStatus.SECURITY_FAILED,
-            quarantine_reason=reason
-        )
-        if success:
-            logger.warning(f"Version {version.versionId} security failed: {reason}")
-        return success
-
-    elif result_status == "retry":
-        # Transient failure (e.g. download hiccup): requeue for another pass.
-        # These are the only failures worth retrying; deterministic format/
-        # policy violations quarantine immediately instead.
-        max_retries = 5
-        if version.retry_count >= max_retries:
-            reason = result.get("reason") or "Repeated transient failures during security check"
+        elif result_status == "quarantine":
+            # Security failed critically - mark as SECURITY_FAILED
+            reason = result.get("reason", "Security check failed")
             success = update_version_status(
                 version.versionId,
                 DocumentVersionStatus.SECURITY_FAILED,
-                quarantine_reason=reason
+                quarantine_reason=reason,
+                worker_id=worker_id,
             )
             if success:
-                logger.warning(f"Version {version.versionId} failed transiently after max retries: {reason}")
+                logger.warning(f"Version {version.versionId} security failed: {reason}")
             return success
-        logger.warning(f"Version {version.versionId} transient failure (attempt {version.retry_count + 1}/{max_retries}): {result.get('reason')}")
-        return update_version_status_with_retry(version.versionId, DocumentVersionStatus.UPLOADED, version.retry_count + 1)
 
-    else:  # FAIL (deterministic policy/format violation)
-        # These failures are deterministic: the same bytes will fail the same
-        # check every time. Retrying cannot help, so quarantine immediately
-        # with the specific reason.
-        reason = result.get("reason") or result.get("details") or "Security check failed"
-        success = update_version_status(
-            version.versionId,
-            DocumentVersionStatus.SECURITY_FAILED,
-            quarantine_reason=reason
-        )
-        if success:
-            logger.warning(f"Version {version.versionId} security failed: {reason}")
-        return success
+        elif result_status == "retry":
+            # Transient failure (e.g. download hiccup): requeue for another pass.
+            # These are the only failures worth retrying; deterministic format/
+            # policy violations quarantine immediately instead.
+            max_retries = 5
+            if version.retry_count >= max_retries:
+                reason = result.get("reason") or "Repeated transient failures during security check"
+                success = update_version_status(
+                    version.versionId,
+                    DocumentVersionStatus.SECURITY_FAILED,
+                    quarantine_reason=reason,
+                    worker_id=worker_id,
+                )
+                if success:
+                    logger.warning(f"Version {version.versionId} failed transiently after max retries: {reason}")
+                return success
+            logger.warning(f"Version {version.versionId} transient failure (attempt {version.retry_count + 1}/{max_retries}): {result.get('reason')}")
+            return update_version_status_with_retry(version.versionId, DocumentVersionStatus.UPLOADED,
+                                                    version.retry_count + 1, worker_id=worker_id)
+
+        else:  # FAIL (deterministic policy/format violation)
+            # These failures are deterministic: the same bytes will fail the same
+            # check every time. Retrying cannot help, so quarantine immediately
+            # with the specific reason.
+            reason = result.get("reason") or result.get("details") or "Security check failed"
+            success = update_version_status(
+                version.versionId,
+                DocumentVersionStatus.SECURITY_FAILED,
+                quarantine_reason=reason,
+                worker_id=worker_id,
+            )
+            if success:
+                logger.warning(f"Version {version.versionId} security failed: {reason}")
+            return success
 
 
 def run_worker_loop(security_orchestrator: DocumentSecurityOrchestrator, ingestion_pipeline=None):
@@ -398,17 +490,22 @@ def run_worker_loop(security_orchestrator: DocumentSecurityOrchestrator, ingesti
 
     while True:
         try:
+            security_worker_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
             # --- Stage 1: security checks ---
-            versions = fetch_pending_versions(limit=settings.worker_batch_size)
+            versions = fetch_pending_versions(limit=settings.worker_batch_size,
+                                              worker_id=security_worker_id)
             if versions:
                 logger.info(f"Found {len(versions)} pending versions to security check")
                 for version in versions:
                     try:
-                        process_version(version, security_orchestrator)
+                        process_version(version, security_orchestrator,
+                                        worker_id=security_worker_id)
                     except Exception as e:
                         logger.exception(f"Error processing version {version.versionId}: {e}")
-                        # Mark as UPLOADED for retry
-                        update_version_status(version.versionId, DocumentVersionStatus.UPLOADED)
+                        # Mark as UPLOADED for retry (fenced: only the claim
+                        # owner can make this transition)
+                        update_version_status(version.versionId, DocumentVersionStatus.UPLOADED,
+                                              worker_id=security_worker_id)
                 continue  # drain the security queue before touching ingestion
 
             # --- Stage 2: ingestion (parse -> profile -> chunk -> embed -> index) ---

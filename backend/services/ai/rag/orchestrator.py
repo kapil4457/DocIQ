@@ -339,7 +339,7 @@ class RagOrchestrator:
             )
 
             # 6. Retrieve: latest available versions, tenant-scoped,
-            # noise-floor guarded (short placeholder chunks excluded).
+            # noise-floor guarded; hybrid vector + keyword (RRF-fused).
             retrieval = self.retrieval.search(
                 query_embedding=query_embedding,
                 organization_id=conversation.organization_id,
@@ -349,6 +349,7 @@ class RagOrchestrator:
                 max_distance=config.max_distance,
                 document_ids=document_ids,
                 min_chunk_chars=config.min_chunk_chars,
+                keyword_query=standalone,
             )
 
             # 7. Empty retrieval → graceful no-context answer. A RETRIEVAL
@@ -521,6 +522,7 @@ class RagOrchestrator:
                     connect_timeout=config.mcp_connect_timeout,
                     tool_timeout=config.mcp_tool_timeout,
                     max_tools=config.mcp_max_tools,
+                    policy=config.mcp_tool_policy,
                 )
 
         try:

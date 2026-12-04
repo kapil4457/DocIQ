@@ -103,9 +103,38 @@ bootstrap list is intentionally minimal.
 
 Each ingested version writes `canonical_document.json` and
 `ingestion_summary.json` (plus exported page/picture images) under
-`derived/<version_id>/`. These are local worker artifacts — for multi-worker
-or ephemeral deployments, copy them to R2 under version-specific keys
-(**not yet implemented**; tracked as a known limitation).
+`derived/<version_id>/`. The JSON reports are ALSO mirrored to R2 under
+`derived/<version_id>/<file>` (best-effort — local copies remain the
+fallback when R2 is unreachable), so ephemeral/multi-container workers
+don't strand reports on one machine. Images stay local-only.
+
+## Privacy policy for vision fallback
+
+The OCR/VLM fallback provider (when configured via `FALLBACK_PROVIDER`)
+processes PAGE IMAGES **before** the PII/secret scanners run on extracted
+text. Images are sent to the external vision API as-is, so any PII or
+secrets visible in the page image are transmitted to that provider and are
+covered only by its data policy — not by the scanner redaction, which
+applies to extracted text only. The fallback is opt-in (empty provider =
+disabled). For strict-privacy deployments, leave `FALLBACK_PROVIDER` unset
+or route it to a self-hosted VLM.
+
+## Completion policy
+
+A document version becomes `available` ONLY when ingestion produced
+searchable chunks (`chunks_indexed > 0`). Zero-chunk extractions are marked
+`processing_failed` with a retryable error (fix the fallback/OCR config and
+re-ingest) — a successful worker run is never conflated with a successful
+ingestion, and an empty re-ingestion can never destroy an existing
+searchable representation (`upsert_chunks` refuses to delete on zero rows).
+
+## Review queue
+
+Findings from the extraction router (vision review pending, page
+classification issues, processor-not-configured, etc.) are persisted to the
+shared `document_review_actions` table and surfaced in the UI (expand a
+document row → "Ingestion review actions") where org admins can resolve or
+dismiss them.
 
 ## Tests
 
@@ -114,3 +143,7 @@ or ephemeral deployments, copy them to R2 under version-specific keys
   file → `security_failed` in the R2 quarantine folder.
 - `test_assets/make_complex_pdf.py` — generates a 10-page PDF exercising every
   extraction path (text, tables, OCR, VLM, diagrams, cross-page table).
+- `tests/` — deterministic, DB-free unit tests (canonical PII/secret
+  scanning incl. `original_text`, chunk ordering, and more). Run with
+  `python -m unittest discover -s document_service/tests -t .`
+  Both test suites run in CI (`.github/workflows/tests.yml`).

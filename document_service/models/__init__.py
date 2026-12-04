@@ -8,6 +8,7 @@ from document_service.models.document import (
     DocumentVersionStatus,
     MediaType,
 )
+from document_service.models.review import DocumentReviewAction, ReviewActionStatus
 
 __all__ = [
     "Base",
@@ -17,4 +18,6 @@ __all__ = [
     "DocumentScope",
     "DocumentVersionStatus",
     "MediaType",
+    "DocumentReviewAction",
+    "ReviewActionStatus",
 ]

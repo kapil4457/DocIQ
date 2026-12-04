@@ -46,10 +46,13 @@ class AIConfig:
     temperature: float = _env_float("RAG_TEMPERATURE", 0.2)
 
     # --- RAG orchestration mode ---
-    # "pipeline" → fixed rewrite→retrieve→generate flow (legacy default).
+    # "pipeline" → fixed rewrite→retrieve→generate flow (legacy fallback).
     # "agentic"  → bounded tool-calling loop: the model decides when to search,
     #              re-search, ask the user, reply conversationally, or submit.
-    rag_mode: str = os.getenv("RAG_MODE", "pipeline")
+    # Default is agentic: MCP tools, query_data and list_documents only exist
+    # in the agent loop — a pipeline default would silently drop them for
+    # fresh installs.
+    rag_mode: str = os.getenv("RAG_MODE", "agentic")
     # Hard cap on agent tool iterations (search/ask/submit requests) per turn.
     agent_max_tool_iterations: int = _env_int("RAG_AGENT_MAX_TOOL_ITERATIONS", 6)
     # Documents returned per list_documents tool page (paginated so a large
@@ -72,6 +75,10 @@ class AIConfig:
     mcp_connect_timeout: float = _env_float("RAG_MCP_CONNECT_TIMEOUT", 6.0)
     mcp_tool_timeout: float = _env_float("RAG_MCP_TOOL_TIMEOUT", 30.0)
     mcp_max_tools: int = _env_int("RAG_MCP_MAX_TOOLS", 64)
+    # Tool safety policy: "read_only" exposes only tools whose MCP server
+    # marked them annotations.readOnlyHint=true (the agent can never trigger
+    # external writes/deletes); "all" exposes every discovered tool.
+    mcp_tool_policy: str = os.getenv("RAG_MCP_TOOL_POLICY", "read_only")
 
     # --- Retrieval guardrails ---
     top_k: int = _env_int("RAG_TOP_K", 10)

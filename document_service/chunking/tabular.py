@@ -49,9 +49,28 @@ class TabularChunker:
         header_rows = [i for i in range(rows_count) if any(
             c.get("column_header") and c.get("row") == i for c in cells
         )]
-        header_index = min(header_rows) if header_rows else 0
-        header = grid[header_index]
-        data_rows = [row for idx, row in enumerate(grid) if idx != header_index]
+        if header_rows:
+            # Multi-row header support: merge the contiguous header block
+            # starting at the first header row. Each column's label is the
+            # "/"-joined non-empty values across the block ("Category / Q1").
+            # (Full rowspan/colspan geometry is a deeper redesign — recorded
+            # as a known limitation in the README.)
+            first = min(header_rows)
+            merged = [""] * cols_count
+            block_end = first
+            for i in range(first, rows_count):
+                if i not in header_rows and merged_has_content(merged):
+                    break
+                block_end = i
+                for col in range(cols_count):
+                    value = grid[i][col].strip()
+                    if value and value not in merged[col]:
+                        merged[col] = f"{merged[col]} / {value}".strip(" /") if merged[col] else value
+            header = merged
+            data_rows = [row for idx, row in enumerate(grid) if idx > block_end]
+        else:
+            header = grid[0]
+            data_rows = [row for idx, row in enumerate(grid) if idx != 0]
 
         result: list[DocumentChunk] = []
         batch: list[list[str]] = []
@@ -85,3 +104,7 @@ class TabularChunker:
         lines = [" | ".join(clean(v) for v in header), " | ".join("---" for _ in header)]
         lines.extend(" | ".join(clean(v) for v in row) for row in rows)
         return "\n".join(lines)
+
+
+def merged_has_content(merged: list[str]) -> bool:
+    return any(value for value in merged)

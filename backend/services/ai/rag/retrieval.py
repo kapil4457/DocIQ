@@ -1,4 +1,4 @@
-"""Retrieval service: latest-version resolution + tenant-scoped vector search.
+"""Retrieval service: latest-version resolution + tenant-scoped hybrid search.
 
 Two invariants enforced here:
 1. LATEST VERSIONS ONLY — chunks are searched only across the newest
@@ -7,6 +7,12 @@ Two invariants enforced here:
 2. TENANT SCOPING — organization filter is unconditional; a workspace
    conversation sees that workspace's documents PLUS org-global documents
    (workspace_id IS NULL). Cross-org leakage is impossible by construction.
+
+Hybrid retrieval: semantic vector search (pgvector cosine distance) fused
+with lexical keyword search (Postgres full-text over a generated `search_tsv`
+column, GIN-indexed) via Reciprocal Rank Fusion — exact terms (error codes,
+clause numbers, product names) that embed poorly now rank, and the union
+covers queries where either signal alone fails.
 """
 
 from __future__ import annotations
@@ -19,6 +25,10 @@ from sqlalchemy import text
 
 logger = logging.getLogger("app.ai.rag.retrieval")
 
+# Reciprocal Rank Fusion constant (standard k=60): dampens the influence of
+# the top single hits so both rankings contribute meaningfully.
+_RRF_K = 60
+
 
 @dataclass(frozen=True)
 class RetrievedChunk:
@@ -30,6 +40,9 @@ class RetrievedChunk:
     distance: float
     pages: list[int]
     source_engine: str | None = None
+    # Hybrid retrieval: lexical match strength when the chunk was surfaced by
+    # keyword search (None = vector-only match).
+    text_score: float | None = None
 
     def to_citation(self, source_no: int) -> dict:
         return {
@@ -151,8 +164,14 @@ class RetrievalService:
         max_distance: float,
         document_ids: list[uuid.UUID] | None = None,
         min_chunk_chars: int = 0,
+        keyword_query: str | None = None,
     ) -> RetrievalResult:
-        """Vector search scoped to latest available versions of eligible documents.
+        """Hybrid search scoped to latest available versions of eligible documents.
+
+        Vector ranking is fused with lexical full-text ranking via RRF when
+        `keyword_query` is provided. The max_distance gate applies to vector
+        matches only — a lexical hit is valid evidence regardless of its
+        embedding distance.
 
         min_chunk_chars: noise floor — chunks shorter than this are excluded
         (figure placeholder captions, table-header fragments, page refs embed
@@ -168,7 +187,7 @@ class RetrievalService:
         vector_literal = "[" + ",".join(f"{v:.7f}" for v in query_embedding) + "]"
 
         with self.db_session_factory() as db:
-            rows = db.execute(text("""
+            vector_rows = db.execute(text("""
                 WITH scoped AS (
                     SELECT c.chunk_id, c.document_id, c.version_id, c.content,
                            c.metadata_json, c.source_engine,
@@ -183,12 +202,15 @@ class RetrievalService:
                     WHERE c.organization_id = :org_id
                       AND (c.workspace_id = :ws_id OR c.workspace_id IS NULL)
                       AND c.version_id = ANY(:version_ids)
+                      -- Filter BEFORE ranking: short chunks must not consume
+                      -- per-document rank slots that relevant longer chunks
+                      -- below them in the ordering would otherwise lose.
+                      AND length(c.content) >= :min_chars
                 )
                 SELECT chunk_id, document_id, version_id, content, metadata_json,
                        source_engine, document_name, distance
                 FROM scoped
                 WHERE distance <= :max_distance AND doc_rank <= :per_doc
-                      AND length(content) >= :min_chars
                 ORDER BY distance ASC
                 LIMIT :top_k
             """), {
@@ -202,21 +224,89 @@ class RetrievalService:
                 "min_chars": max(0, int(min_chunk_chars)),
             }).mappings().all()
 
+            keyword_rows = []
+            if keyword_query and keyword_query.strip():
+                try:
+                    keyword_rows = db.execute(text("""
+                        WITH scoped AS (
+                            SELECT c.chunk_id, c.document_id, c.version_id, c.content,
+                                   c.metadata_json, c.source_engine,
+                                   d.document_name,
+                                   ts_rank(c.search_tsv,
+                                           websearch_to_tsquery('english', :kw)) AS text_score,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY c.document_id
+                                       ORDER BY ts_rank(c.search_tsv,
+                                                        websearch_to_tsquery('english', :kw)) DESC
+                                   ) AS doc_rank
+                            FROM document_chunks c
+                            JOIN documents d ON d.id = c.document_id
+                            WHERE c.organization_id = :org_id
+                              AND (c.workspace_id = :ws_id OR c.workspace_id IS NULL)
+                              AND c.version_id = ANY(:version_ids)
+                              AND c.search_tsv @@ websearch_to_tsquery('english', :kw)
+                              AND length(c.content) >= :min_chars
+                        )
+                        SELECT chunk_id, document_id, version_id, content, metadata_json,
+                               source_engine, document_name, text_score
+                        FROM scoped
+                        WHERE doc_rank <= :per_doc
+                        ORDER BY text_score DESC
+                        LIMIT :top_k
+                    """), {
+                        "kw": keyword_query.strip(),
+                        "org_id": str(organization_id),
+                        "ws_id": str(workspace_id) if workspace_id else None,
+                        "version_ids": list(latest.values()),
+                        "per_doc": max_per_doc,
+                        "top_k": top_k,
+                        "min_chars": max(0, int(min_chunk_chars)),
+                    }).mappings().all()
+                except Exception as exc:
+                    # Degradation: a missing search_tsv column (migration not
+                    # applied yet) must never kill retrieval — fall back to
+                    # vector-only and surface the cause.
+                    logger.warning("Keyword search unavailable (%s); vector-only", exc)
+
+        # Reciprocal Rank Fusion over the two rankings (both already capped
+        # per document). Vector matches keep their distance; keyword-only
+        # matches carry a neutral distance (1.0) plus their lexical score.
+        if keyword_rows:
+            rrf: dict[str, float] = {}
+            by_id: dict[str, tuple[object, bool]] = {}
+            for rank, row in enumerate(vector_rows):
+                cid = str(row["chunk_id"])
+                rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (_RRF_K + rank + 1)
+                by_id[cid] = (row, True)
+            for rank, row in enumerate(keyword_rows):
+                cid = str(row["chunk_id"])
+                rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (_RRF_K + rank + 1)
+                if cid not in by_id:
+                    by_id[cid] = (row, False)
+            fused_ids = [cid for cid, _ in sorted(rrf.items(), key=lambda kv: kv[1], reverse=True)[:top_k]]
+        else:
+            fused_ids = [str(row["chunk_id"]) for row in vector_rows]
+            by_id = {str(row["chunk_id"]): (row, True) for row in vector_rows}
+
         chunks: list[RetrievedChunk] = []
-        for row in rows:
+        for cid in fused_ids:
+            row, from_vector = by_id[cid]
             metadata = row["metadata_json"] or {}
             chunks.append(RetrievedChunk(
-                chunk_id=str(row["chunk_id"]),
+                chunk_id=cid,
                 document_id=str(row["document_id"]),
                 version_id=str(row["version_id"]),
                 document_name=str(row["document_name"] or "unknown"),
                 content=row["content"],
-                distance=float(row["distance"]),
+                distance=float(row["distance"]) if from_vector else 1.0,
                 pages=[int(p) for p in metadata.get("source_pages", []) if isinstance(p, (int, str))],
                 source_engine=row["source_engine"],
+                text_score=(float(row["text_score"]) if not from_vector else None),
             ))
         logger.info(
-            "Retrieval: org=%s workspace=%s top_k=%d → %d chunks (eligible docs: %d)",
-            organization_id, workspace_id, top_k, len(chunks), len(latest),
+            "Retrieval: org=%s workspace=%s top_k=%d → %d chunks "
+            "(vector=%d keyword=%d, eligible docs: %d)",
+            organization_id, workspace_id, top_k, len(chunks),
+            len(vector_rows), len(keyword_rows), len(latest),
         )
         return RetrievalResult(chunks=chunks)

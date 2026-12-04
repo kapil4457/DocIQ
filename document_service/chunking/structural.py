@@ -4,15 +4,28 @@ from __future__ import annotations
 
 from document_service.chunking.base import BaseChunker, DocumentChunk, estimate_tokens
 from document_service.chunking.fallback import FallbackChunker
+from document_service.chunking.tabular import TabularChunker
 from document_service.intelligence.canonical.document import CanonicalDocument
 from document_service.intelligence.canonical.elements import ElementType
 
 
 class StructuralChunker(BaseChunker):
-    def __init__(self, max_tokens: int = 700, max_chars: int = 3500, overlap_chars: int = 250) -> None:
+    def __init__(
+        self,
+        max_tokens: int = 700,
+        max_chars: int = 3500,
+        overlap_chars: int = 250,
+        tabular_chunker: TabularChunker | None = None,
+    ) -> None:
         self.max_tokens = max_tokens
         self.max_chars = max_chars
         self.fallback = FallbackChunker(max_chars=max_chars, overlap_chars=overlap_chars)
+        # Tables are chunked INLINE at their document position by a single
+        # traversal, so chunk order always matches reading order (a document
+        # of paragraph/table/paragraph/table no longer yields all text chunks
+        # followed by all table chunks — that scrambled the context that
+        # depends on "the paragraph right before this table").
+        self.tabular = tabular_chunker or TabularChunker()
 
     def chunk_document(self, document: CanonicalDocument) -> list[DocumentChunk]:
         chunks: list[DocumentChunk] = []
@@ -95,7 +108,19 @@ class StructuralChunker(BaseChunker):
 
             if element.element_type == ElementType.TABLE:
                 flush()
-                # Tables are handled by TabularChunker.
+                # Tables are chunked inline here by TabularChunker, so the
+                # emitted chunk order mirrors the document order.
+                if element.table_data:
+                    chunks.extend(self.tabular.chunk_table(element.table_data, {
+                        "document_id": document.document_id,
+                        "version_id": document.version_id,
+                        "element_id": element.element_id,
+                        "source_pages": sorted(element.page_numbers),
+                        "table_label": element.label,
+                        # CSV-fallback tables carry their own engine; Docling
+                        # tables default to docling's parser.
+                        "extraction": element.metadata.get("extraction") or {"engine": "docling"},
+                    }))
                 continue
 
             if element.element_type == ElementType.PICTURE:

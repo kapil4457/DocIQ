@@ -115,8 +115,12 @@ class IngestionPipeline:
         self.quality_checker = quality_checker or ExtractionQualityChecker()
         self.pii_detector = pii_detector or PIIDetector()
         self.secrets_scanner = secrets_scanner or SecretsScanner()
-        self.structural_chunker = structural_chunker or StructuralChunker()
-        self.tabular_chunker = tabular_chunker or TabularChunker()
+        # Single traversal: the structural chunker owns table chunking inline
+        # (delegating to the tabular chunker) so chunk order == reading order.
+        self.structural_chunker = structural_chunker or StructuralChunker(
+            tabular_chunker=tabular_chunker,
+        )
+        self.tabular_chunker = self.structural_chunker.tabular
         self.embedding_manager = embedding_manager
         self.vector_repository = vector_repository
         self.state_manager = state_manager or IngestionStateManager()
@@ -207,9 +211,11 @@ class IngestionPipeline:
                 pdf_profile,
                 image_result=images,
             )
-            # Snapshot provider state before routing: the provider instance is
-            # long-lived across batch jobs, so per-document metrics need
-            # before/after deltas (review finding #7).
+            # Snapshot provider state before routing: only needed to attribute
+            # THIS document's vision calls (drained below). Embedding usage is
+            # measured separately, immediately around embed_chunks — the
+            # routing-time snapshot would not include the embedding calls,
+            # which happen later in indexing.
             usage_before = self._provider_usage_snapshot()
             routing = self.router.route(
                 source_path=path,
@@ -217,11 +223,6 @@ class IngestionPipeline:
                 image_result=images,
                 docling_document=extraction.document,
             )
-            usage_after = self._provider_usage_snapshot()
-            self._usage_delta = {
-                key: usage_after.get(key, 0) - usage_before.get(key, 0)
-                for key in usage_after
-            }
             # Keep only THIS document's vision calls for attribution.
             self._document_vision_calls = self._drain_vision_calls(usage_before)
             canonical = CanonicalDocument.from_docling(
@@ -259,8 +260,10 @@ class IngestionPipeline:
         secrets_report = self.secrets_scanner.scan_document(canonical, redact=True)
         quality_report = self.quality_checker.check(canonical)
 
+        # Single traversal: tables are chunked inline at their document
+        # position by the structural chunker (delegating to the tabular
+        # chunker), so chunk order == reading order.
         chunks = self.structural_chunker.chunk_document(canonical)
-        chunks.extend(self.tabular_chunker.chunk_document(canonical))
         # Noise floor: never embed or index ultra-short chunks. Chunks that
         # short cannot carry an answer, and near-identical short fragments
         # (figure placeholder captions, header rows) embed almost identically
@@ -300,7 +303,15 @@ class IngestionPipeline:
         if self.embedding_manager and self.vector_repository:
             if organization_id is None:
                 raise ValueError("organization_id is required for tenant-safe vector indexing")
+            # Embedding usage: snapshot immediately around embed_chunks so the
+            # delta reflects exactly THIS document's embedding calls.
+            embed_before = self._provider_usage_snapshot()
             embeddings = self.embedding_manager.embed_chunks(chunks)
+            embed_after = self._provider_usage_snapshot()
+            self._usage_delta = {
+                key: embed_after.get(key, 0) - embed_before.get(key, 0)
+                for key in embed_after
+            }
             indexed_count = self.vector_repository.upsert_chunks(
                 document_id=uuid.UUID(document_text),
                 version_id=uuid.UUID(version_text) if version_text else self._missing_version_id(),
@@ -347,8 +358,8 @@ class IngestionPipeline:
         extraction_metrics["totals"]["pending_actions"] = len(routing.pending_actions)
 
         # Persist canonical output and processing reports as a local derived artifact.
-        self._write_json(artifact_dir / "canonical_document.json", canonical.to_dict())
-        self._write_json(artifact_dir / "ingestion_summary.json", {
+        canonical_doc = canonical.to_dict()
+        ingestion_summary = {
             "document_profile": profile_data,
             "pdf_profile": pdf_profile.to_dict() if pdf_profile else None,
             "classification": classification.to_dict(),
@@ -360,7 +371,30 @@ class IngestionPipeline:
             "chunks_created": len(chunks),
             "chunks_indexed": indexed_count,
             "warnings": canonical.warnings,
-        })
+        }
+        self._write_json(artifact_dir / "canonical_document.json", canonical_doc)
+        self._write_json(artifact_dir / "ingestion_summary.json", ingestion_summary)
+
+        # Mirror derived artifacts into R2 under version-specific keys so
+        # ephemeral/multi-container workers don't strand reports on one
+        # machine. Best-effort: local copies remain the fallback.
+        self._upload_derived_artifacts(
+            version_text or (document_text or ""),
+            {
+                "canonical_document.json": (json.dumps(canonical_doc, ensure_ascii=False, default=str)).encode("utf-8"),
+                "ingestion_summary.json": (json.dumps(ingestion_summary, ensure_ascii=False, default=str)).encode("utf-8"),
+            },
+        )
+
+        # Persist the router's pending_actions into the shared review queue
+        # so operators can actually resolve them (best-effort).
+        from document_service.models.review import persist_pending_actions
+        persist_pending_actions(
+            organization_id=organization_id,
+            document_id=document_text,
+            version_id=version_text or document_text,
+            pending_actions=routing.pending_actions,
+        )
 
         return IngestionResult(
             document_id=document_text,
@@ -410,6 +444,27 @@ class IngestionPipeline:
                             workspace_id=job.workspace_id,
                             display_name=getattr(job, "document_name", None),
                         )
+
+                # Completion policy: a version may only become AVAILABLE when
+                # the extraction produced searchable chunks. Zero chunks is an
+                # ingestion FAILURE (retryable — a fallback config fix makes
+                # the same file succeed): marking it completed would publish
+                # an unsearchable version, and re-ingesting it would destroy
+                # the previous vectors (upsert_chunks deletes before insert).
+                if getattr(result, "chunks_indexed", 0) <= 0:
+                    logger.error(
+                        "Ingestion produced no searchable chunks for version %s; "
+                        "marking failed (retryable)", job.version_id,
+                    )
+                    self.state_manager.mark_failed(
+                        job.version_id,
+                        worker_id,
+                        "Ingestion produced no searchable chunks — check "
+                        "extraction metrics and fallback (OCR/VLM) provider "
+                        "configuration.",
+                        retryable=True,
+                    )
+                    continue
 
                 if self.state_manager.mark_completed(
                     job.version_id, worker_id,
@@ -716,6 +771,19 @@ class IngestionPipeline:
         with temp_path.open("w", encoding="utf-8") as handle:
             json.dump(value, handle, ensure_ascii=False, indent=2, default=str)
         os.replace(temp_path, path)
+
+    @staticmethod
+    def _upload_derived_artifacts(version_id: str, artifacts: dict[str, bytes]) -> None:
+        """Mirror derived artifacts to R2 (best-effort): derived/<version_id>/<file>.
+        Local copies under the artifact root remain the fallback when R2 is
+        unreachable, so a failed upload never fails the ingestion job."""
+        if not version_id:
+            return
+        from document_service.utils.object_storage import upload_object
+        for name, body in artifacts.items():
+            key = f"derived/{version_id}/{name}"
+            if not upload_object(key, body):
+                logger.warning("Derived artifact upload skipped: %s", key)
 
     @staticmethod
     def _missing_version_id():

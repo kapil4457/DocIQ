@@ -36,6 +36,7 @@ import { useAuth, canUploadDocuments } from "@/lib/auth";
 import { uploadDocument, createUploadKeyTracker, mediaTypeFor } from "@/lib/upload";
 import { apiFetch } from "@/lib/api";
 import { useToastHelpers } from "@/components/ui/toast";
+import { ReviewActionsPanel } from "@/components/documents/review-actions-panel";
 
 const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
 
@@ -766,7 +767,9 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                           variant="ghost"
                           size="sm"
                           className="text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 cursor-pointer"
-                          onClick={() => setExpandedId(expandedId === doc.documentId ? null : doc.documentId)}
+                          onClick={() => {
+                            setExpandedId(expandedId === doc.documentId ? null : doc.documentId);
+                          }}
                         >
                           {doc.versionCount} version{doc.versionCount !== 1 ? "s" : ""}
                           <ChevronDown className={`size-3.5 ml-1 transition-transform ${expandedId === doc.documentId ? "rotate-180" : ""}`} />
@@ -869,6 +872,11 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                               </li>
                             ))}
                           </ol>
+                        </div>
+
+                        {/* Ingestion review actions (needs-human-attention queue) */}
+                        <div className="ml-6 mt-2">
+                          <ReviewActionsPanel documentId={doc.documentId} />
                         </div>
                       </td>
                     </tr>

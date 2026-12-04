@@ -106,3 +106,22 @@ class TestMcpConfigValidation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCredentialEncryptionAtRest(unittest.TestCase):
+    def test_round_trip(self):
+        from services.mcp_service import _encrypt_header_value, _decrypt_header_value
+        token = "Bearer super-secret-token-1234567890"
+        stored = _encrypt_header_value(token)
+        self.assertNotIn(token, stored)          # plaintext never in storage
+        self.assertTrue(stored.startswith("enc:v1:"))
+        self.assertEqual(_decrypt_header_value(stored), token)
+
+    def test_save_encrypts_headers_and_read_decrypts(self):
+        import json
+        from services.mcp_service import parse_mcp_config, _encrypt_config_headers, _decrypt_config_headers
+        raw = {"mcpServers": {"github": {"url": "https://x", "headers": {"Authorization": "Bearer xyz"}}}}
+        stored = _encrypt_config_headers(parse_mcp_config(raw).sanitized())
+        self.assertNotIn("Bearer xyz", json.dumps(stored))
+        decrypted = _decrypt_config_headers(stored)
+        self.assertEqual(decrypted["mcpServers"]["github"]["headers"]["Authorization"], "Bearer xyz")

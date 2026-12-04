@@ -45,6 +45,8 @@ def _apply_column_migrations(conn) -> None:
          'ALTER TABLE document_versions ADD COLUMN "security_claimed_at" TIMESTAMP WITH TIME ZONE'),
         ("document_versions", "security_lease_expires_at",
          'ALTER TABLE document_versions ADD COLUMN "security_lease_expires_at" TIMESTAMP WITH TIME ZONE'),
+        ("document_versions", "security_worker_id",
+         'ALTER TABLE document_versions ADD COLUMN security_worker_id VARCHAR(128)'),
         ("document_versions", "ingestion_attempt_count",
          'ALTER TABLE document_versions ADD COLUMN ingestion_attempt_count INTEGER DEFAULT 0 NOT NULL'),
         ("document_versions", "ingestion_worker_id",

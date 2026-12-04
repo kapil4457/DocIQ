@@ -39,8 +39,19 @@ s3_client = boto3.client(
 )
 
 
-def get_storage_folder(status: str) -> str:
-    """Map document version status to storage folder."""
+def upload_object(object_key: str, body: bytes, content_type: str = "application/json") -> bool:
+    """PUT a small object (derived artifacts) into R2. Best-effort: failures
+    are logged and return False — a failed artifact upload must not fail the
+    ingestion job itself (local copies remain)."""
+    try:
+        s3_client.put_object(Bucket=BUCKET_NAME, Key=object_key, Body=body, ContentType=content_type)
+        return True
+    except Exception:
+        logger.exception(f"Failed to upload object {object_key}")
+        return False
+
+
+def get_storage_folder(status: str) -> str:    """Map document version status to storage folder."""
     mapping = {
         "pending": "pending",               # Temporary uploads in progress
         "uploaded": "unprocessed",          # Upload complete, awaiting security scan

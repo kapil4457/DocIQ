@@ -26,6 +26,14 @@ from services.document_service import (
 )
 from utils.auth_dependencies import CurrentUser
 from utils.exception_handler import NotFoundError, ForbiddenError, ConflictError, ObjectStorageError
+from dto.response.review_actions import (
+    ReviewActionsResponse,
+    ReviewActionUpdateRequest,
+)
+from services.review_action_service import (
+    list_review_actions_handler,
+    update_review_action_handler,
+)
 
 logger = logging.getLogger("app.controllers.document")
 
@@ -153,6 +161,36 @@ def quarantine_document_version(
         raise HTTPException(status_code=exc.status_code if hasattr(exc, 'status_code') else 400, detail=str(exc))
     except ObjectStorageError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.detail)
+
+
+@router.get("/{document_id}/review-actions", response_model=ReviewActionsResponse)
+def list_review_actions(
+    document_id: uuid.UUID,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Review-queue items for a document (ingestion findings needing human action)."""
+    try:
+        result = list_review_actions_handler(db, document_id, user)
+        return ReviewActionsResponse(**result)
+    except (NotFoundError, ForbiddenError) as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.patch("/{document_id}/review-actions/{action_id}", response_model=BaseResponse)
+def update_review_action(
+    document_id: uuid.UUID,
+    action_id: uuid.UUID,
+    request: ReviewActionUpdateRequest,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Resolve or dismiss one review action (org admins only)."""
+    try:
+        result = update_review_action_handler(db, document_id, action_id, user, request.status)
+        return BaseResponse(**result)
+    except (NotFoundError, ForbiddenError, BadRequestError) as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
 
 @router.post("/{document_id}/versions/{version_id}/mark-safe")

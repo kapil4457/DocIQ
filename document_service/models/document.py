@@ -105,9 +105,13 @@ class DocumentVersion(Base, AuditMixin):
     quarantine_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(default=0, nullable=False)
 
-    # Security-check tracking (crash recovery)
+    # Security-check tracking (crash recovery + lease fencing: the worker id
+    # that owns the claim — status transitions OUT of security_running must
+    # present it, so an expired-lease takeover cannot be overwritten by the
+    # previous worker).
     security_claimed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     security_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    security_worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
 
     # Ingestion tracking fields
     ingestion_attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

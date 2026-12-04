@@ -19,12 +19,15 @@ their tools, and surfaces them to the agentic loop.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from database.models.user import User
@@ -37,6 +40,60 @@ _MAX_SERVERS = 20
 _MAX_JSON_CHARS = 32_000
 _MAX_HEADERS = 10
 _MAX_HEADER_VALUE_CHARS = 1_000
+
+# --- Credential encryption at rest -------------------------------------------
+# MCP header values (bearer tokens, API keys) are stored ENCRYPTED in
+# users.mcp_config. The key is derived from the app's JWT secret — rotate
+# JWT_SECRET_KEY and stored credentials must be re-saved (read failures
+# degrade to dropping the header, never crashing).
+_ENC_PREFIX = "enc:v1:"
+
+
+def _fernet():
+    from utils.jwt_handler import JWT_SECRET_KEY
+
+    digest = hashlib.sha256(("dociq-mcp-credentials:" + JWT_SECRET_KEY).encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _encrypt_header_value(value: str) -> str:
+    return _ENC_PREFIX + _fernet().encrypt(value.encode()).decode()
+
+
+def _decrypt_header_value(value: str) -> str:
+    if not isinstance(value, str) or not value.startswith(_ENC_PREFIX):
+        # Legacy plaintext rows (pre-encryption) read as-is; they are
+        # re-encrypted on the next save.
+        return value
+    try:
+        return _fernet().decrypt(value[len(_ENC_PREFIX):].encode()).decode()
+    except InvalidToken:
+        logger.warning("MCP credential failed to decrypt (rotated key?) — dropping header")
+        return ""
+
+
+def _encrypt_config_headers(config_dict: dict[str, Any]) -> dict[str, Any]:
+    out = json.loads(json.dumps(config_dict))
+    for definition in (out.get("mcpServers") or {}).values():
+        headers = definition.get("headers")
+        if isinstance(headers, dict):
+            definition["headers"] = {
+                k: _encrypt_header_value(v) for k, v in headers.items()
+            }
+    return out
+
+
+def _decrypt_config_headers(config_dict: Any) -> Any:
+    if not isinstance(config_dict, dict):
+        return config_dict
+    out = json.loads(json.dumps(config_dict))
+    for definition in (out.get("mcpServers") or {}).values():
+        headers = definition.get("headers")
+        if isinstance(headers, dict):
+            definition["headers"] = {
+                k: _decrypt_header_value(v) for k, v in headers.items()
+            }
+    return out
 
 
 @dataclass(frozen=True)
@@ -169,8 +226,9 @@ def parse_mcp_config(raw: str | dict[str, Any]) -> McpConfig:
 
 
 def get_mcp_settings(db: Session, user: User) -> dict[str, Any]:
-    """Read the user's MCP config + enabled flag (config may be null)."""
-    return {"config": user.mcp_config, "enabled": bool(user.mcp_enabled)}
+    """Read the user's MCP config + enabled flag. Header values are DECRYPTED
+    here so the settings textarea round-trips the credentials the user saved."""
+    return {"config": _decrypt_config_headers(user.mcp_config), "enabled": bool(user.mcp_enabled)}
 
 
 def save_mcp_config(db: Session, user: User, raw: str | dict[str, Any]) -> dict[str, Any]:
@@ -189,7 +247,9 @@ def save_mcp_config(db: Session, user: User, raw: str | dict[str, Any]) -> dict[
         return get_mcp_settings(db, user)
 
     parsed = parse_mcp_config(raw)
-    user.mcp_config = parsed.sanitized()
+    # Headers (bearer tokens, API keys) are encrypted before persistence —
+    # the DB never stores credential plaintext.
+    user.mcp_config = _encrypt_config_headers(parsed.sanitized())
     db.commit()
     return get_mcp_settings(db, user)
 
@@ -206,13 +266,14 @@ def set_mcp_enabled(db: Session, user: User, enabled: bool) -> dict[str, Any]:
 
 def get_active_mcp_config(user: User) -> McpConfig | None:
     """Runtime accessor for the agent loop: the user's parsed config, or None
-    when MCP is disabled/unconfigured. The stored JSONB is already validated
-    (it was parsed at save time), so parse failures here are logged, not
-    surfaced — a corrupt row must not break the chat turn."""
+    when MCP is disabled/unconfigured. Stored header values are decrypted
+    first; the decrypted dict is re-validated (it was validated at save time,
+    so failures here are logged, not surfaced — a corrupt row must not break
+    the chat turn)."""
     if not user.mcp_enabled or not user.mcp_config:
         return None
     try:
-        return parse_mcp_config(user.mcp_config)
+        return parse_mcp_config(_decrypt_config_headers(user.mcp_config))
     except Exception as exc:  # noqa: BLE001 — degrade, never break the turn
         logger.warning("Stored MCP config for user %s failed re-validation: %s", user.id, exc)
         return None

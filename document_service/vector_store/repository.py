@@ -33,6 +33,12 @@ class VectorRepository:
     ) -> int:
         if len(chunks) != len(embeddings):
             raise ValueError("Number of chunks and embeddings must match")
+        if not chunks:
+            # Nothing to index — do NOT delete the previous vectors. An empty
+            # re-ingestion must never destroy an existing searchable
+            # representation; callers treat zero-chunk ingestion as a failure
+            # (completion policy) and the version stays as-is.
+            return 0
         rows = []
         for index, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
             if len(embedding) != self.expected_dimension:

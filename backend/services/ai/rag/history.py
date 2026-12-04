@@ -203,7 +203,7 @@ class HistoryService:
             result = self.gateway.complete(
                 system=_SUMMARY_SYSTEM,
                 messages=[{"role": "user", "content": history_block[:20000]}],
-                max_tokens=800,
+                max_tokens=1500,
                 temperature=0.1,
                 timeout=timeout,
                 model=self.config.response_model,

@@ -84,8 +84,13 @@ class TestBuildBridge(unittest.TestCase):
                     raise McpError("connection refused")
 
             def list_tools(self):
-                return [{"name": "do_thing", "description": "Does a thing",
-                         "inputSchema": {"type": "object", "properties": {}}}]
+                return [
+                    {"name": "do_thing", "description": "Does a thing",
+                     "inputSchema": {"type": "object", "properties": {}},
+                     "annotations": {"readOnlyHint": True}},
+                    {"name": "delete_thing", "description": "Destroys a thing",
+                     "inputSchema": {"type": "object", "properties": {}}},
+                ]
 
             def close(self):
                 pass
@@ -95,14 +100,20 @@ class TestBuildBridge(unittest.TestCase):
         gw.McpServerClient = FakeClient
         try:
             bridge = build_mcp_bridge(config)
+            # "all" policy exposes write tools too
+            bridge_all = build_mcp_bridge(config, policy="all")
         finally:
             gw.McpServerClient = orig
 
         self.assertTrue(bridge.healthy)
         self.assertEqual(bridge.failures, ["dead: connection refused"])
+        # read_only policy: only the annotated read-only tool is exposed
         self.assertEqual([e["openai_name"] for e in bridge.entries], ["mcp_good_do_thing"])
         self.assertEqual(len(bridge.openai_tools()), 1)
         self.assertEqual(bridge.openai_tools()[0]["function"]["parameters"]["type"], "object")
+
+        # "all" policy exposes write tools too
+        self.assertEqual(len(bridge_all.entries), 2)
 
 
 class TestCircuitBreaker(unittest.TestCase):

@@ -13,7 +13,11 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 def _apply_column_migrations(conn) -> None:
     """Idempotent ALTERs for columns added after create_all() first ran —
-    create_all never alters existing tables, so upgrades live here."""
+    create_all never alters existing tables, so upgrades live here.
+
+    Tuple form: (table, column, ddl) — DDL runs when the column is missing.
+    (table, None, ddl) — DDL runs unconditionally; the DDL itself must be
+    idempotent (IF NOT EXISTS). Used for indexes and generated columns."""
     migrations = [
         ("workspaces", "is_deleted", 'ALTER TABLE workspaces ADD COLUMN is_deleted BOOLEAN DEFAULT FALSE NOT NULL'),
         ("workspaces", "deleted_at", 'ALTER TABLE workspaces ADD COLUMN deleted_at TIMESTAMP WITH TIME ZONE'),
@@ -21,8 +25,18 @@ def _apply_column_migrations(conn) -> None:
         ("chat_conversations", "deleted_at", 'ALTER TABLE chat_conversations ADD COLUMN deleted_at TIMESTAMP WITH TIME ZONE'),
         ("users", "mcp_config", "ALTER TABLE users ADD COLUMN mcp_config JSONB"),
         ("users", "mcp_enabled", "ALTER TABLE users ADD COLUMN mcp_enabled BOOLEAN DEFAULT FALSE NOT NULL"),
+        # Hybrid retrieval: lexical index over chunk text (generated tsvector,
+        # GIN-indexed). content is immutable per chunk row.
+        ("document_chunks", None,
+         'ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS search_tsv tsvector '
+         "GENERATED ALWAYS AS (to_tsvector('english', content)) STORED"),
+        ("document_chunks", None,
+         'CREATE INDEX IF NOT EXISTS ix_chunks_search_tsv ON document_chunks USING GIN (search_tsv)'),
     ]
     for table, column, ddl in migrations:
+        if column is None:
+            conn.execute(text(ddl))
+            continue
         exists = conn.execute(
             text("""
                 SELECT 1 FROM information_schema.columns

@@ -1,0 +1,41 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync
+      - name: Unit tests
+        # Backend unit tests are DB-free (fake gateways/sessions); the RAG
+        # suite must stay runnable in CI without a Postgres service.
+        run: uv run python -m unittest discover -s tests -v
+      - name: Import check
+        run: uv run python -c "from main import app; print('app ok')"
+
+  document-service:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+      - name: Unit tests (deterministic, DB-free)
+        run: .venv/bin/python -m unittest discover -s document_service/tests -t . -v

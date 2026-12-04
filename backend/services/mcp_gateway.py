@@ -129,13 +129,19 @@ def build_mcp_bridge(
     connect_timeout: float = 6.0,
     tool_timeout: float = 30.0,
     max_tools: int = 64,
+    policy: str = "read_only",
 ) -> McpToolBridge:
     """Connect to each configured server and enumerate its tools. A server
     that fails to connect (down, unauthorized, SSRF-guarded) is recorded in
-    `failures` and skipped — never fatal to the chat turn."""
+    `failures` and skipped — never fatal to the chat turn.
+
+    Tool policy: under "read_only", only tools the server annotated with
+    annotations.readOnlyHint=true are exposed — the agent cannot trigger
+    external writes or deletes. "all" exposes every discovered tool."""
     entries: list[dict[str, Any]] = []
     clients: list[McpServerClient] = []
     failures: list[str] = []
+    write_tools_skipped = 0
 
     if not config or not config.servers:
         return McpToolBridge(entries=[], clients=[], failures=[], tool_timeout=tool_timeout)
@@ -162,6 +168,11 @@ def build_mcp_bridge(
             if len(entries) >= max_tools:
                 logger.warning("MCP tool cap %d reached; ignoring remaining tools", max_tools)
                 break
+            if policy == "read_only":
+                annotations = tool.get("annotations") or {}
+                if not annotations.get("readOnlyHint"):
+                    write_tools_skipped += 1
+                    continue
             description = tool.get("description")
             if not isinstance(description, str) or not description.strip():
                 description = f"MCP tool {tool['name']!r} from server {spec.name!r}"
@@ -179,6 +190,11 @@ def build_mcp_bridge(
                 "client": client,
             })
 
+    if write_tools_skipped:
+        logger.info(
+            "MCP tool policy %r: %d non-read-only tool(s) not exposed",
+            policy, write_tools_skipped,
+        )
     if entries:
         logger.info(
             "MCP surface ready: %d tool(s) from servers %s (failures: %s)",
