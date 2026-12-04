@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   ArrowDown,
+  ChevronDown,
   FileText,
   Loader2,
   Send,
@@ -28,7 +29,8 @@ import {
   getMessages,
   listGlobalDocuments,
   listWorkspaceDocuments,
-  sendMessage,
+  streamChatMessage,
+  type AgentStep,
   type ChatMessageDTO,
   type DocumentOption,
 } from "@/lib/chat";
@@ -72,6 +74,13 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   } | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  // Realtime agentic trail (thinking timeline): live during streaming,
+  // persisted per answer message afterwards.
+  const stepsRef = useRef<AgentStep[]>([]);
+  const [liveSteps, setLiveSteps] = useState<AgentStep[]>([]);
+  const [liveThinkingOpen, setLiveThinkingOpen] = useState(false);
+  const [stepsByMessage, setStepsByMessage] = useState<Record<string, AgentStep[]>>({});
+  const [openThinking, setOpenThinking] = useState<Record<string, boolean>>({});
   const { success, error: toastError } = useToastHelpers();
 
   const handleDelete = async () => {
@@ -203,11 +212,20 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
       },
     ]);
     scrollToBottom();
+    // Realtime agentic trail: events stream in via SSE; the collected list is
+    // attached to the answer message so the timeline stays inspectable.
+    stepsRef.current = [];
+    setLiveSteps([]);
+    setLiveThinkingOpen(true);
     try {
-      const res = await sendMessage(
+      const res = await streamChatMessage(
         conversationId,
         query,
         selectedDocIds.size ? [...selectedDocIds] : undefined,
+        (step) => {
+          stepsRef.current = [...stepsRef.current, step];
+          setLiveSteps(stepsRef.current);
+        },
       );
       // Local optimistic user message is replaced by the server history on
       // next load; append the retrieval + answer messages from the response.
@@ -240,6 +258,14 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         retrievalMessage,
         res.answer,
       ]);
+      // Attach the streamed trail to the answer (persisted in the answer's
+      // metadata too, so it survives reloads).
+      if (stepsRef.current.length > 0) {
+        setStepsByMessage((prev) => ({ ...prev, [res.answer.id]: stepsRef.current }));
+        setOpenThinking((prev) => ({ ...prev, [res.answer.id]: false }));
+      }
+      setLiveSteps([]);
+      setLiveThinkingOpen(false);
       if (stickToBottomRef.current) {
         scrollToBottom();
       } else {
@@ -262,6 +288,8 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
       }
     } finally {
       setPending(false);
+      setLiveSteps([]);
+      setLiveThinkingOpen(false);
       inputRef.current?.focus();
     }
   };
@@ -402,8 +430,36 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
           const uniqueCitations = [
             ...new Map(citations.map((c) => [c.document_id, c])).values(),
           ];
+          // Persistent thinking trail: streamed this session, or rebuilt from
+          // the answer row's persisted metadata after a reload.
+          const trail: AgentStep[] =
+            stepsByMessage[m.id] ??
+            ((m.metadata?.agent_steps as AgentStep[] | undefined) ?? []);
           return (
             <div key={m.id} className="space-y-1.5">
+              {trail.length > 0 && (
+                <div className="pl-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenThinking((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                    }
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/70 px-2.5 py-1 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                    aria-expanded={!!openThinking[m.id]}
+                  >
+                    <Sparkles className="size-3" />
+                    Response trail
+                    <ChevronDown
+                      className={`size-3 transition-transform duration-200 ${openThinking[m.id] ? "rotate-180" : ""}`}
+                    />
+                  </button>
+                  {openThinking[m.id] && (
+                    <div className="mt-1.5 animate-in fade-in slide-in-from-top-1 duration-200 ease-out-soft">
+                      <ThinkingTimeline steps={trail} />
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="flex justify-start">
                 <div
                   className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed break-words animate-in rise-in-sm duration-300 ease-out-soft ${
@@ -457,9 +513,42 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
 
         {pending && (
           <div className="flex justify-start">
-            <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
-              <Loader2 className="size-4 animate-spin text-zinc-400" />
-              <span className="text-sm text-zinc-400">Searching documents and drafting…</span>
+            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
+              <button
+                type="button"
+                onClick={() => setLiveThinkingOpen((v) => !v)}
+                className="flex w-full cursor-pointer items-center gap-2 text-left"
+                aria-expanded={liveThinkingOpen}
+              >
+                {liveSteps.length === 0 ? (
+                  <Loader2 className="size-4 animate-spin text-zinc-400" />
+                ) : (
+                  <span className="relative flex size-2 shrink-0">
+                    <span className="absolute inline-flex size-2 animate-ping rounded-full bg-emerald-400 opacity-60" />
+                    <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
+                  </span>
+                )}
+                <span className="min-w-0 flex-1 text-sm text-zinc-500 dark:text-zinc-400">
+                  {liveSteps.length > 0 ? (
+                    <span className="truncate">
+                      {liveSteps[liveSteps.length - 1].label}
+                      {liveSteps[liveSteps.length - 1].detail && (
+                        <span className="ml-1.5 text-zinc-400 dark:text-zinc-500">
+                          · {liveSteps[liveSteps.length - 1].detail}
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    "Thinking…"
+                  )}
+                </span>
+                <ChevronDown className={`size-3.5 shrink-0 text-zinc-400 transition-transform duration-200 ${liveThinkingOpen ? "rotate-180" : ""}`} />
+              </button>
+              {liveThinkingOpen && liveSteps.length > 0 && (
+                <div className="animate-in fade-in slide-in-from-top-1 duration-200 ease-out-soft mt-3">
+                  <ThinkingTimeline steps={liveSteps} active />
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -515,6 +604,37 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
  * Newlines and structure are preserved — answers render as markdown. */
 function stripCitationMarkers(content: string): string {
   return content.replace(/\[\s*\d{1,2}(?:\s*,\s*\d{1,2})*\s*\]/g, "").replace(/[ \t]{2,}/g, " ");
+}
+
+/** Sleek high-level agentic timeline: one line per step, label + short
+ * detail. The last step pulses while the turn is still running. */
+function ThinkingTimeline({ steps, active = false }: { steps: AgentStep[]; active?: boolean }) {
+  return (
+    <ol className="relative space-y-1.5 border-l border-zinc-200/70 pl-3 text-xs dark:border-zinc-700/60">
+      {steps.map((s, i) => {
+        const isLast = i === steps.length - 1;
+        return (
+          <li key={i} className="relative">
+            <span
+              className={`absolute -left-[18px] mt-1 block size-1.5 rounded-full ${
+                active && isLast
+                  ? "bg-emerald-500 animate-pulse"
+                  : "bg-zinc-300 dark:bg-zinc-600"
+              }`}
+            />
+            <p className="leading-snug text-zinc-700 dark:text-zinc-300">
+              {s.label}
+              {s.detail && (
+                <span className="ml-1.5 break-all text-zinc-400 dark:text-zinc-500">
+                  · {s.detail}
+                </span>
+              )}
+            </p>
+          </li>
+        );
+      })}
+    </ol>
+  );
 }
 
 function DocumentFilter({

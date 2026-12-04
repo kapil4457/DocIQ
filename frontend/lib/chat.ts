@@ -1,4 +1,5 @@
 import { apiFetch } from "./api";
+import { getUser } from "./auth";
 
 // ---- types (mirror backend dto/response/chat.py — snake_case on the wire) ----
 
@@ -101,6 +102,85 @@ export function sendMessage(conversationId: string, query: string, documentIds?:
     method: "POST",
     body: JSON.stringify({ query, documentIds: documentIds?.length ? documentIds : null }),
   });
+}
+
+export interface AgentStep {
+  label: string;
+  detail?: string | null;
+}
+
+/** Streaming variant: consumes the SSE progress stream and resolves with the
+ * SAME payload as sendMessage. `onStep` fires for each realtime agentic
+ * event ("Searching your documents…", "Using the deepwiki integration…"). */
+export async function streamChatMessage(
+  conversationId: string,
+  query: string,
+  documentIds: string[] | undefined,
+  onStep: (step: AgentStep) => void,
+): Promise<SendMessageResponse> {
+  const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+  const user = getUser();
+  const res = await fetch(`${API_BASE}/chat/conversations/${conversationId}/messages/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(user?.accessToken ? { Authorization: `Bearer ${user.accessToken}` } : {}),
+    },
+    body: JSON.stringify({ query, documentIds: documentIds?.length ? documentIds : null }),
+  });
+
+  if (!res.ok || !res.body) {
+    let detail = `Request failed (${res.status})`;
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === "string") detail = body.detail;
+    } catch {}
+    throw new Error(detail);
+  }
+
+  // Minimal SSE parser: frames are "event: <type>\ndata: <json>\n\n".
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let done: SendMessageResponse | null = null;
+  let failure: string | null = null;
+
+  const handleFrame = (eventType: string, data: string) => {
+    try {
+      const parsed = JSON.parse(data);
+      if (eventType === "step") {
+        onStep({ label: parsed.label, detail: parsed.detail });
+      } else if (eventType === "done") {
+        done = parsed.payload;
+      } else if (eventType === "error") {
+        failure = typeof parsed.detail === "string" ? parsed.detail : "Request failed";
+      }
+    } catch {
+      // malformed frame — ignore
+    }
+  };
+
+  while (true) {
+    const { value, done: streamDone } = await reader.read();
+    if (streamDone) break;
+    buffer += decoder.decode(value, { stream: true });
+    let sep: number;
+    while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      const frame = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      let eventType = "";
+      let data = "";
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("event:")) eventType = line.slice(6).trim();
+        else if (line.startsWith("data:")) data += line.slice(5).trim();
+      }
+      if (eventType) handleFrame(eventType, data);
+    }
+  }
+
+  if (failure) throw new Error(failure);
+  if (!done) throw new Error("Stream ended without a response");
+  return done;
 }
 
 export function listWorkspaceDocuments(workspaceId: string, page = 1, pageSize = 100) {

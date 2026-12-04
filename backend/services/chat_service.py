@@ -112,8 +112,12 @@ def send_message_handler(
     user,
     query: str,
     document_ids: list[uuid.UUID] | None,
+    on_event=None,
 ) -> dict:
-    """One RAG turn. Guardrails: query length, ownership, document scope."""
+    """One RAG turn. Guardrails: query length, ownership, document scope.
+
+    `on_event(label, detail)` receives realtime agentic-progress events for
+    the SSE stream; None = non-streaming (default)."""
     conversation = _get_owned_conversation(db, conversation_id, user)
 
     query = (query or "").strip()
@@ -139,6 +143,7 @@ def send_message_handler(
         conversation=conversation,
         query=query,
         document_ids=document_ids,
+        on_event=on_event,
     )
 
     citations = (assistant.citations or {}).get("sources", [])

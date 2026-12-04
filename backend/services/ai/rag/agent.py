@@ -496,9 +496,12 @@ class AgentSourcePool:
     def __init__(self) -> None:
         self._by_chunk_id: dict[str, tuple[int, RetrievedChunk]] = {}
         self._order: list[str] = []
+        # Chunks returned by the MOST RECENT search (for progress events).
+        self.last_search_chunks: list[RetrievedChunk] = []
 
     def add(self, chunks: list[RetrievedChunk]) -> int:
         """Add chunks; returns how many NEW sources were added."""
+        self.last_search_chunks = list(chunks)
         new = 0
         for chunk in chunks:
             if chunk.chunk_id in self._by_chunk_id:
@@ -566,6 +569,7 @@ class AgentTurnResult:
         steps: list[dict],
         turn_sources: list[dict] | None = None,
         intent: str = INTENT_DOCUMENT_QA,
+        progress_events: list[dict] | None = None,
     ) -> None:
         self.answer = answer
         self.citations = citations
@@ -584,6 +588,9 @@ class AgentTurnResult:
         # as the turn's RETRIEVAL audit row so the API returns this turn's
         # retrieved sources, never a previous turn's.
         self.turn_sources = turn_sources or []
+        # Realtime progress trail (label/detail) — persisted with the answer
+        # row so the UI can re-show the thinking timeline after a reload.
+        self.progress_events = progress_events or []
 
 
 class AgenticRagService:
@@ -613,6 +620,7 @@ class AgenticRagService:
         query: str | None = None,
         followup_hint: str | None = None,
         mcp_bridge=None,
+        on_event=None,
     ) -> AgentTurnResult:
         """One bounded tool loop. Always terminates with an AgentTurnResult —
         every failure mode degrades to an answer row, never an exception leak
@@ -627,9 +635,18 @@ class AgenticRagService:
         allowed_doc_ids = {str(d) for d in document_ids} if document_ids else None
         pool = AgentSourcePool()
         steps: list[dict] = []
+        progress_events: list[dict] = []
+
+        def _emit(label: str, detail: str | None = None) -> None:
+            """Realtime progress hook for the SSE stream (None = no stream)."""
+            progress_events.append({"label": label, "detail": detail})
+            if on_event is not None:
+                try:
+                    on_event(label, detail)
+                except Exception:  # noqa: BLE001 — streaming must never break the turn
+                    logger.debug("on_event callback failed", exc_info=True)
         # Source blocks re-sent each iteration are capped by the sources share
-        # of the prompt budget (chars ≈ tokens*4), minus room for the next
-        # search's tool result.
+        # of the prompt budget (chars ≈ tokens*4), minus room for the next        # search's tool result.
         block_cap = max(4000, budget.sources_budget * 4 - 4000)
 
         mcp_healthy = bool(mcp_bridge is not None and mcp_bridge.healthy)
@@ -715,6 +732,7 @@ class AgenticRagService:
         max_iters = max(1, config.agent_max_tool_iterations)
 
         iteration = 0
+        _emit("Analyzing your question", (query or standalone)[:100])
         while iteration < max_iters:
             iteration += 1
             force_submit = iteration >= max_iters
@@ -927,6 +945,10 @@ class AgenticRagService:
                     # failures are recoverable — reported back as a tool error
                     # so the model can adjust or fall back.
                     described = mcp_bridge.describe_call(fn, args)
+                    _emit(
+                        f"Using the {described['mcp_server']} integration",
+                        f"calling {described['mcp_tool']}",
+                    )
                     steps.append({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"mcp[{described['mcp_server']}] {described['mcp_tool']}",
@@ -975,10 +997,15 @@ class AgenticRagService:
                     req_doc_ids = self._filter_requested_doc_ids(
                         args.get("document_ids"), allowed_doc_ids
                     )
+                    _emit("Searching your documents", f"looking for: {q[:100]}")
                     counts = self._run_search(
                         conversation, q, req_doc_ids, pool, steps, tool_call_id
                     )
                     searched = True
+                    if counts:
+                        docs = sorted({c.document_name for c in pool.last_search_chunks})[:3]
+                        doc_names = ", ".join(docs[:2]) + ("…" if len(docs) > 2 else "")
+                        _emit(f"Read {counts} relevant section{'s' if counts != 1 else ''}", doc_names)
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tool_call_id,
@@ -1000,6 +1027,10 @@ class AgenticRagService:
                     from utils.exception_handler import AppError
 
                     diff_attempted = True
+                    _emit(
+                        "Comparing document versions",
+                        f"{args.get('document_ref')}: {args.get('from_version') or 'previous'} → {args.get('to_version') or 'latest'}",
+                    )
 
                     steps.append({
                         "category": MessageCategory.TOOL_CALL,
@@ -1045,6 +1076,12 @@ class AgenticRagService:
                         diff_result = {"error": f"comparison failed: {str(exc)[:200]}"}
 
                     import json as _json
+                    if "error" not in diff_result:
+                        s = diff_result.get("summary") or {}
+                        _emit(
+                            "Comparison complete",
+                            f"{s.get('modified', 0)} modified · {s.get('added', 0)} added · {s.get('removed', 0)} removed",
+                        )
                     result_text = _json.dumps(diff_result, ensure_ascii=False, default=str)[:24_000]
                     steps.append({
                         "category": MessageCategory.TOOL_RESULT,
@@ -1072,6 +1109,7 @@ class AgenticRagService:
                     })
 
                 elif fn == "list_documents":
+                    _emit("Listing available documents")
                     offset = 0
                     try:
                         offset = max(0, int(args.get("offset") or 0))
@@ -1145,6 +1183,8 @@ class AgenticRagService:
                     import json as _json
 
                     from services.ai.rag.sql_tool import SqlToolError, run_scoped_query
+
+                    _emit("Checking workspace records", (args.get("sql") or "")[:100])
 
                     sql = str(args.get("sql") or "").strip()
                     steps.append({
@@ -1269,6 +1309,7 @@ class AgenticRagService:
                     else:
                         # accepted — the turn ends with the clarifying question
                         asked_question = question
+                        _emit("Waiting for your answer", question[:100])
                         steps.append({
                             "category": MessageCategory.TOOL_RESULT,
                             "content": "[tool result: turn ended — question sent to user]",
@@ -1329,6 +1370,7 @@ class AgenticRagService:
                                 "tool_call_id": tool_call_id,
                             },
                         })
+                        _emit("Replying")
                         final_answer = message
                         final_nos = set()
                         conversational = True
@@ -1442,6 +1484,7 @@ class AgenticRagService:
                     final_answer = answer
                     final_nos = nos
                     terminate = True
+                    _emit("Composing the answer")
                     # Stop processing the remaining calls in this batch: the
                     # turn is over — a trailing search would pollute the audit
                     # trail and a trailing ask_user/submit could override the
@@ -1503,6 +1546,7 @@ class AgenticRagService:
             provider=last_provider,
             steps=steps,
             intent=INTENT_CHIT_CHAT if conversational else INTENT_DOCUMENT_QA,
+            progress_events=progress_events,
             turn_sources=[
                 {
                     "source_no": no,

@@ -23,23 +23,29 @@ jobs:
       - name: Unit tests
         # Backend unit tests are DB-free (fake gateways/sessions); the RAG
         # suite must stay runnable in CI without a Postgres service.
+        # JWT_SECRET_KEY: the credential-encryption tests derive their Fernet
+        # key from the app secret — a CI-only value, never a real secret.
+        env:
+          JWT_SECRET_KEY: ci-test-secret-not-a-real-key
         run: uv run python -m unittest discover -s tests -v
       - name: Import check
+        env:
+          JWT_SECRET_KEY: ci-test-secret-not-a-real-key
         run: uv run python -c "from main import app; print('app ok')"
 
   document-service:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: document_service
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install dependencies
+        working-directory: document_service
         run: |
           python -m venv .venv
           .venv/bin/pip install -r requirements.txt
       - name: Unit tests (deterministic, DB-free)
-        run: .venv/bin/python -m unittest discover -s tests -t . -v
+        # Run from the REPO ROOT: the tests import `document_service.*`, so
+        # the repo root must be the top-level dir on sys.path.
+        run: document_service/.venv/bin/python -m unittest discover -s document_service/tests -t . -v

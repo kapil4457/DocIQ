@@ -149,6 +149,7 @@ class RagOrchestrator:
         conversation: ChatConversation,
         query: str,
         document_ids: list[uuid.UUID] | None = None,
+        on_event=None,
     ) -> ChatMessage:
         """Full RAG turn. Returns the persisted assistant ChatMessage."""
         config = self.config
@@ -255,6 +256,7 @@ class RagOrchestrator:
                     started=started,
                     document_ids=document_ids,
                     followup_hint=pending_needs_info,
+                    on_event=on_event,
                 )
 
             # 6. Pipeline mode: one routing decision (RAG_ROUTER=unified)
@@ -489,6 +491,7 @@ class RagOrchestrator:
         started: float,
         document_ids: list[uuid.UUID] | None,
         followup_hint: str | None = None,
+        on_event=None,
     ) -> ChatMessage:
         """Bounded tool-calling loop (RAG_MODE=agentic). The loop is the
         router: the model decides search / re-search / ask-user /
@@ -536,6 +539,7 @@ class RagOrchestrator:
                 query=query,
                 followup_hint=followup_hint,
                 mcp_bridge=mcp_bridge,
+                on_event=on_event,
             )
         finally:
             if mcp_bridge is not None:
@@ -609,6 +613,9 @@ class RagOrchestrator:
             metadata_json={
                 **({"needs_info": result.needs_info} if result.needs_info else {}),
                 **({"small_talk": True} if result.intent == INTENT_CHIT_CHAT else {}),
+                # Realtime progress trail — the UI re-shows the thinking
+                # timeline from this after a reload (no extra fetch).
+                **({"agent_steps": result.progress_events} if result.progress_events else {}),
                 "agentic": {
                     "iterations": len(result.steps),
                     **retrieval_metadata,

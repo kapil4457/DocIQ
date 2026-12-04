@@ -5,6 +5,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
@@ -111,6 +112,64 @@ def send_message(
         retrieved=[RetrievedSourceDTO(**r) for r in result["retrieved"]],
         message="Answer generated successfully",
     )
+
+
+@router.post("/conversations/{conversation_id}/messages/stream")
+def send_message_stream(
+    conversation_id: uuid.UUID,
+    payload: SendMessageRequest,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """SSE stream of one RAG turn: realtime `step` events (high-level agentic
+    progress) followed by a final `done` event carrying the SAME payload as
+    the non-streaming endpoint. Runs the turn in a worker thread; the DB
+    session lives there (the request session is used only for auth)."""
+    import json
+    import queue
+    import threading
+
+    def generate():
+        events: queue.Queue = queue.Queue()
+        worker_db = next(get_db())
+
+        def run():
+            try:
+                result = chat_service.send_message_handler(
+                    worker_db, conversation_id, user, payload.query, payload.documentIds,
+                    on_event=lambda label, detail=None: events.put({"type": "step", "label": label, "detail": detail}),
+                )
+                events.put({
+                    "type": "done",
+                    "payload": {
+                        "conversation_id": str(result["conversation_id"]),
+                        "user_message_id": str(result["user_message_id"]),
+                        "assistant": _message_dto(result["assistant"]),
+                        "citations": result["citations"],
+                        "retrieved": result["retrieved"],
+                    },
+                })
+            except Exception as exc:
+                events.put({"type": "error", "detail": _exc_detail(exc)})
+            finally:
+                worker_db.close()
+
+        threading.Thread(target=run, daemon=True).start()
+        while True:
+            item = events.get()
+            yield f"event: {item['type']}\ndata: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
+            if item["type"] in ("done", "error"):
+                break
+
+    return StreamingResponse(generate(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    })
+
+
+def _exc_detail(exc: Exception) -> str:
+    detail = getattr(exc, "detail", None)
+    return str(detail) if detail else str(exc)
 
 
 @router.delete("/conversations/{conversation_id}", response_model=DeleteConversationResponse)
