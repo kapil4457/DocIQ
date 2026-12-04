@@ -1184,7 +1184,8 @@ class AgenticRagService:
 
                     from services.ai.rag.sql_tool import SqlToolError, run_scoped_query
 
-                    _emit("Checking workspace records", (args.get("sql") or "")[:100])
+                    _emit("Checking workspace records",
+                          "looking up user and workspace metadata")
 
                     sql = str(args.get("sql") or "").strip()
                     steps.append({
