@@ -56,5 +56,9 @@ class DocumentChunk(Base, AuditMixin):
         Index("uq_document_chunks_version_chunk", "version_id", "chunk_id", unique=True),
         Index("ix_document_chunks_tenant", "organization_id", "workspace_id"),
         Index("ix_document_chunks_document_version", "document_id", "version_id"),
-        Index("ix_document_chunks_embedding_hnsw", "embedding", postgresql_using="hnsw", postgresql_ops={"embedding": "vector_cosine_ops"}),
+        # NOTE: no ANN index here. pgvector caps hnsw/ivfflat at 2000 dims and
+        # halfvec at 4000 — the 4096-dim Qwen3 embedding cannot be indexed by
+        # any pgvector index type, so vector search uses sequential scans
+        # (tenant-scoped, per-version filtered — acceptable at current scale).
+        # Scaling past that means dim reduction or a different ANN store.
     )

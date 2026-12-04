@@ -17,7 +17,11 @@ def _apply_column_migrations(conn) -> None:
 
     Tuple form: (table, column, ddl) — DDL runs when the column is missing.
     (table, None, ddl) — DDL runs unconditionally; the DDL itself must be
-    idempotent (IF NOT EXISTS). Used for indexes and generated columns."""
+    idempotent (IF NOT EXISTS). Used for indexes and generated columns.
+
+    ONE_TIME_MIGRATIONS (below) run exactly once per database, tracked in
+    schema_migration_history — for data backfills/cleanups that must NOT
+    re-execute on every boot (e.g. clearing a legacy cache once)."""
     migrations = [
         ("workspaces", "is_deleted", 'ALTER TABLE workspaces ADD COLUMN is_deleted BOOLEAN DEFAULT FALSE NOT NULL'),
         ("workspaces", "deleted_at", 'ALTER TABLE workspaces ADD COLUMN deleted_at TIMESTAMP WITH TIME ZONE'),
@@ -29,11 +33,6 @@ def _apply_column_migrations(conn) -> None:
         # UPDATE is idempotent — on later boots it matches zero rows.
         ("chat_messages", None,
          "UPDATE chat_messages SET intent = 'small_talk' WHERE intent = 'chit_chat'"),
-        # Version-diff cache: pre-scope-aware-fix rows stored scoped diffs
-        # under full-diff keys; the table is a pure cache, so truncating on
-        # boot guarantees no legacy partial result is ever served as full.
-        ("document_version_diffs", None,
-         "DELETE FROM document_version_diffs"),
         # Hybrid retrieval: lexical index over chunk text (generated tsvector,
         # GIN-indexed). content is immutable per chunk row.
         ("document_chunks", None,
@@ -57,6 +56,41 @@ def _apply_column_migrations(conn) -> None:
             conn.execute(text(ddl))
 
 
+# Data migrations that must run EXACTLY ONCE per database (tracked by name in
+# schema_migration_history) — recurring startup deletes would wipe a live
+# cache on every deploy/restart and clobber entries written by other running
+# instances.
+ONE_TIME_MIGRATIONS: list[tuple[str, str]] = [
+    (
+        "clear_pre_scope_aware_diff_cache",
+        # Version-diff rows written before the scope-aware cache fix stored
+        # scoped diffs under full-diff keys. The table is a pure cache; this
+        # one-time cleanup removes the ambiguous legacy rows.
+        "DELETE FROM document_version_diffs",
+    ),
+]
+
+
+def _apply_one_time_migrations(conn) -> None:
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS schema_migration_history (
+            name TEXT PRIMARY KEY,
+            applied_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()
+        )
+    """))
+    for name, ddl in ONE_TIME_MIGRATIONS:
+        applied = conn.execute(
+            text("SELECT 1 FROM schema_migration_history WHERE name = :name"),
+            {"name": name},
+        ).first()
+        if not applied:
+            conn.execute(text(ddl))
+            conn.execute(
+                text("INSERT INTO schema_migration_history (name) VALUES (:name)"),
+                {"name": name},
+            )
+
+
 def init_db() -> None:
     # Extensions cannot be declared in models, so this stays here.
     # ORDER MATTERS: create_all must run BEFORE the column migrations — the
@@ -69,6 +103,7 @@ def init_db() -> None:
     # roll back when the connection closes.
     with engine.begin() as conn:
         _apply_column_migrations(conn)
+        _apply_one_time_migrations(conn)
 
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()

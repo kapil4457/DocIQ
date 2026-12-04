@@ -9,6 +9,22 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      # Real-DB workspace-isolation tests need a Postgres with pgvector
+      # (init_db creates the vector extension).
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: dociq_ci
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: backend
@@ -28,6 +44,16 @@ jobs:
         env:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
         run: uv run python -m unittest discover -s tests -v
+      - name: Integration tests (real Postgres — workspace isolation)
+        env:
+          JWT_SECRET_KEY: ci-test-secret-not-a-real-key
+          RUN_DB_TESTS: "1"
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5433"
+          POSTGRES_DB: dociq_ci
+          POSTGRES_USERNAME: postgres
+          POSTGRES_PASSWORD: postgres
+        run: uv run python -m unittest tests.test_integration_workspace_isolation -v
       - name: Import check
         env:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key

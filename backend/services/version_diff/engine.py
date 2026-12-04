@@ -176,11 +176,25 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
         pairs.append((old_pos, new_pos, 1.0))
 
     # Pass 2: semantic match on the leftovers (renamed/rewritten/moved).
+    # TYPE COMPATIBILITY: tables only match tables; text elements only match
+    # their own canonical type — a payment-terms TABLE must never be paired
+    # with a payment-terms PARAGRAPH (that pairing would fall through to
+    # text-diff handling and lose the table-level changes entirely).
     remaining_old = [i for i in range(len(old_elements)) if i not in matched_old]
     remaining_new = [i for i in range(len(new_elements)) if i not in matched_new]
     if embed_fn and remaining_old and remaining_new:
-        old_texts = [_semantic_text(old_elements[i]) for i in remaining_old][: _MAX_EMBED_ITEMS]
-        new_texts = [_semantic_text(new_elements[i]) for i in remaining_new][: _MAX_EMBED_ITEMS]
+
+        def _match_type(element: dict) -> str:
+            return "table" if element.get("table_data") else str(element.get("element_type", "?"))
+
+        candidates: list[tuple[int, int]] = [
+            (oi, ni)
+            for oi in remaining_old
+            for ni in remaining_new
+            if _match_type(old_elements[oi]) == _match_type(new_elements[ni])
+        ][: _MAX_EMBED_ITEMS]
+        old_texts = [_semantic_text(old_elements[oi]) for oi, _ in candidates]
+        new_texts = [_semantic_text(new_elements[ni]) for _, ni in candidates]
         try:
             old_vecs = embed_fn(old_texts)
             new_vecs = embed_fn(new_texts)
@@ -189,22 +203,21 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
             old_vecs = new_vecs = None
         if old_vecs and new_vecs:
             scored = []
-            for oi, old_vec in enumerate(old_vecs):
-                for ni, new_vec in enumerate(new_vecs):
-                    sim = _cosine(old_vec, new_vec)
-                    if sim >= _SIM_THRESHOLD:
-                        scored.append((sim, oi, ni))
+            for idx, (oi, ni) in enumerate(candidates):
+                sim = _cosine(old_vecs[idx], new_vecs[idx])
+                if sim >= _SIM_THRESHOLD:
+                    scored.append((sim, oi, ni))
             scored.sort(reverse=True)
             used_old: set[int] = set()
             used_new: set[int] = set()
-            for sim, oi, ni in scored:
-                if oi in used_old or ni in used_new:
+            for sim, old_pos, new_pos in scored:
+                if old_pos in used_old or new_pos in used_new:
                     continue
-                used_old.add(oi)
-                used_new.add(ni)
-                matched_old.add(remaining_old[oi])
-                matched_new.add(remaining_new[ni])
-                pairs.append((remaining_old[oi], remaining_new[ni], sim))
+                used_old.add(old_pos)
+                used_new.add(new_pos)
+                matched_old.add(old_pos)
+                matched_new.add(new_pos)
+                pairs.append((old_pos, new_pos, sim))
 
     # Removed (old only) / added (new only). Unmatched tables are reported
     # too (a whole table appearing/disappearing is a real change).

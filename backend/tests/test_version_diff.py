@@ -275,5 +275,31 @@ class TestScopeFiltering(unittest.TestCase):
         self.assertEqual(filter_diff_result(full, None), full)
 
 
+    def test_cross_type_matching_forbidden(self):
+        # Regression (review): a payment-terms TABLE must never semantically
+        # match a payment-terms PARAGRAPH — cross-type pairing falls through
+        # to text-diff handling and loses the table-level changes entirely.
+        old = _doc([_el("t1", "table", "", 0,
+                        table=_table([["Item", "Qty"], ["Widget", "10"]]))])
+        new = _doc([_el("p1", "text", "Widget quantity: 10", 0)])
+        diff = diff_canonical_documents(old, new, from_version="v1", to_version="v2",
+                                        embed_fn=_bag_embedder)
+        # table removed (old side), paragraph added (new side) — NOT a pair
+        self.assertEqual(len(diff.tables), 0)
+        self.assertEqual(len(diff.added), 1)
+        self.assertEqual(len(diff.removed), 1)
+        self.assertEqual(len(diff.modified), 0)
+
+    def test_tables_only_match_tables(self):
+        # A table and an unrelated table-like text stay separated; two tables
+        # with identical content still match exactly regardless.
+        old = _doc([_el("t1", "table", "", 0, table=_table([["A"], ["1"]]))])
+        new = _doc([_el("t2", "table", "", 0, table=_table([["A"], ["1"]]))])
+        diff = diff_canonical_documents(old, new, from_version="v1", to_version="v2")
+        self.assertEqual(diff.summary["tables_changed"], 0)
+        self.assertEqual(diff.summary["added"], 0)
+        self.assertEqual(diff.summary["removed"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
