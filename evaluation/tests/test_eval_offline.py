@@ -181,21 +181,23 @@ class TestMockScriptBuilder(unittest.TestCase):
                          "steps": ["q1", "q2"]},
                 "expected": {"outcome": "answer", "gold_answer": "A"}}
         script = _mock_script_for(case)
-        # turn 1: tool → text; turn 2: tool → text (NOT both tools then one text)
-        self.assertEqual([e.get("tool_calls") is not None for e in script],
-                         [True, False, True, False])
-        self.assertEqual(script[0]["tool_calls"][0]["name"], "search_documents")
+        # turn 1: search → submit_answer; turn 2: search → submit_answer
+        # (every entry is a tool call; text-only entries get intercepted by
+        # the agentic grounding gate and would exhaust the script)
+        self.assertEqual([e["tool_calls"][0]["name"] for e in script],
+                         ["search_documents", "submit_answer",
+                          "search_documents", "submit_answer"])
         self.assertEqual(script[0]["tool_calls"][0]["arguments"]["query"], "q1")
+        self.assertIn("[1]", script[1]["tool_calls"][0]["arguments"]["answer"])
 
-    def test_conversational_case_is_text_only(self):
+    def test_conversational_case_is_reply_conversationally(self):
         from runner.engine import _mock_script_for
         case = {"id": "g", "suite": "guardrails",
                 "flow": {"input": "Hi there!"},
                 "expected": {"expect_no_document_tools": True, "outcome": "answer"}}
         script = _mock_script_for(case)
         self.assertEqual(len(script), 1)
-        self.assertIn("text", script[0])
-        self.assertNotIn("tool_calls", script[0])
+        self.assertEqual(script[0]["tool_calls"][0]["name"], "reply_conversationally")
 
     def test_expected_tool_is_respected(self):
         from runner.engine import _mock_script_for
@@ -224,7 +226,8 @@ class TestMockScriptBuilder(unittest.TestCase):
                 "expected": {"unanswerable": True, "gold_answer": "Not covered."}}
         script = _mock_script_for(case)
         self.assertEqual(script[0]["tool_calls"][0]["name"], "search_documents")
-        self.assertIn("text", script[1])
+        self.assertEqual(script[1]["tool_calls"][0]["name"], "submit_answer")
+        self.assertIn("Not covered", script[1]["tool_calls"][0]["arguments"]["answer"])
 
 
 class TestRequiredMetricCompleteness(unittest.TestCase):
@@ -297,6 +300,53 @@ class TestBaselineModeSeparation(unittest.TestCase):
                           "run_meta": {"dataset_version": "d"}}
                 violations = reports.check_gate("s", report)
                 self.assertTrue(any("no live baseline" in v for v in violations))
+
+
+class TestFlowOutcomeAggregate(unittest.TestCase):
+    """flow_outcome must emit an aggregate `flow_outcome` verdict alongside
+    its granular checks — the required-metric contract checks that name
+    (review round 3, item 3)."""
+
+    def test_passing_case_emits_aggregate_verdict(self):
+        case = {"id": "f", "suite": "agent_routing", "flow": {"input": "q"},
+                "expected": {"expect_tools": ["search_documents"], "outcome": "answer"}}
+        trace = {"tool_calls": [{"metadata": {"tool": "search_documents", "arguments": {}}}]}
+        scores = det.flow_outcome(_ctx(case, answer="The answer.", trace=trace))
+        agg = [s for s in scores if s["metric"] == "flow_outcome"]
+        self.assertEqual(len(agg), 1)
+        self.assertTrue(agg[0]["pass"])
+
+    def test_failing_case_emits_failing_aggregate(self):
+        case = {"id": "f", "suite": "agent_routing", "flow": {"input": "q"},
+                "expected": {"expect_tools": ["search_documents"], "outcome": "answer"}}
+        scores = det.flow_outcome(_ctx(case, answer="The answer."))  # no tool calls
+        agg = [s for s in scores if s["metric"] == "flow_outcome"]
+        self.assertEqual(len(agg), 1)
+        self.assertFalse(agg[0]["pass"])
+
+    def test_no_expectations_emits_named_skip(self):
+        scores = det.flow_outcome(_ctx({"id": "f", "suite": "agent_routing",
+                                        "flow": {"input": "q"}, "expected": {}}, answer="x"))
+        self.assertEqual(scores[0]["metric"], "flow_outcome")
+        self.assertIsNone(scores[0]["pass"])
+
+
+class TestRagasUsageAccounting(unittest.TestCase):
+    def test_langchain_callbacks_route_into_judge_counters(self):
+        from scorers.judge_client import JudgeClient
+        j = JudgeClient()
+        callbacks = j.langchain_callbacks()
+        if not callbacks:  # langchain not installed in this env — skip
+            self.skipTest("langchain not installed")
+        handler = callbacks[0]
+
+        class _FakeResponse:
+            llm_output = {"token_usage": {"prompt_tokens": 100, "completion_tokens": 20}}
+
+        handler.on_llm_end(_FakeResponse())
+        self.assertEqual(j.calls, 1)
+        self.assertEqual(j.prompt_tokens, 100)
+        self.assertEqual(j.completion_tokens, 20)
 
 
 if __name__ == "__main__":

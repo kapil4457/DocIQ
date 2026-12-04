@@ -14,7 +14,11 @@ SECRET_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
 BUCKET_NAME = os.getenv("R2_BUCKET_NAME")
 CHUNK_SIZE = int(os.getenv("R2_OBJECT_CHUNK_SIZE", "0"))
 
-ENDPOINT = f"https://{ACCOUNT_ID}.r2.cloudflarestorage.com"
+# R2 is S3-compatible; R2_ENDPOINT_URL points the same client at any
+# S3-compatible store (e.g. MinIO for local dev/CI). When set, the R2
+# ACCOUNT_ID is not needed — the override endpoint is authoritative.
+ENDPOINT_OVERRIDE = os.getenv("R2_ENDPOINT_URL")
+ENDPOINT = ENDPOINT_OVERRIDE or f"https://{ACCOUNT_ID}.r2.cloudflarestorage.com"
 REGION = "auto"
 PRESIGN_EXPIRY_SECONDS = int(os.getenv("R2_PRESIGN_EXPIRY_SECONDS", "3600"))
 MAX_PRESIGN_EXPIRY_SECONDS = 604800
@@ -29,12 +33,13 @@ _s3_client = None
 def _require_r2() -> None:
     missing = [
         name for name, value in [
-            ("R2_ACCOUNT_ID", ACCOUNT_ID),
             ("R2_ACCESS_KEY_ID", ACCESS_KEY),
             ("R2_SECRET_ACCESS_KEY", SECRET_KEY),
             ("R2_BUCKET_NAME", BUCKET_NAME),
         ] if not value
     ]
+    if not ENDPOINT_OVERRIDE and not ACCOUNT_ID:
+        missing.append("R2_ACCOUNT_ID (or R2_ENDPOINT_URL for an S3-compatible store)")
     if missing:
         raise RuntimeError(f"R2 is not configured â€” missing env: {', '.join(missing)}")
 

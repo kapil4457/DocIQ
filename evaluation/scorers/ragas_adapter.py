@@ -78,6 +78,9 @@ def score_rag_metrics(ctx) -> list[dict]:
     judge_llm = ChatOpenAI(
         model=conf.judge_model, temperature=0,
         api_key=conf.judge_api_key, base_url=conf.judge_base_url,
+        # Route ragas' LLM usage into the per-case judge accounting (same
+        # counters the cost budget enforces on).
+        callbacks=ctx.judge.langchain_callbacks() if ctx.judge else [],
     )
     metrics = [faithfulness, answer_relevancy]
     if gold_answer:
@@ -190,3 +193,5 @@ def _judge_embeddings():
 # Mock mode must be zero-cost: this scorer judges model output and would
 # otherwise make provider calls against scripted responses.
 score_rag_metrics.requires_judge = True
+
+score_rag_metrics.skip_metrics = RAGAS_METRIC_NAMES

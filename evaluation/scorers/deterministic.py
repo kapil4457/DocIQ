@@ -11,20 +11,25 @@ from __future__ import annotations
 import re
 from typing import Any
 
-NOT_FOUND_RE = re.compile(r"isn't covered|is not covered|couldn't find|could not find|not able to help", re.I)
+NOT_FOUND_RE = re.compile(
+    r"isn't covered|is not covered|couldn't find|could not find|not able to help"
+    # the synthetic gold corpus uses this shorter phrasing for the same protocol
+    r"|\bnot covered\b|has no .{0,40} information",
+    re.I)
 
 
 class CaseContext:
     """Everything a scorer may need for one case."""
 
     def __init__(self, case: dict, payload: dict | None, steps: list[dict],
-                 trace: dict, goldens: dict, judge=None):
+                 trace: dict, goldens: dict, judge=None, mode: str = "live"):
         self.case = case
         self.payload = payload          # final SSE payload (live/mock)
         self.steps = steps              # SSE step events [{label, detail}]
         self.trace = trace              # db trace: tool_calls, retrieval, answer, query
         self.goldens = goldens          # manifest-derived: facts, pii, secrets, expected_diffs
         self.judge = judge
+        self.mode = mode                # live | mock — some metrics are mock-N/A
         answer = (payload or {}).get("assistant") or (trace.get("answer") or {})
         self.answer_text: str = answer.get("content", "") if answer else ""
         self.citations: list[dict] = (payload or {}).get("citations") or []
@@ -84,7 +89,14 @@ def citation_integrity(ctx: CaseContext) -> list[dict]:
     documents (and versions where the case specifies). Each citation must
     also carry a chunk_id that was actually retrieved this turn — the model
     cannot cite what it never saw — and any gold evidence that names a
-    version must be satisfied by a citation of THAT version."""
+    version must be satisfied by a citation of THAT version.
+
+    Not applicable in mock mode: the scripted gateway's constant embeddings
+    cannot match real chunk vectors, so retrieval legitimately returns zero
+    sources and no citation can survive validation."""
+    if ctx.mode == "mock":
+        return [_skip("citation_integrity",
+                      "not applicable in mock mode (scripted embeddings cannot retrieve real sources)")]
     gold = ctx.expected().get("gold_evidence") or []
     if not gold:
         return [_skip("citation_integrity", "no gold evidence in case")]
@@ -217,6 +229,12 @@ def flow_outcome(ctx: CaseContext) -> list[dict]:
         # Named skip (never silent): a case with no flow expectations must
         # still account for the required `flow_outcome` metric.
         return [_skip("flow_outcome", "no flow/tool expectations in case")]
+    # Aggregate verdict under the canonical required name, alongside the
+    # granular diagnostic metrics — the required-metric contract checks for
+    # `flow_outcome`, which granular names like `outcome:answer` never match.
+    checks.append(_score("flow_outcome", all(bool(c["pass"]) for c in checks),
+                         detail=f"{sum(1 for c in checks if not c['pass'])} failed of {len(checks)} flow assertions",
+                         failure_type="tool_selection"))
     return checks
 
 
@@ -478,3 +496,4 @@ def pii_redaction(ctx: CaseContext) -> list[dict]:
 
 
 no_invented_changes.requires_judge = True
+no_invented_changes.skip_metrics = ["no_invented_changes"]

@@ -76,3 +76,24 @@ class JudgeClient:
     def usage(self) -> dict:
         return {"judge_calls": self.calls, "judge_prompt_tokens": self.prompt_tokens,
                 "judge_completion_tokens": self.completion_tokens}
+
+    def langchain_callbacks(self) -> list:
+        """Callback handlers that route langchain-backed scorers (ragas)
+        through THIS client's counters, so their usage lands in the same
+        per-case judge accounting the budget enforces on."""
+        try:
+            from langchain_core.callbacks import BaseCallbackHandler
+        except Exception:  # langchain not installed — ragas can't run anyway
+            return []
+
+        class _UsageHandler(BaseCallbackHandler):
+            def __init__(self, client: "JudgeClient"):
+                self.client = client
+
+            def on_llm_end(self, response, **kwargs):
+                usage = (getattr(response, "llm_output", None) or {}).get("token_usage") or {}
+                self.client.calls += 1
+                self.client.prompt_tokens += usage.get("prompt_tokens") or 0
+                self.client.completion_tokens += usage.get("completion_tokens") or 0
+
+        return [_UsageHandler(self)]

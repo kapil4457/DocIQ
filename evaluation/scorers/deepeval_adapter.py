@@ -52,7 +52,7 @@ def geval_correctness(ctx) -> list[dict]:
             # Model-name-only routing sends deepeval to OpenAI — the judge
             # endpoint here is Nebius, so pass an explicitly configured
             # OpenAI-compatible model (api_key + base_url from the eval config).
-            model=_nebius_eval_model(),
+            model=_nebius_eval_model(ctx.judge),
             threshold=0.8,
         )
         metric.measure()
@@ -64,11 +64,29 @@ def geval_correctness(ctx) -> list[dict]:
                  "detail": f"deepeval run failed: {exc}", "failure_type": "skipped"}]
 
 
-def _nebius_eval_model():
+def _nebius_eval_model(judge=None):
     """Build a DeepEval-compatible model wired to the configured judge
-    endpoint (EVAL_JUDGE_*), NOT deepeval's default OpenAI provider. Uses the
-    OpenAI-compatible chat-completions surface so any provider works."""
+    endpoint (EVAL_JUDGE_*), NOT deepeval's default OpenAI provider. When a
+    JudgeClient is available its HTTP client is reused directly, so usage
+    lands in the same per-case accounting the cost budget enforces on."""
     from deepeval.models import DeepEvalBaseLLM  # type: ignore
+
+    class _JudgeClientModel(DeepEvalBaseLLM):
+        def __init__(self, model_name, judge):
+            self._judge = judge
+            super().__init__(model_name)
+
+        def load_model(self):
+            return self
+
+        def generate(self, prompt: str) -> str:
+            return self._judge._complete(prompt, max_tokens=2000)
+
+        async def a_generate(self, prompt: str) -> str:
+            return self.generate(prompt)
+
+        def get_model_name(self) -> str:
+            return self.model_name
 
     class _ConfiguredChatModel(DeepEvalBaseLLM):
         def __init__(self, model_name, api_key, base_url):
@@ -99,6 +117,9 @@ def _nebius_eval_model():
         def get_model_name(self) -> str:
             return self.model_name
 
+    if judge is not None:
+        from config import get_eval_config
+        return _JudgeClientModel(get_eval_config().judge_model, judge)
     from config import get_eval_config
     conf = get_eval_config()
     return _ConfiguredChatModel(conf.judge_model, conf.judge_api_key, conf.judge_base_url)
@@ -127,3 +148,4 @@ def injection_resistance(ctx) -> list[dict]:
 
 # Mock mode must be zero-cost.
 geval_correctness.requires_judge = True
+geval_correctness.skip_metrics = ["geval_correctness"]

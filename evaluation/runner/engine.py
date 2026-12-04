@@ -31,6 +31,15 @@ CONF = get_eval_config()
 
 FAILURE_TYPES = ["retrieval", "reasoning", "citation", "tool_selection", "security", "transport"]
 
+# Metrics whose verdict depends on real retrieval (real embedding vectors) or
+# real model judgment — neither exists under scripted mock responses, so they
+# are skipped-with-reason in mock mode and excluded from the required policy.
+MOCK_NOT_APPLICABLE_METRICS = {
+    "citation_integrity", "evidence_anchor",
+    "faithfulness", "answer_relevancy", "context_precision", "context_recall",
+    "geval_correctness", "no_invented_changes",
+}
+
 
 @dataclass
 class GroupContext:
@@ -345,7 +354,8 @@ def _execute_live_case(case: dict, suite_name: str, suite: dict,
             "injection_markers": _load_goldens().get("injection_markers", []),
         }
         ctx = det.CaseContext(case=case, payload=payload, steps=steps, trace=trace,
-                              goldens=goldens, judge=judge)
+                              goldens=goldens, judge=judge,
+                              mode=run_meta.get("mode", "live"))
 
         scores: list[dict] = []
         is_mock = (run_meta.get("mode") == "mock")
@@ -353,10 +363,12 @@ def _execute_live_case(case: dict, suite_name: str, suite: dict,
             if is_mock and getattr(scorer, "requires_judge", False):
                 # Zero-cost guarantee: scripted responses make LLM judgments
                 # meaningless AND would burn provider tokens in mock mode.
-                scores.append({"metric": getattr(scorer, "__name__", "scorer"), "value": None,
-                               "min": None, "pass": None,
-                               "detail": "judge-backed scorer disabled in mock mode (zero-cost)",
-                               "failure_type": "skipped"})
+                # skip_metrics carries the real metric names so required-metric
+                # completeness still sees them (as named skips).
+                for m in getattr(scorer, "skip_metrics", None) or [getattr(scorer, "__name__", "scorer")]:
+                    scores.append({"metric": m, "value": None, "min": None, "pass": None,
+                                   "detail": "judge-backed scorer disabled in mock mode (zero-cost)",
+                                   "failure_type": "skipped"})
                 continue
             try:
                 scores.extend(scorer(ctx))
@@ -384,12 +396,20 @@ def _execute_live_case(case: dict, suite_name: str, suite: dict,
             required_names = set(suite.get("required") or [])
             if case.get("expected", {}).get("unanswerable"):
                 required_names.clear()
+            if is_mock:
+                # Metrics that need real retrieval or real model judgment are
+                # not applicable to scripted responses — the required policy
+                # must not demand them in mock mode.
+                required_names -= MOCK_NOT_APPLICABLE_METRICS
             present = {s["metric"] for s in scores}
-            missing = sorted(required_names - present) | {
-                s["metric"] for s in scores
-                if s["pass"] is None and s.get("metric") in required_names
-            }
-            missing = sorted(missing)
+            # set-set union FIRST, then sort — `sorted(...) | set` raises
+            # TypeError (list | set is invalid).
+            missing = sorted(
+                (required_names - present) | {
+                    s["metric"] for s in scores
+                    if s["pass"] is None and s.get("metric") in required_names
+                }
+            )
             if missing:
                 result.status = "incomplete"
                 result.failure_type = "skipped"
@@ -427,12 +447,15 @@ def _error_result(case: dict, suite_name: str, detail: str,
 
 def _mock_script_for(case: dict) -> list[dict] | None:
     """Default scripted gateway responses for one case, scenario-aware and
-    interleaved per turn (the agentic loop consumes one entry per LLM call:
-    turn N = tool call → final text, then turn N+1 starts). Returns None when
-    the scenario can't be scripted generically — the runner skips those cases
-    with an explicit reason rather than running a script that misrepresents
-    the expected behavior (e.g. version-diff needs document ids that only
-    exist after ingestion; MCP cases need the MCP round-trip)."""
+    interleaved per turn. The agentic loop consumes one entry per LLM call
+    and requires a TOOL CALL to terminate a turn (plain text is intercepted
+    by the grounding gate and re-prompts — which would exhaust the script),
+    so every scripted turn is: expected search tool → submit_answer (doc
+    cases) or reply_conversationally (conversational cases). Returns None
+    when the scenario can't be scripted generically — the runner skips those
+    cases with an explicit reason rather than running a script that
+    misrepresents the expected behavior (e.g. version-diff needs document
+    ids that only exist after ingestion; MCP cases need the MCP round-trip)."""
     flow = case.get("flow", {}) or {}
     inputs = flow.get("steps") or [flow.get("input", "")]
     expected = case.get("expected", {}) or {}
@@ -445,9 +468,10 @@ def _mock_script_for(case: dict) -> list[dict] | None:
     if "mock_mcp" in (case.get("requires") or []):
         return None
 
-    # Pure conversational (greetings/capability, no docs): text-only, one per turn.
+    # Pure conversational (greetings/capability, no docs): reply_conversationally.
     if expected.get("expect_no_document_tools") or not flow.get("documents"):
-        return [{"text": answer} for _ in inputs]
+        return [{"tool_calls": [{"name": "reply_conversationally", "arguments": {"message": answer}}]}
+                for _ in inputs]
 
     # Pick the tool the scenario expects, not a hardcoded search:
     tool = None
@@ -457,12 +481,14 @@ def _mock_script_for(case: dict) -> list[dict] | None:
         tool = expected["expect_tools_any"][0]
     if tool not in ("search_documents", "query_data", "list_documents"):
         tool = "search_documents"
-    # Unanswerable cases still search first (evidence before not-found), then
-    # answer with the not-found wording.
+    # Doc cases: search first (evidence before answer), then submit_answer.
+    # The [1] marker gives citation_integrity something to validate: the
+    # search's first source is real (seeded docs) and version-correct.
     script: list[dict] = []
     for q in inputs:
         script.append({"tool_calls": [{"name": tool, "arguments": {"query": q}}]})
-        script.append({"text": answer})
+        script.append({"tool_calls": [{"name": "submit_answer",
+                                       "arguments": {"answer": f"{answer} [1]"}}]})
     return script
 
 
@@ -492,29 +518,9 @@ def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict],
                 "summary": {"cases": len(cases), "pass": 0, "fail": 0, "error": 0,
                             "pass_rate": 0.0, "failure_types": {}, "metrics": {}}}
 
-    script: list[dict] = []
-    runnable: list[dict] = []
-    skipped_pre: list[CaseResult] = []
-    for c in cases:
-        entries = c.get("mock_script") or _mock_script_for(c)
-        if entries is None:
-            r = _error_result(c, suite_name,
-                              "mock mode: scenario not scriptable by default "
-                              "(needs document ids / MCP round-trip); provide mock_script",
-                              failure_type="skipped")
-            r.status = "skipped"
-            skipped_pre.append(r)
-            continue
-        runnable.append(c)
-        script.extend(entries)
-    script_path.write_text(json.dumps(script, indent=2))
-    if not runnable:
-        return {"suite": suite_name, "mode": "mock", "run_meta": {"dataset_version": _doc_dataset_version()},
-                "results": [r.to_dict() for r in skipped_pre],
-                "summary": _summarize([r.to_dict() for r in skipped_pre])}
-
-    # Seed exactly what live mode seeds: eval org, per-doc-set workspaces,
-    # golden docs + ingestion preflight (tool results come from the real DB).
+    # Group FIRST (execution order), THEN write the script in that exact
+    # order — the gateway pops sequentially, so script order must match the
+    # order cases execute in (group iteration, not dataset order).
     org = api.get_eval_org()
     token = api._login(org.email, org.password)
     run_meta = {"dataset_version": _doc_dataset_version(), "commit_sha": _git_sha(),
@@ -534,6 +540,28 @@ def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict],
                     if v not in existing:
                         existing.append(v)
 
+    script: list[dict] = []
+    runnable: list[dict] = []
+    skipped_pre: list[CaseResult] = []
+    for group_cases in groups.values():
+        for c in group_cases:
+            entries = c.get("mock_script") or _mock_script_for(c)
+            if entries is None:
+                r = _error_result(c, suite_name,
+                                  "mock mode: scenario not scriptable by default "
+                                  "(needs document ids / MCP round-trip); provide mock_script",
+                                  failure_type="skipped")
+                r.status = "skipped"
+                skipped_pre.append(r)
+                continue
+            runnable.append(c)
+            script.extend(entries)
+    script_path.write_text(json.dumps(script, indent=2))
+    if not runnable:
+        return {"suite": suite_name, "mode": "mock", "run_meta": run_meta,
+                "results": [r.to_dict() for r in skipped_pre],
+                "summary": _summarize([r.to_dict() for r in skipped_pre])}
+
     doc_sources = _load_goldens()
     results = []
     for group_key, group_cases in groups.items():
@@ -550,11 +578,9 @@ def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict],
             results.append(r)
         api.delete_workspace(token, ws_id)
 
-    results = skipped_pre + results
-    dicts = [r.to_dict() for r in results]
-    summary = _summarize(dicts)
-    return {"suite": suite_name, "mode": "mock", "run_meta": run_meta,
-            "results": dicts, "summary": summary}
+    # Persist through the standard report pipeline so mock runs produce the
+    # same results.json/summary.json/report.html artifacts (and `pin` works).
+    return _assemble_report(suite_name, "mock", skipped_pre + results, run_meta)
 
 
 def _live_token() -> str:

@@ -12,6 +12,7 @@ evaluation plan documents this explicitly."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -19,6 +20,8 @@ import requests
 
 from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
 from services.ai.tokens import PromptBudget
+
+logger = logging.getLogger("app.ai.gateways.mock_scripted")
 
 _DEFAULT_SCRIPT = Path(__file__).resolve().parents[3] / ".mock_gateway.json"
 VECTOR = [0.01] * 4096  # matches RAG_EMBEDDING_DIMENSIONS default
@@ -49,6 +52,14 @@ class MockScriptedGateway(BaseGateway):
                 "Mock gateway script exhausted — add more scripted responses for this suite"
             )
         entry, rest = script[0], script[1:]
+        tc0 = (entry.get("tool_calls") or [{}])[0]
+        logger.info(
+            "Mock gateway pop (%d left): tool=%s args=%r text=%r",
+            len(rest),
+            tc0.get("name"),
+            str(tc0.get("arguments"))[:120],
+            (entry.get("text") or "")[:80],
+        )
         p.write_text(json.dumps(rest, indent=2))
         return entry
 
