@@ -528,16 +528,16 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
                     <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
                   </span>
                 )}
-                <span className="min-w-0 flex-1 text-sm text-zinc-500 dark:text-zinc-400">
+                <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-sm text-zinc-500 dark:text-zinc-400">
                   {liveSteps.length > 0 ? (
-                    <span className="truncate">
-                      {liveSteps[liveSteps.length - 1].label}
+                    <>
+                      <span className="align-middle">{liveSteps[liveSteps.length - 1].label}</span>
                       {liveSteps[liveSteps.length - 1].detail && (
                         <span className="ml-1.5 text-zinc-400 dark:text-zinc-500">
                           · {liveSteps[liveSteps.length - 1].detail}
                         </span>
                       )}
-                    </span>
+                    </>
                   ) : (
                     "Thinking…"
                   )}

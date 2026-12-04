@@ -997,7 +997,7 @@ class AgenticRagService:
                     req_doc_ids = self._filter_requested_doc_ids(
                         args.get("document_ids"), allowed_doc_ids
                     )
-                    _emit("Searching your documents", f"looking for: {q[:100]}")
+                    _emit("Searching your documents", f"looking for: {q[:60]}{'…' if len(q) > 60 else ''}")
                     counts = self._run_search(
                         conversation, q, req_doc_ids, pool, steps, tool_call_id
                     )

@@ -1,4 +1,4 @@
-import os
+﻿import os
 import math
 import logging
 
@@ -19,34 +19,48 @@ REGION = "auto"
 PRESIGN_EXPIRY_SECONDS = int(os.getenv("R2_PRESIGN_EXPIRY_SECONDS", "3600"))
 MAX_PRESIGN_EXPIRY_SECONDS = 604800
 
-if not 1 <= PRESIGN_EXPIRY_SECONDS <= MAX_PRESIGN_EXPIRY_SECONDS:
-    raise RuntimeError(f"R2 presign expiry must be between 1 and {MAX_PRESIGN_EXPIRY_SECONDS} seconds")
+# Configuration is validated LAZILY (at call time), not at import: a module
+# that merely imports this one (e.g. the version-diff service in unit tests,
+# or any code path that never touches R2) must not crash when R2 env vars are
+# absent â€” CI has no credentials. Real R2 calls surface a clear error instead.
+_s3_client = None
 
-if not ACCOUNT_ID:
-    raise RuntimeError("R2 account id is not configured")
 
-if not ACCESS_KEY or not SECRET_KEY:
-    raise RuntimeError("R2 credentials are not configured")
+def _require_r2() -> None:
+    missing = [
+        name for name, value in [
+            ("R2_ACCOUNT_ID", ACCOUNT_ID),
+            ("R2_ACCESS_KEY_ID", ACCESS_KEY),
+            ("R2_SECRET_ACCESS_KEY", SECRET_KEY),
+            ("R2_BUCKET_NAME", BUCKET_NAME),
+        ] if not value
+    ]
+    if missing:
+        raise RuntimeError(f"R2 is not configured â€” missing env: {', '.join(missing)}")
 
-if not BUCKET_NAME:
-    raise RuntimeError("R2 bucket name is not configured")
 
-if CHUNK_SIZE <= 0:
-    raise RuntimeError("R2 object chunk size must be a positive integer in MB")
-
-s3_client = boto3.client(
-    "s3",
-    endpoint_url=ENDPOINT,
-    aws_access_key_id=ACCESS_KEY,
-    aws_secret_access_key=SECRET_KEY,
-    region_name=REGION,
-    config=Config(signature_version="s3v4"),
-)
+def _client():
+    global _s3_client
+    if _s3_client is None:
+        _require_r2()
+        if not 1 <= PRESIGN_EXPIRY_SECONDS <= MAX_PRESIGN_EXPIRY_SECONDS:
+            raise RuntimeError(
+                f"R2 presign expiry must be between 1 and {MAX_PRESIGN_EXPIRY_SECONDS} seconds"
+            )
+        _s3_client = boto3.client(
+            "s3",
+            endpoint_url=ENDPOINT,
+            aws_access_key_id=ACCESS_KEY,
+            aws_secret_access_key=SECRET_KEY,
+            region_name=REGION,
+            config=Config(signature_version="s3v4"),
+        )
+    return _s3_client
 
 
 def ensure_bucket() -> None:
     try:
-        s3_client.head_bucket(Bucket=BUCKET_NAME)
+        _client().head_bucket(Bucket=BUCKET_NAME)
         logger.info("Bucket exists", extra={"extra_data": {"bucket": BUCKET_NAME}})
         return
     except ClientError as exc:
@@ -59,7 +73,7 @@ def ensure_bucket() -> None:
             )
             return
     try:
-        s3_client.create_bucket(Bucket=BUCKET_NAME)
+        _client().create_bucket(Bucket=BUCKET_NAME)
         logger.info("Bucket created", extra={"extra_data": {"bucket": BUCKET_NAME}})
     except ClientError:
         logger.error("Failed to create bucket", extra={"extra_data": {"bucket": BUCKET_NAME}}, exc_info=True)
@@ -89,7 +103,7 @@ def apply_cors_configuration() -> None:
         ]
     }
     try:
-        s3_client.put_bucket_cors(Bucket=BUCKET_NAME, CORSConfiguration=cors_config)
+        _client().put_bucket_cors(Bucket=BUCKET_NAME, CORSConfiguration=cors_config)
         logger.info(
             "Bucket CORS policy applied",
             extra={"extra_data": {"bucket": BUCKET_NAME, "allowedOrigins": cors_origins}},
@@ -108,7 +122,7 @@ def build_object_url(object_key: str) -> str:
 
 
 def download_url(object_key: str, filename: str) -> str:
-    return s3_client.generate_presigned_url(
+    return _client().generate_presigned_url(
         ClientMethod="get_object",
         Params={
             "Bucket": BUCKET_NAME,
@@ -122,7 +136,7 @@ def download_url(object_key: str, filename: str) -> str:
 def _presign_part_urls(object_key: str, upload_id: str, total_parts: int) -> list:
     part_urls = []
     for part_num in range(1, total_parts + 1):
-        url = s3_client.generate_presigned_url(
+        url = _client().generate_presigned_url(
             ClientMethod="upload_part",
             Params={
                 "Bucket": BUCKET_NAME,
@@ -150,7 +164,7 @@ def start_upload(object_key: str, file_size_bytes: int) -> dict:
     total_parts = _total_parts(file_size_bytes)
 
     try:
-        multipart_upload = s3_client.create_multipart_upload(Bucket=BUCKET_NAME, Key=object_key)
+        multipart_upload = _client().create_multipart_upload(Bucket=BUCKET_NAME, Key=object_key)
     except ClientError:
         logger.error(
             "Failed to create multipart upload",
@@ -207,7 +221,7 @@ def resume_part_urls(object_key: str, upload_id: str, file_size_bytes: int) -> d
 
 def head_object_etag(object_key: str) -> str | None:
     try:
-        head = s3_client.head_object(Bucket=BUCKET_NAME, Key=object_key)
+        head = _client().head_object(Bucket=BUCKET_NAME, Key=object_key)
     except ClientError:
         logger.warning(
             "Object head failed",
@@ -220,7 +234,7 @@ def head_object_etag(object_key: str) -> str | None:
 
 def abort_upload(object_key: str, upload_id: str) -> None:
     try:
-        s3_client.abort_multipart_upload(Bucket=BUCKET_NAME, Key=object_key, UploadId=upload_id)
+        _client().abort_multipart_upload(Bucket=BUCKET_NAME, Key=object_key, UploadId=upload_id)
         logger.info(
             "Multipart upload aborted",
             extra={"extra_data": {"objectKey": object_key, "uploadId": upload_id}},
@@ -235,7 +249,7 @@ def abort_upload(object_key: str, upload_id: str) -> None:
 
 def delete_object(object_key: str) -> None:
     try:
-        s3_client.delete_object(Bucket=BUCKET_NAME, Key=object_key)
+        _client().delete_object(Bucket=BUCKET_NAME, Key=object_key)
         logger.info("Object deleted", extra={"extra_data": {"objectKey": object_key}})
     except ClientError:
         logger.error(
@@ -254,7 +268,7 @@ def finish_upload(object_key: str, upload_id: str, uploaded_parts: list) -> dict
     sorted_parts = sorted(uploaded_parts, key=lambda part: part["PartNumber"])
 
     try:
-        result = s3_client.complete_multipart_upload(
+        result = _client().complete_multipart_upload(
             Bucket=BUCKET_NAME,
             Key=object_key,
             UploadId=upload_id,
@@ -269,7 +283,7 @@ def finish_upload(object_key: str, upload_id: str, uploaded_parts: list) -> dict
         raise
 
     try:
-        head = s3_client.head_object(Bucket=BUCKET_NAME, Key=object_key)
+        head = _client().head_object(Bucket=BUCKET_NAME, Key=object_key)
     except ClientError:
         logger.error(
             "Completed upload but object head failed",
@@ -302,8 +316,8 @@ def move_object(source_key: str, destination_key: str) -> None:
     R2 doesn't have a native move, so we copy then delete source."""
     try:
         copy_source = {"Bucket": BUCKET_NAME, "Key": source_key}
-        s3_client.copy(copy_source, BUCKET_NAME, destination_key)
-        s3_client.delete_object(Bucket=BUCKET_NAME, Key=source_key)
+        _client().copy(copy_source, BUCKET_NAME, destination_key)
+        _client().delete_object(Bucket=BUCKET_NAME, Key=source_key)
         logger.info(
             "Object moved",
             extra={"extra_data": {"sourceKey": source_key, "destinationKey": destination_key}},
@@ -321,7 +335,7 @@ def get_object_bytes(object_key: str) -> bytes | None:
     """Download one object's bytes (small artifacts: canonical JSON snapshots,
     ingestion summaries). Returns None when the object doesn't exist."""
     try:
-        response = s3_client.get_object(Bucket=BUCKET_NAME, Key=object_key)
+        response = _client().get_object(Bucket=BUCKET_NAME, Key=object_key)
         return response["Body"].read()
     except ClientError as exc:
         code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
@@ -355,3 +369,4 @@ def build_object_key(org_id: str, document_id: str, version_id: str, status: str
     """Build object key with status-based folder prefix."""
     folder = get_storage_folder(status)
     return f"{folder}/{org_id}/{document_id}/{version_id}"
+
