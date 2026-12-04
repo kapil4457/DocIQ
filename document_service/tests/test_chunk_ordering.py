@@ -74,6 +74,37 @@ class TestChunkOrdering(unittest.TestCase):
         chunks = StructuralChunker().chunk_document(doc)
         self.assertFalse(any(c.chunk_type == "table" for c in chunks))
 
+    def test_short_lead_in_merges_into_table_context(self):
+        """A buffered paragraph shorter than min_chunk_chars directly before a
+        table merges into the table chunk (with the heading path) instead of
+        becoming a standalone chunk that the pipeline's noise floor would drop
+        (review finding: the Widget penalty table vanished from the index)."""
+        doc = CanonicalDocument(
+            document_id="d-2", version_id="v-1", file_name="test.md",
+            media_type="text/markdown", parser_name="docling",
+        )
+        def add(eid, etype, text=None, table=None, heading_level=None):
+            doc.elements.append(CanonicalElement(
+                element_id=eid, element_type=etype, text=text, table_data=table,
+                order=len(doc.elements),
+                metadata={"heading_level": heading_level} if heading_level else {},
+            ))
+        add("h1", ElementType.HEADING, "5. Penalties for late delivery", heading_level=2)
+        add("p1", ElementType.TEXT, "The following penalty schedule applies to late delivery of the Widget:")
+        add("t1", ElementType.TABLE, table=_table(label="pen"))
+
+        chunks = StructuralChunker(min_chunk_chars=80).chunk_document(doc)
+        table_chunks = [c for c in chunks if c.chunk_type == "table"]
+        self.assertEqual(len(table_chunks), 1)
+        text = table_chunks[0].text
+        # lead-in and heading context travel with the rows
+        self.assertIn("The following penalty schedule applies", text)
+        self.assertIn("Table: 5. Penalties for late delivery", text)
+        self.assertIn("cellpen11", text)
+        # and no doomed standalone paragraph chunk was emitted
+        self.assertFalse(any(c.chunk_type == "text" and "penalty schedule" in (c.text or "")
+                             for c in chunks))
+
     def test_multi_row_headers_are_merged(self):
         from document_service.chunking.tabular import TabularChunker
 

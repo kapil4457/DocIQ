@@ -69,7 +69,7 @@ def check_pgvector() -> tuple[bool, str | None]:
 
 @register_health_check("object-storage")
 def check_object_storage() -> tuple[bool, str | None]:
-    from utils.object_storage import s3_client, BUCKET_NAME
+    from utils.object_storage import _client, BUCKET_NAME
 
-    s3_client.head_bucket(Bucket=BUCKET_NAME)
+    _client().head_bucket(Bucket=BUCKET_NAME)
     return True, "bucket accessible"

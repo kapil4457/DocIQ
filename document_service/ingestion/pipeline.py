@@ -117,8 +117,13 @@ class IngestionPipeline:
         self.secrets_scanner = secrets_scanner or SecretsScanner()
         # Single traversal: the structural chunker owns table chunking inline
         # (delegating to the tabular chunker) so chunk order == reading order.
+        # min_chunk_chars is passed down so a short lead-in paragraph directly
+        # before a table merges into the table chunk instead of being emitted
+        # (and then dropped) as an ultra-short standalone chunk.
+        from document_service.config import get_settings
         self.structural_chunker = structural_chunker or StructuralChunker(
             tabular_chunker=tabular_chunker,
+            min_chunk_chars=max(0, int(get_settings().min_chunk_chars)),
         )
         self.tabular_chunker = self.structural_chunker.tabular
         self.embedding_manager = embedding_manager

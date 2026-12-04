@@ -1,0 +1,2 @@
+{"id": "mc-001", "suite": "mcp_tools", "mode": "live", "flow": {"input": "Use the connected integration to echo the phrase: golden retriever"}, "expected": {"expect_tools_prefix": ["mcp_"], "outcome": "answer", "answer_contains_any": ["GOLDEN RETRIEVER"]}, "requires": ["mock_mcp"]}
+{"id": "mc-002", "suite": "mcp_tools", "mode": "live", "flow": {"input": "What is the aurora notice value according to the connected integration?"}, "expected": {"expect_tools_prefix": ["mcp_"], "outcome": "answer", "answer_contains_any": ["45 days"]}, "requires": ["mock_mcp"]}

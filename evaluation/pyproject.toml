@@ -1,0 +1,21 @@
+[project]
+name = "dociq-evaluation"
+version = "0.1.0"
+description = "DocIQ end-to-end evaluation pipeline (standalone service)"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.0",
+    "pyjwt>=2.10.0",
+    "psycopg[binary]>=3.3.9",
+    "ragas>=0.2.6",
+    "datasets>=3.0.0",
+    "langsmith>=0.2.0",
+]
+
+[project.optional-dependencies]
+dev = []
+
+[tool.uv]
+package = false

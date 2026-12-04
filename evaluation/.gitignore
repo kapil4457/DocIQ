@@ -1,0 +1,14 @@
+# Evaluation harness runtime artifacts — never commit these.
+
+# Environment (contains API keys)
+.env
+.env.local
+
+# Persistent eval state (org/workspace ids, super-admin credentials)
+.eval_state.json
+
+# Generated eval reports (per-run results, HTML, baselines)
+reports/
+
+# Mock gateway script handed to the backend between runs
+../backend/.mock_gateway.json

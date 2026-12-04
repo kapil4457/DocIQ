@@ -1,0 +1,2 @@
+{"id": "sql-001", "suite": "sql_tool", "mode": "live", "flow": {"input": "What is my role in this organization?", "documents": [{"name": "AURORA-SERVICES-AGREEMENT.md", "versions": ["v2"]}]}, "expected": {"outcome": "answer", "answer_contains_any": ["super admin"]}}
+{"id": "sql-002", "suite": "sql_tool", "mode": "live", "flow": {"input": "How many documents are available in this workspace?", "documents": [{"name": "AURORA-SERVICES-AGREEMENT.md", "versions": ["v2"]}]}, "expected": {"outcome": "answer", "answer_contains_any": ["1", "one"]}}

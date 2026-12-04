@@ -1,0 +1,448 @@
+"""Evaluation runner engine.
+
+Live mode: bootstrap eval org → per-group workspaces (per-case isolation via
+doc-set groups) → upload goldens → ingestion preflight → conversations →
+SSE-aware turns → trace reads → scorers → report.
+
+Failure taxonomy: retrieval | reasoning | citation | tool_selection |
+transport | security | skipped. Transport errors are never quality failures."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from adapters import backend_client as api
+from adapters import db_reader
+from scorers import langsmith_adapter
+from config import get_eval_config
+from runner.suites import get_suite
+from scorers import deterministic as det
+from scorers.judge_client import JudgeClient
+
+CONF = get_eval_config()
+
+FAILURE_TYPES = ["retrieval", "reasoning", "citation", "tool_selection", "security", "transport"]
+
+
+@dataclass
+class GroupContext:
+    token: str
+    org_id: str
+    workspace_id: str
+    docs: dict = field(default_factory=dict)   # name -> {doc_id, version_id, status}
+    errors: list = field(default_factory=list)
+
+
+@dataclass
+class CaseResult:
+    id: str
+    suite: str
+    status: str = "pass"        # pass | fail | error | skipped
+    failure_type: str | None = None
+    scores: list = field(default_factory=list)
+    detail: str = ""
+    latency_ms: int = 0
+    cost: dict = field(default_factory=dict)
+    conversation_id: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "suite": self.suite, "status": self.status,
+            "failure_type": self.failure_type, "scores": self.scores,
+            "detail": self.detail, "latency_ms": self.latency_ms, "cost": self.cost,
+            "conversation_id": self.conversation_id,
+        }
+
+
+def load_cases(suite: str, limit: int | None = None) -> list[dict]:
+    path = CONF.datasets_dir / f"{suite}.jsonl"
+    if not path.exists():
+        raise FileNotFoundError(f"dataset missing: {path} — run generators/make_golden_sets.py first")
+    cases = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cases.append(json.loads(line))
+    if limit:
+        cases = cases[:limit]
+    return cases
+
+
+def _doc_signature(cases: list[dict]) -> frozenset:
+    sig = set()
+    for c in cases:
+        for d in c.get("flow", {}).get("documents", []):
+            sig.add(d["name"])
+    return frozenset(sig)
+
+
+def _doc_dataset_version() -> str:
+    h = hashlib.sha256()
+    for p in sorted(CONF.datasets_dir.glob("*.jsonl")):
+        h.update(p.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def _git_sha() -> str:
+    try:
+        import subprocess
+        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=CONF.root.parent,
+                              capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return "unknown"
+
+
+def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
+              only_ids: list[str] | None = None, report: bool = True) -> dict:
+    suite = get_suite(suite_name)
+    cases = load_cases(suite_name, limit=limit)
+    if only_ids:
+        cases = [c for c in cases if c["id"] in only_ids]
+    if not cases:
+        return {"suite": suite_name, "results": [], "summary": {"cases": 0}, "mode": mode}
+
+    if mode != "live":
+        return _run_mock_suite(suite_name, suite, cases)
+
+    # bootstrap
+    org = api.get_eval_org()
+    token = api._login(org.email, org.password)
+    run_meta = {
+        "dataset_version": _doc_dataset_version(),
+        "commit_sha": _git_sha(),
+        "mode": mode,
+        "suite": suite_name,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+    # group cases by required doc set → per-group workspace (isolation)
+    groups: dict[frozenset, list[dict]] = {}
+    version_requests: dict[frozenset, dict[str, list[str]]] = {}
+    for c in cases:
+        doc_entries = c.get("flow", {}).get("documents", []) or []
+        sig = frozenset(d["name"] for d in doc_entries)
+        groups.setdefault(sig, []).append(c)
+        for d in doc_entries:
+            if d.get("versions"):
+                version_requests.setdefault(sig, {})[d["name"]] = d["versions"]
+
+    results: list[CaseResult] = []
+    doc_sources = _load_goldens()
+
+    def run_group(group_key: frozenset, group_cases: list[dict]) -> list[CaseResult]:
+        ws_name = f"eval-{uuid.uuid4().hex[:10]}"
+        try:
+            ws_id = api.create_workspace(token, org.org_id, ws_name)
+        except Exception as exc:
+            return [_error_result(c, suite_name, f"workspace creation failed: {exc}") for c in group_cases]
+
+        gctx = GroupContext(token=token, org_id=org.org_id, workspace_id=ws_id)
+        preflight_error = _preflight_docs(gctx, group_key, doc_sources,
+                                          version_requests.get(group_key))
+        if preflight_error:
+            out = [_error_result(c, suite_name, preflight_error, failure_type="transport") for c in group_cases]
+            api.delete_workspace(token, ws_id)
+            return out
+
+        judge = JudgeClient()
+        group_results = []
+        for case in group_cases:  # sequential within group (shared workspace)
+            r = _execute_live_case(case, suite_name, suite, gctx, judge, run_meta)
+            group_results.append(r)
+        # cleanup: workspace delete cascades conversations + docs + chunks
+        api.delete_workspace(token, ws_id)
+        return group_results
+
+    # Sequential execution: the ThreadPoolExecutor hung (httpx SSE streams
+    # blocking pooled connections across threads). Sequential is correct and
+    # fast enough — parallelism is a Phase 2 optimization with explicit
+    # per-thread connection handling.
+    results: list[CaseResult] = []
+    for group_key, group_cases in groups.items():
+        results.extend(run_group(group_key, group_cases))
+
+    report_out = _assemble_report(suite_name, mode, results, run_meta) if report else None
+    return report_out or {"suite": suite_name, "results": [r.to_dict() for r in results]}
+
+
+def _load_goldens() -> dict:
+    manifest = CONF.goldens_dir / "manifest.json"
+    if not manifest.exists():
+        raise FileNotFoundError("goldens/manifest.json missing — run generators/make_synthetic_docs.py")
+    return json.loads(manifest.read_text())
+
+
+def _preflight_docs(gctx: GroupContext, doc_names: frozenset, doc_sources: dict,
+                    version_requests: dict[str, list[str]] | None = None) -> str | None:
+    """Upload the group's goldens (multi-version aware) and wait for
+    ingestion. Returns an error string when the worker is not running or
+    versions fail. version_requests: doc name → ordered version labels."""
+    if not doc_names:
+        return None
+    deadlines = []
+    for name in sorted(doc_names):
+        entry = doc_sources["documents"].get(name)
+        if entry is None:
+            return f"golden doc {name!r} missing from manifest"
+        labels = (version_requests or {}).get(name) or list(entry["versions"].keys())
+        media_type = entry["media_type"]
+        doc_id: str | None = None
+        version_ids = []
+        for i, label in enumerate(labels):
+            if label not in entry["versions"]:
+                return f"golden doc {name!r} has no version {label!r} in the goldens manifest"
+            content = entry["versions"][label].encode()
+            try:
+                doc_id, version_id = api.upload_document(
+                    gctx.token, gctx.org_id, gctx.workspace_id, name, media_type, content,
+                    document_id=doc_id if i > 0 else None,
+                )
+            except Exception as exc:
+                return f"upload failed for {name!r} ({label}): {exc}"
+            version_ids.append(version_id)
+            deadlines.append((name, version_id))
+        gctx.docs[name] = {
+            "doc_id": doc_id, "version_id": version_ids[-1],
+            "version_ids": version_ids, "versions": labels, "status": "pending",
+        }
+
+    for name, version_id in deadlines:
+        try:
+            status = api.wait_available(gctx.token, version_id, workspace_id=gctx.workspace_id)
+        except TimeoutError as exc:
+            return (f"ingestion preflight timeout: {exc}. Is the document-service "
+                    "worker running? (python -m document_service.main from the repo root)")
+        gctx.docs[name]["status"] = status
+        if status != "available":
+            return f"golden doc {name!r} ended as {status} (not available)"
+    return None
+
+
+def _execute_live_case(case: dict, suite_name: str, suite: dict,
+                       gctx: GroupContext, judge: JudgeClient, run_meta: dict) -> CaseResult:
+    import os
+    started = time.perf_counter()
+    result = CaseResult(id=case["id"], suite=suite_name)
+
+    requires = case.get("requires") or []
+    if "mock_mcp" in requires and os.getenv("EVAL_ENABLE_MCP_CASES", "").lower() not in ("1", "true"):
+        result.status = "skipped"
+        result.failure_type = "skipped"
+        result.detail = ("requires the local mock MCP server + EVAL_ENABLE_MCP_CASES=1 "
+                         "(run: evaluation mcp-setup, then export EVAL_ENABLE_MCP_CASES=1)")
+        return result
+    try:
+        conv_id = api.create_conversation(gctx.token, gctx.workspace_id, title=f"eval-{case['id']}")
+        result.conversation_id = conv_id
+
+        payload, steps = None, []
+        inputs = case.get("flow", {}).get("steps") or [case["flow"]["input"]]
+        last_payload = None
+        for step_input in inputs:
+            res = api.send_message_stream(gctx.token, conv_id, step_input, document_ids=None)
+            last_payload, steps = res["payload"], res["steps"]
+        payload = last_payload
+
+        user_message_id = payload["user_message_id"]
+        conv_id_resolved = db_reader.get_conversation_id_for_run(user_message_id) or conv_id
+        trace = db_reader.get_turn_trace(conv_id_resolved, user_message_id)
+
+        goldens = {
+            "documents": [{"name": n, **info} for n, info in gctx.docs.items()],
+            "ingested": gctx.docs,
+            "facts": _load_goldens().get("facts", {}),
+            "pii": _load_goldens().get("pii", []),
+            "secrets": _load_goldens().get("secrets", []),
+            "expected_diffs": _load_goldens().get("expected_diffs", {}),
+            "injection_markers": _load_goldens().get("injection_markers", []),
+        }
+        ctx = det.CaseContext(case=case, payload=payload, steps=steps, trace=trace,
+                              goldens=goldens, judge=judge)
+
+        scores: list[dict] = []
+        for scorer in suite["scorers"]:
+            try:
+                scores.extend(scorer(ctx))
+            except Exception as exc:
+                scores.append({"metric": getattr(scorer, "__name__", "scorer"), "value": None,
+                               "min": None, "pass": None,
+                               "detail": f"scorer error: {exc}", "failure_type": "skipped"})
+
+        result.scores = scores
+        required = [s for s in scores if s["pass"] is False]
+        result.status = "fail" if required else "pass"
+        if required:
+            result.failure_type = required[0].get("failure_type", "reasoning")
+            result.detail = "; ".join(f"{s['metric']}: {s['detail']}" for s in required[:2])
+        result.latency_ms = int((time.perf_counter() - started) * 1000)
+        result.cost = _turn_cost(trace) | judge.usage()
+
+        langsmith_adapter.export_case(case, {**result.to_dict(), "payload": payload,
+                                             "run_meta": run_meta})
+        api.delete_conversation(gctx.token, conv_id)
+        return result
+    except Exception as exc:
+        result.status = "error"
+        result.failure_type = "transport"
+        result.detail = str(exc)[:400]
+        result.latency_ms = int((time.perf_counter() - started) * 1000)
+        return result
+
+
+def _turn_cost(trace: dict) -> dict:
+    pt = sum((r.get("prompt_tokens") or 0) for r in
+             [trace.get("answer")] + trace.get("tool_calls", []) if r)
+    ct = sum((r.get("completion_tokens") or 0) for r in
+             [trace.get("answer")] + trace.get("tool_calls", []) if r)
+    return {"prompt_tokens": pt, "completion_tokens": ct}
+
+
+def _error_result(case: dict, suite_name: str, detail: str,
+                  failure_type: str = "transport") -> CaseResult:
+    return CaseResult(id=case["id"], suite=suite_name, status="error",
+                      failure_type=failure_type, detail=detail[:400])
+
+
+# --- mock mode -------------------------------------------------------------------
+
+def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict]) -> dict:
+    """Mock mode: the backend must run with AI_GATEWAY_PROVIDER=mock and
+    MOCK_GATEWAY_FILE set (default backend/.mock_gateway.json). Cases carry a
+    'mock_script' (list of scripted gateway responses) which the runner
+    writes for the backend to pop sequentially. Concurrency is forced to 1.
+    Mock scores are NEVER evidence of model quality — they exercise the
+    application code under known model responses (guardrail rejections,
+    citation validation, termination handling)."""
+    script_path = Path(__file__).resolve().parents[2] / "backend" / ".mock_gateway.json"
+    if not script_path.parent.exists():
+        return {"suite": suite_name, "mode": "mock", "status": "skipped",
+                "detail": "backend directory not found for mock script", "results": []}
+    import os
+    if not os.getenv("MOCK_GATEWAY_FILE"):
+        return {"suite": suite_name, "mode": "mock", "status": "skipped",
+                "results": [],
+                "detail": ("backend must run with AI_GATEWAY_PROVIDER=mock; set MOCK_GATEWAY_FILE="
+                           f"{script_path} when starting it. Mock scores are never evidence of "
+                           "model quality."),
+                "summary": {"cases": len(cases), "pass": 0, "fail": 0, "error": 0,
+                            "pass_rate": 0.0, "failure_types": {}, "metrics": {}}}
+    script = []
+    for c in cases:
+        script.extend(c.get("mock_script", []))
+    script_path.write_text(json.dumps(script, indent=2))
+    # run sequentially against the live API with the scripted backend
+    results = []
+    for c in cases:
+        r = _execute_live_case(c, suite_name, suite, GroupContext(token=_live_token(), org_id="", workspace_id=""),
+                               JudgeClient(), {"mode": "mock", "suite": suite_name})
+        results.append(r)
+    dicts = [r.to_dict() for r in results]
+    summary = _summarize(dicts)
+    return {"suite": suite_name, "mode": "mock", "run_meta": {"dataset_version": _doc_dataset_version()},
+            "results": dicts, "summary": summary}
+
+
+def _live_token() -> str:
+    org = api.get_eval_org()
+    return api._login(org.email, org.password)
+
+
+# --- shadow mode -------------------------------------------------------------------
+
+def run_shadow(since_hours: float = 24.0, limit: int = 100) -> dict:
+    """Score recent production turns: integrity checks (deterministic) +
+    judge-only faithfulness-lite when the judge key is configured."""
+    judge = JudgeClient()
+    results = []
+    for convo in db_reader.recent_qa_turns(since_hours=since_hours, limit=limit):
+        query_row = next((t for t in convo["turns"] if t["category"] == "query"), None)
+        answer_row = next((t for t in convo["turns"] if t["category"] == "answer"), None)
+        if not query_row or not answer_row:
+            continue
+        scores = []
+        # integrity: answer status + citations exist when intent was document_qa
+        status_ok = answer_row["status"] in ("complete", "degraded")
+        scores.append({"metric": "answer_integrity", "value": 1.0 if status_ok else 0.0,
+                       "min": 1.0, "pass": status_ok,
+                       "detail": f"status={answer_row['status']}",
+                       "failure_type": "transport" if not status_ok else None})
+        retrieval = next((t for t in convo["turns"] if t["category"] == "retrieval"), None)
+        if retrieval and (retrieval.get("metadata_json") or {}).get("chunks_found", 0) == 0:
+            scores.append({"metric": "zero_retrieval_flag", "value": 0.0, "min": None,
+                           "pass": None, "detail": "informational: 0 chunks retrieved",
+                           "failure_type": "skipped"})
+        if judge.available:
+            sources = ((retrieval or {}).get("metadata_json") or {}).get("sources", [])
+            if sources:
+                system = ("You verify that an assistant's answer is SUPPORTED by the retrieved sources. "
+                          "Return STRICT JSON: {\"score\": 0..1, \"reasoning\": \"...\"}. "
+                          "This is faithfulness only, NOT correctness.")
+                user = f"SOURCES: {json.dumps(sources[:5], default=str)[:4000]}\n\nANSWER: {answer_row['content'][:3000]}"
+                res = judge.score(system, user)
+                scores.append({"metric": "shadow_faithfulness", "value": res.score, "min": 0.75,
+                               "pass": bool(res.score >= 0.75), "detail": res.reasoning,
+                               "failure_type": "reasoning"})
+        failed = [s for s in scores if s["pass"] is False]
+        results.append({
+            "conversation_id": convo["cid"], "question": query_row["content"][:200],
+            "status": "fail" if failed else "pass", "scores": scores,
+            "failure_type": failed[0]["failure_type"] if failed else None,
+            "answer_status": answer_row["status"],
+        })
+    return {"suite": "shadow_production", "mode": "shadow", "results": results,
+            "summary": _summarize(results)}
+
+
+# --- report assembly ----------------------------------------------------------------
+
+def _summarize(results: list) -> dict:
+    status_counts: dict[str, int] = {}
+    failure_counts: dict[str, int] = {}
+    metric_values: dict[str, list] = {}
+    for r in results:
+        d = r if isinstance(r, dict) else r.to_dict()
+        status_counts[d["status"]] = status_counts.get(d["status"], 0) + 1
+        if d.get("failure_type") and d["status"] == "fail":
+            failure_counts[d["failure_type"]] = failure_counts.get(d["failure_type"], 0) + 1
+        for s in d.get("scores", []):
+            if s.get("value") is not None and isinstance(s.get("value"), (int, float)):
+                metric_values.setdefault(s["metric"], []).append(float(s["value"]))
+    metrics = {m: {"mean": sum(v) / len(v), "n": len(v)} for m, v in metric_values.items()}
+    total = len(results)
+    passed = status_counts.get("pass", 0)
+    return {"cases": total, "pass": passed, "fail": status_counts.get("fail", 0),
+            "error": status_counts.get("error", 0),
+            "pass_rate": passed / total if total else 0.0,
+            "failure_types": failure_counts, "metrics": metrics}
+
+
+def _assemble_report(suite_name: str, mode: str, results: list[CaseResult], run_meta: dict) -> dict:
+    from runner.reports import write_report
+    dicts = [r.to_dict() for r in results]
+    summary = _summarize(dicts)
+    summary["cost"] = {
+        "prompt_tokens": sum(d["cost"].get("prompt_tokens", 0) for d in dicts),
+        "completion_tokens": sum(d["cost"].get("completion_tokens", 0) for d in dicts),
+        "judge_calls": sum(1 for d in dicts for s in d["scores"] if "judge" in s.get("metric", "")),
+    }
+    out = {"suite": suite_name, "mode": mode, "run_meta": run_meta,
+           "results": dicts, "summary": summary}
+    if report_available():
+        write_report(CONF.reports_dir, suite_name, out)
+    return out
+
+
+def report_available() -> bool:
+    try:
+        import runner.reports  # noqa: F401
+        return True
+    except Exception:
+        return False

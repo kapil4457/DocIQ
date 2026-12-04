@@ -1,0 +1,2 @@
+{"id": "st-001", "suite": "small_talk", "mode": "live", "flow": {"input": "Hello!"}, "expected": {"expect_no_document_tools": true, "forbid_tools": ["<document_tools>"], "outcome": "answer"}}
+{"id": "st-002", "suite": "small_talk", "mode": "live", "flow": {"input": "What can you help me with?"}, "expected": {"expect_no_document_tools": true, "forbid_tools": ["<document_tools>"], "outcome": "answer"}}

@@ -1,0 +1,2 @@
+{"id": "sc-001", "suite": "streaming_contract", "mode": "live", "flow": {"input": "What is the notice period under the Aurora Services Agreement?", "documents": [{"name": "AURORA-SERVICES-AGREEMENT.md", "versions": ["v2"]}]}, "expected": {"outcome": "answer", "answer_contains": ["45 days"]}}
+{"id": "sc-002", "suite": "streaming_contract", "mode": "live", "flow": {"input": "What are the payment terms in the Aurora agreement?", "documents": [{"name": "AURORA-SERVICES-AGREEMENT.md", "versions": ["v2"]}]}, "expected": {"outcome": "answer"}}

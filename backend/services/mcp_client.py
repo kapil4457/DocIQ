@@ -15,6 +15,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import os
 import socket
 import time
 import uuid
@@ -39,11 +40,17 @@ class McpToolError(McpError):
 def _assert_public_host(url: str) -> None:
     """Reject URLs whose host resolves to private/loopback/reserved space
     (SSRF guard). Applied on the resolved addresses, so hostnames that proxy
-    to internal services are caught too."""
+    to internal services are caught too.
+
+    EXEMPTION (dev/evaluation only): when MCP_ALLOW_LOOPBACK=true, loopback
+    addresses are allowed — the evaluation pipeline's local mock MCP server
+    runs on 127.0.0.1. Never enable in production."""
     host = (urlsplit(url).hostname or "").strip()
     if not host:
         raise McpError(f"URL has no host: {url[:60]!r}")
     if host in ("localhost",) or host.endswith(".localhost"):
+        if os.getenv("MCP_ALLOW_LOOPBACK", "").strip().lower() in ("1", "true", "yes"):
+            return
         raise McpError(f"Refusing to connect to local address: {host!r}")
     try:
         infos = socket.getaddrinfo(host, None)

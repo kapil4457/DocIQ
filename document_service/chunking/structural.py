@@ -16,9 +16,15 @@ class StructuralChunker(BaseChunker):
         max_chars: int = 3500,
         overlap_chars: int = 250,
         tabular_chunker: TabularChunker | None = None,
+        min_chunk_chars: int = 0,
     ) -> None:
         self.max_tokens = max_tokens
         self.max_chars = max_chars
+        # Pipeline noise floor (MIN_CHUNK_CHARS). When > 0, a buffered text run
+        # shorter than this immediately before a TABLE is merged into the table
+        # chunk's context instead of being emitted as a doomed standalone chunk
+        # (it would be dropped by the pipeline's min-chunk filter anyway).
+        self.min_chunk_chars = min_chunk_chars
         self.fallback = FallbackChunker(max_chars=max_chars, overlap_chars=overlap_chars)
         # Tables are chunked INLINE at their document position by a single
         # traversal, so chunk order always matches reading order (a document
@@ -107,7 +113,23 @@ class StructuralChunker(BaseChunker):
                 continue
 
             if element.element_type == ElementType.TABLE:
-                flush()
+                # Merge a short buffered lead-in (e.g. "The following penalty
+                # schedule applies to late delivery of the Widget:") into the
+                # table context instead of flushing it as its own chunk —
+                # standalone it sits below the min-chunk noise floor and would
+                # be dropped, orphaning the table from its caption.
+                pending_text = "\n\n".join(part for part in buffer if part).strip()
+                merge_pending = (
+                    self.min_chunk_chars > 0
+                    and 0 < len(pending_text) < self.min_chunk_chars
+                )
+                if merge_pending:
+                    buffer = []
+                    current_elements = []
+                    current_pages = set()
+                    current_extractions = []
+                else:
+                    flush()
                 # Tables are chunked inline here by TabularChunker, so the
                 # emitted chunk order mirrors the document order.
                 if element.table_data:
@@ -117,6 +139,8 @@ class StructuralChunker(BaseChunker):
                         "element_id": element.element_id,
                         "source_pages": sorted(element.page_numbers),
                         "table_label": element.label,
+                        "heading_path": current_heading_path(),
+                        "table_context": pending_text if merge_pending else "",
                         # CSV-fallback tables carry their own engine; Docling
                         # tables default to docling's parser.
                         "extraction": element.metadata.get("extraction") or {"engine": "docling"},

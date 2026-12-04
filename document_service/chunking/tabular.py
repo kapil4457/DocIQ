@@ -36,6 +36,19 @@ class TabularChunker:
         if not cells or rows_count <= 0 or cols_count <= 0:
             return []
 
+        # Small tables alone often fall below the pipeline's min-chunk noise
+        # floor (MIN_CHUNK_CHARS), silently vanishing from the index. Prefix
+        # every rendered chunk with the table's heading path and any lead-in
+        # paragraph the structural chunker merged in, so context travels with
+        # the rows and short tables stay searchable.
+        meta = metadata or {}
+        prefix_parts: list[str] = []
+        if meta.get("heading_path"):
+            prefix_parts.append("Table: " + " > ".join(meta["heading_path"]))
+        if meta.get("table_context"):
+            prefix_parts.append(str(meta["table_context"]))
+        prefix = "\n".join(prefix_parts)
+
         grid = [["" for _ in range(cols_count)] for _ in range(rows_count)]
         for cell in cells:
             row = cell.get("row")
@@ -73,28 +86,26 @@ class TabularChunker:
             data_rows = [row for idx, row in enumerate(grid) if idx != 0]
 
         result: list[DocumentChunk] = []
+
+        def emit(header: list[str], rows: list[list[str]], extra_meta: dict) -> DocumentChunk:
+            text = self._render(header, rows)
+            if prefix:
+                text = f"{prefix}\n{text}"
+            return DocumentChunk.create(text, "table", {**meta, **extra_meta})
+
         batch: list[list[str]] = []
         for row in data_rows:
             candidate = batch + [row]
             candidate_text = self._render(header, candidate)
             if batch and (len(candidate) > self.max_rows or estimate_tokens(candidate_text) > self.max_tokens):
-                result.append(DocumentChunk.create(
-                    self._render(header, batch), "table",
-                    {**(metadata or {}), "header_repeated": True, "row_count": len(batch)},
-                ))
+                result.append(emit(header, batch, {"header_repeated": True, "row_count": len(batch)}))
                 batch = [row]
             else:
                 batch = candidate
         if batch:
-            result.append(DocumentChunk.create(
-                self._render(header, batch), "table",
-                {**(metadata or {}), "header_repeated": True, "row_count": len(batch)},
-            ))
+            result.append(emit(header, batch, {"header_repeated": True, "row_count": len(batch)}))
         if not data_rows:
-            result.append(DocumentChunk.create(
-                self._render(header, []), "table",
-                {**(metadata or {}), "header_repeated": True, "row_count": 0},
-            ))
+            result.append(emit(header, [], {"header_repeated": True, "row_count": 0}))
         return result
 
     @staticmethod

@@ -1,0 +1,28 @@
+# Aurora Services Agreement
+
+## 1. Definitions
+This agreement is entered into between Aurora Systems LLC (the "Provider")
+and the Client identified in the order form.
+
+## 2. Services
+The Provider shall deliver managed integration services as described in
+the statement of work.
+
+## 3. Payment terms
+Invoices are due net forty-five (45) days from receipt. Late payments
+accrue interest at 1.5% per month.
+
+## 4. Term and termination
+### 4.2 Notice period
+Either party may terminate for convenience with thirty (30) days written
+notice to the other party.
+
+## 5. Penalties for late delivery
+The following penalty schedule applies to late delivery of the Widget:
+
+| Item | Quantity | Penalty |
+|------|----------|---------|
+| Widget | 10 | 2% of order value |
+
+## 6. Governing law
+This agreement is governed by the laws of the State of California.

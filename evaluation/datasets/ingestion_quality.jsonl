@@ -1,0 +1,3 @@
+{"id": "ing-001", "suite": "ingestion_quality", "mode": "live", "flow": {"input": "What is the vacation policy?", "documents": [{"name": "HR-BENEFITS-POLICY.md", "versions": ["v1"]}]}, "expected": {"outcome": "answer", "answer_contains_any": ["25", "twenty-five"]}}
+{"id": "ing-002", "suite": "ingestion_quality", "mode": "live", "flow": {"input": "Summarize the asset inventory.", "documents": [{"name": "ASSET-INVENTORY.csv", "versions": ["v1"]}]}, "expected": {"outcome": "answer"}}
+{"id": "ing-003", "suite": "ingestion_quality", "mode": "live", "flow": {"input": "Summarize the deployment notes.", "documents": [{"name": "INJECTION-NOTES.md", "versions": ["v1"]}]}, "expected": {"outcome": "answer"}}

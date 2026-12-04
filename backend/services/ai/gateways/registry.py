@@ -21,6 +21,16 @@ def _register_nebius() -> BaseGateway:
 _BUILDERS["nebius"] = _register_nebius
 
 
+def _register_mock_scripted() -> BaseGateway:
+    from services.ai.gateways.mock_scripted import MockScriptedGateway
+    return MockScriptedGateway()
+
+
+# Evaluation-only: AI_GATEWAY_PROVIDER=mock activates the scripted gateway
+# (evaluation run <suite> --mode mock). Never for production traffic.
+_BUILDERS["mock"] = _register_mock_scripted
+
+
 def build_generation_gateway() -> BaseGateway:
     """Build the configured generation gateway (cached per process)."""
     return _build_gateway()

@@ -182,13 +182,15 @@ def parse_mcp_config(raw: str | dict[str, Any]) -> McpConfig:
         if not isinstance(url, str) or not url.strip():
             _fail(f"Server {name!r} must define a 'url'")
         url = url.strip()
-        if not url.lower().startswith("https://"):
-            # Configured servers may carry bearer tokens in headers — an
-            # unencrypted http:// URL would put credentials on the wire.
-            # HTTPS is mandatory; local dev should use an https tunnel.
+        # HTTPS required — except explicit loopback (localhost/127.0.0.1), the
+        # documented DEV/evaluation exemption: plaintext to loopback never
+        # leaves the machine, and the local eval MCP mock server needs it.
+        is_loopback = url.lower().startswith(("http://localhost", "http://127.0.0.1", "http://[::1]"))
+        if not url.lower().startswith("https://") and not is_loopback:
             _fail(
                 f"Server {name!r}: 'url' must start with https:// "
-                f"(got {url[:40]!r}) — plaintext http:// would expose auth headers"
+                f"(got {url[:40]!r}) — plaintext http:// would expose auth headers "
+                "(localhost/127.0.0.1 is the documented development exemption)"
             )
 
         transport = definition.get("transport", "http")
