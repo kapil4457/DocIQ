@@ -10,8 +10,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services.ai.config import AIConfig
 from services.ai.rag.agent import AgenticRagService
 from services.ai.tokens import PromptBudget
-from tests.test_rag_guardrails import _result, _tool_call, _chunk
-from tests.test_mcp_gateway import _FakeRecordingGateway, _RecordingRetrieval
+
+# Shared fixtures: robust to both discovery modes (package vs top-level).
+try:
+    from tests.test_rag_guardrails import _result, _tool_call, _chunk
+    from tests.test_mcp_gateway import _FakeRecordingGateway, _RecordingRetrieval
+except ImportError:  # top-level discovery
+    from test_rag_guardrails import _result, _tool_call, _chunk  # type: ignore
+    from test_mcp_gateway import _FakeRecordingGateway, _RecordingRetrieval  # type: ignore
 
 
 class _FakeSession:

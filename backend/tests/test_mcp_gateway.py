@@ -14,15 +14,29 @@ from services.ai.rag.agent import AgenticRagService
 from services.ai.tokens import PromptBudget
 from services.mcp_gateway import McpToolBridge, _openai_tool_name, build_mcp_bridge
 from services.mcp_client import McpError, McpToolError
-from tests.test_rag_guardrails import (
-    NOT_FOUND_ANSWER,
-    _agent,
-    _chunk,
-    _result,
-    _run,
-    _tool_call,
-)
-from tests.test_mcp_config import GOOD as _GOOD_CONFIG  # noqa: F401  (fixture reuse)
+
+# Shared fixtures: import robust to BOTH discovery modes (package `tests.*`
+# when backend/tests has __init__.py; top-level modules otherwise).
+try:
+    from tests.test_rag_guardrails import (
+        NOT_FOUND_ANSWER,
+        _agent,
+        _chunk,
+        _result,
+        _run,
+        _tool_call,
+    )
+    from tests.test_mcp_config import GOOD as _GOOD_CONFIG  # noqa: F401
+except ImportError:  # top-level discovery (no tests package on sys.path)
+    from test_rag_guardrails import (  # type: ignore
+        NOT_FOUND_ANSWER,
+        _agent,
+        _chunk,
+        _result,
+        _run,
+        _tool_call,
+    )
+    from test_mcp_config import GOOD as _GOOD_CONFIG  # type: ignore  # noqa: F401
 
 
 def _bridge(entries=None, failures=None):
