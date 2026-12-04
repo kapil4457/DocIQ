@@ -60,8 +60,8 @@ class TestMcpConfigValidation(unittest.TestCase):
     def test_missing_url_rejected(self):
         self.assertIn("must define a 'url'", _reject({"mcpServers": {"x": {"transport": "http"}}}))
 
-    def test_non_http_scheme_rejected(self):
-        self.assertIn("http:// or https://", _reject({"mcpServers": {"x": {"url": "ftp://x"}}}))
+    def test_non_https_rejected(self):
+        self.assertIn("must start with https://", _reject({"mcpServers": {"x": {"url": "http://x.example.com"}}}))
 
     def test_bad_transport_rejected(self):
         self.assertIn("transport", _reject({"mcpServers": {"x": {"url": "https://x", "transport": "websocket"}}}))
@@ -99,7 +99,7 @@ class TestMcpConfigValidation(unittest.TestCase):
 
         class BrokenUser:
             id = "u-test"
-            mcp_config = {"mcpServers": {"x": {"url": "ftp://bad"}}}
+            mcp_config = {"mcpServers": {"x": {"url": "https://bad.example.com", "transport": "websocket"}}}
             mcp_enabled = True
         self.assertIsNone(get_active_mcp_config(BrokenUser()))
 

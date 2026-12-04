@@ -65,6 +65,26 @@ class TestSelectInto(unittest.TestCase):
         ok = validate_sql("SELECT name, role FROM scoped_users")
         self.assertIn("LIMIT 50", ok)
 
+    def test_side_effecting_functions_rejected(self):
+        # A SELECT can call functions with side effects — the validator must
+        # allowlist safe scalar/aggregate functions only (review fix B).
+        for sql in [
+            "SELECT dblink('dbname=x') FROM scoped_users",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT pg_sleep(100) FROM scoped_users",
+            "SELECT pg_terminate_backend(1) FROM scoped_users",
+        ]:
+            with self.assertRaises(SqlToolError) as ctx:
+                validate_sql(sql)
+            self.assertIn("not allowed", str(ctx.exception))
+
+    def test_safe_functions_still_allowed(self):
+        ok = validate_sql(
+            "SELECT count(*), coalesce(max(created_at), now()), "
+            "date_trunc('day', created_at), upper(name) FROM scoped_documents"
+        )
+        self.assertIn("LIMIT 50", ok)
+
 
 if __name__ == "__main__":
     unittest.main()

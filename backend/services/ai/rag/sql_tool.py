@@ -57,6 +57,48 @@ _MAX_CELL_CHARS = 200
 _MAX_RESULT_CHARS = 12000
 _STATEMENT_TIMEOUT_MS = 5000
 
+# Function allowlist: a SELECT can call side-effecting functions
+# (dblink, pg_* file/lo access, user-defined handlers) — the validator must
+# only permit known-safe scalar/aggregation/set functions. Missing functions
+# produce an actionable error naming the safe set.
+_SAFE_FUNCTIONS = frozenset({
+    # aggregate
+    "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or",
+    # conditional / null handling
+    "coalesce", "nullif", "greatest", "least", "case",
+    # math
+    "abs", "ceil", "ceiling", "floor", "round", "sqrt", "power", "mod",
+    # string
+    "lower", "upper", "length", "char_length", "concat", "substring", "trim",
+    "replace", "left", "right", "position", "split_part", "initcap", "btrim",
+    # date/time — includes sqlglot's normalized names (date_trunc parses as
+    # timestamp_trunc, etc.)
+    "now", "current_timestamp", "current_date", "date_trunc", "timestamp_trunc",
+    "date_part", "extract", "age", "to_char", "to_date", "to_timestamp", "datediff",
+    # type cast / misc
+    "cast", "try_cast", "interval",
+})
+
+
+def _check_functions(tree) -> None:
+    for node in tree.walk():
+        if isinstance(node, exp.Anonymous):
+            name = (node.name or "").lower()
+            if name and name not in _SAFE_FUNCTIONS:
+                raise SqlToolError(
+                    f"Function {name!r} is not allowed. Only safe scalar/aggregate "
+                    "functions are permitted."
+                )
+        # Known sqlglot Func subclasses carry their sql_name — check those too
+        # so obscure dialect-specific functions are caught by allowlist.
+        if isinstance(node, exp.Func) and not isinstance(node, (exp.Cast, exp.Anonymous)):
+            name = (node.sql_name() or "").lower()
+            if name and name not in _SAFE_FUNCTIONS and name not in _SAFE_FUNCTIONS:
+                raise SqlToolError(
+                    f"Function {name!r} is not allowed. Only safe scalar/aggregate "
+                    "functions are permitted."
+                )
+
 
 class SqlToolError(ValueError):
     """Raised for SQL that violates the tool's safety contract."""
@@ -77,6 +119,7 @@ def validate_sql(raw_sql: str) -> str:
 
     tree = statements[0]
     alias_to_view: dict[str, str] = {}
+    _check_functions(tree)
     for node in tree.walk():
         if isinstance(node, _BLOCKED_STATEMENT_TYPES):
             raise SqlToolError(

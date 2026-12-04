@@ -25,7 +25,11 @@ from database.models.document_version import (  # noqa: E402
     DocumentVersion, DocumentVersionStatus, MediaType,
 )
 from services.version_diff.service import resolve_document, list_versions  # noqa: E402
-from utils.exception_handler import NotFoundError  # noqa: E402
+from services.review_action_service import (  # noqa: E402
+    list_review_actions_handler,
+    update_review_action_handler,
+)
+from utils.exception_handler import NotFoundError, ForbiddenError  # noqa: E402
 
 init_db()
 
@@ -131,6 +135,57 @@ class WorkspaceIsolationIntegration(unittest.TestCase):
         doc = resolve_document(self.db, self.org_a, "global-doc.txt",
                                workspace_id=None, document_ids=[self.doc_global])
         self.assertEqual(doc.id, self.doc_global)
+
+    def _mk_review_action(self, doc_id):
+        from database.models.review_action import DocumentReviewAction
+        rid = uuid.uuid4()
+        self.db.add(DocumentReviewAction(
+            id=rid, document_id=doc_id, version_id=self.ver_a,
+            organization_id=self.org_a, action_type="vision_review",
+            reason="test finding", status="pending",
+        ))
+        self.db.commit()
+        return rid
+
+    def _mk_member(self, org_id, ws_id, role="participant"):
+        uid = _mk_user(self.db, org_id, role=role)
+        from database.models.workspace import WorkspaceMember
+        self.db.add(WorkspaceMember(workspaceId=ws_id, userId=uid,
+                                    createdBy=uid, modifiedBy=uid))
+        self.db.commit()
+        return uid
+
+    def _fake_user(self, uid, role, org_id):
+        return type("U", (), {"id": uid, "role": role, "organizationId": org_id})()
+
+    def test_review_actions_workspace_isolation(self):
+        rid = self._mk_review_action(self.doc_a)  # doc lives in ws A
+
+        # A PARTICIPANT WHO IS A MEMBER of ws A can list.
+        member = self._mk_member(self.org_a, self.ws_a)
+        res = list_review_actions_handler(
+            self.db, self.doc_a, self._fake_user(member, "participant", self.org_a))
+        self.assertEqual(res["pending_count"], 1)
+
+        # A participant in ANOTHER workspace (same org) is blocked — the exact
+        # leak the review flagged (findings by document id).
+        outsider = _mk_user(self.db, self.org_a)
+        self.db.commit()
+        with self.assertRaises(ForbiddenError):
+            list_review_actions_handler(
+                self.db, self.doc_a, self._fake_user(outsider, "participant", self.org_a))
+
+        # Org admins always have full org access.
+        admin = self._mk_member(self.org_a, self.ws_a, role="org_admin")
+        res = list_review_actions_handler(
+            self.db, self.doc_a, self._fake_user(admin, "org_admin", self.org_a))
+        self.assertEqual(res["pending_count"], 1)
+
+        # Resolve is admin-only even for members.
+        with self.assertRaises(ForbiddenError):
+            update_review_action_handler(
+                self.db, self.doc_a, rid,
+                self._fake_user(member, "participant", self.org_a), "resolved")
 
 
 if __name__ == "__main__":

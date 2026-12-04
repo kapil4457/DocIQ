@@ -4,28 +4,45 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
+from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
 from database.models.document import Document
 from database.models.review_action import DocumentReviewAction, ReviewActionStatus
 from database.models.user import UserRole
+from database.models.workspace import WorkspaceMember
 from utils.exception_handler import NotFoundError, ForbiddenError, BadRequestError
 
 logger = logging.getLogger("app.services.review_action")
 
+_ADMIN_ROLES = (UserRole.ORG_ADMIN, UserRole.ORG_SUPER_ADMIN, UserRole.SUPER_ADMIN)
 
-def _assert_org_member(db: Session, document_id: uuid.UUID, user) -> Document:
+
+def _assert_can_view(db: Session, document_id: uuid.UUID, user) -> Document:
+    """Workspace visibility, consistent with RAG/comparison/document lists
+    (review fix C): organization always; a workspace-scoped document is
+    visible to org admins and to workspace MEMBERS — an ordinary member of
+    another workspace cannot pull its review findings by id."""
     document = db.get(Document, document_id)
     if document is None:
         raise NotFoundError("Document not found")
     if document.organizationId != user.organizationId:
         raise ForbiddenError("Document is outside your organization")
+    if document.workspaceId is not None and user.role not in _ADMIN_ROLES:
+        member = db.scalar(
+            select(func.count()).select_from(WorkspaceMember).where(
+                WorkspaceMember.workspaceId == document.workspaceId,
+                WorkspaceMember.userId == user.id,
+            )
+        )
+        if not member:
+            raise ForbiddenError("This document belongs to a workspace you are not a member of")
     return document
 
 
 def list_review_actions_handler(db: Session, document_id: uuid.UUID, user) -> dict:
     """All actions for one document, newest first."""
-    _assert_org_member(db, document_id, user)
+    _assert_can_view(db, document_id, user)
     rows = (
         db.query(DocumentReviewAction)
         .filter(DocumentReviewAction.document_id == document_id)
@@ -56,7 +73,7 @@ def update_review_action_handler(
     db: Session, document_id: uuid.UUID, action_id: uuid.UUID, user, new_status: str
 ) -> dict:
     """Resolve/dismiss one review action (org admins and super admins only)."""
-    _assert_org_member(db, document_id, user)
+    _assert_can_view(db, document_id, user)
     if user.role not in (UserRole.ORG_ADMIN, UserRole.ORG_SUPER_ADMIN, UserRole.SUPER_ADMIN):
         raise ForbiddenError("Only organization admins can resolve review actions")
     if new_status not in ("resolved", "dismissed"):
