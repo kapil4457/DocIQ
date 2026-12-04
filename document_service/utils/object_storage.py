@@ -51,7 +51,8 @@ def upload_object(object_key: str, body: bytes, content_type: str = "application
         return False
 
 
-def get_storage_folder(status: str) -> str:    """Map document version status to storage folder."""
+def get_storage_folder(status: str) -> str:
+    """Map document version status to storage folder."""
     mapping = {
         "pending": "pending",               # Temporary uploads in progress
         "uploaded": "unprocessed",          # Upload complete, awaiting security scan
