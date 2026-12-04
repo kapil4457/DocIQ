@@ -317,6 +317,23 @@ def move_object(source_key: str, destination_key: str) -> None:
         raise
 
 
+def get_object_bytes(object_key: str) -> bytes | None:
+    """Download one object's bytes (small artifacts: canonical JSON snapshots,
+    ingestion summaries). Returns None when the object doesn't exist."""
+    try:
+        response = s3_client.get_object(Bucket=BUCKET_NAME, Key=object_key)
+        return response["Body"].read()
+    except ClientError as exc:
+        code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404"):
+            return None
+        logger.error(
+            "Failed to download object", exc_info=True,
+            extra={"extra_data": {"objectKey": object_key}},
+        )
+        return None
+
+
 def get_storage_folder(status: str) -> str:
     """Map document version status to storage folder."""
     mapping = {

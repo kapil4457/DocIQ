@@ -6,6 +6,7 @@ from database.models.user import User
 from database.models.workspace import Workspace, WorkspaceMember
 from database.models.chat import ChatConversation, ChatMessage, MessageRole, MessageCategory
 from database.models.review_action import DocumentReviewAction, ReviewActionStatus
+from database.models.version_diff import DocumentVersionDiff
 
 __all__ = [
     "Document",
@@ -25,4 +26,5 @@ __all__ = [
     "MessageCategory",
     "DocumentReviewAction",
     "ReviewActionStatus",
+    "DocumentVersionDiff",
 ]

@@ -1,0 +1,343 @@
+"""Deterministic document-version diff engine.
+
+Source of truth is STRUCTURAL comparison over canonical document snapshots
+(R2: derived/<version_id>/canonical_document.json). The LLM only interprets
+the structured result — it never decides whether content changed.
+
+Matching pipeline (review spec §2):
+1. EXACT pass — normalized-text hash on (element_type, text) for text
+   elements; content-hash match for tables.
+2. SEMANTIC pass — remaining unmatched elements are paired by embedding
+   cosine similarity (rename/rewrite/move detection) above SIM_THRESHOLD.
+3. Leftovers are added (new version) / removed (old version). Matched pairs
+   whose relative position changed are flagged as moved.
+
+Table diffs: rows are keyed by their joined cell values; added/removed rows
+fall out of the key sets, matched rows diff cell-by-cell.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import logging
+from dataclasses import dataclass, field
+from typing import Callable
+
+logger = logging.getLogger("app.services.version_diff")
+
+_SIM_THRESHOLD = 0.80
+_TEXT_EXCERPT = 600
+_MAX_EMBED_ITEMS = 400  # cap the semantic pass per side
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+def _excerpt(text: str) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= _TEXT_EXCERPT else text[:_TEXT_EXCERPT] + "…"
+
+
+def _element_fingerprint(element: dict) -> str:
+    """Content identity for exact matching (ids are docling positions, not
+    stable across versions)."""
+    if element.get("table_data"):
+        payload = json.dumps(_table_rows(element["table_data"]), ensure_ascii=False, sort_keys=True)
+    else:
+        payload = _norm(element.get("text", ""))
+    return f'{element.get("element_type", "?")}:{hashlib.sha1(payload.encode()).hexdigest()[:16]}'
+
+
+def _table_rows(table_data: dict) -> list[list[str]]:
+    """Rebuild the row grid (same semantics as TabularChunker)."""
+    cells = table_data.get("cells", [])
+    rows_count = int(table_data.get("num_rows", 0) or 0)
+    cols_count = int(table_data.get("num_cols", 0) or 0)
+    if not cells or rows_count <= 0 or cols_count <= 0:
+        return []
+    grid = [["" for _ in range(cols_count)] for _ in range(rows_count)]
+    for cell in cells:
+        row, col = cell.get("row"), cell.get("column")
+        if row is None or col is None:
+            continue
+        row, col = int(row), int(col)
+        if 0 <= row < rows_count and 0 <= col < cols_count:
+            grid[row][col] = str(cell.get("text", ""))
+    return grid
+
+
+def _row_key(row: list[str]) -> str:
+    return hashlib.sha1(json.dumps([v.strip() for v in row]).encode()).hexdigest()[:16]
+
+
+@dataclass
+class VersionDiff:
+    """Structured diff between two canonical versions."""
+
+    from_version: str
+    to_version: str
+    added: list[dict] = field(default_factory=list)
+    removed: list[dict] = field(default_factory=list)
+    modified: list[dict] = field(default_factory=list)
+    moved: list[dict] = field(default_factory=list)
+    tables: list[dict] = field(default_factory=list)
+    summary: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "from_version": self.from_version,
+            "to_version": self.to_version,
+            "summary": self.summary,
+            "added": self.added,
+            "removed": self.removed,
+            "modified": self.modified,
+            "moved": self.moved,
+            "tables": self.tables,
+        }
+
+
+def diff_canonical_documents(
+    old: dict,
+    new: dict,
+    *,
+    from_version: str,
+    to_version: str,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    scope: list[str] | None = None,
+) -> VersionDiff:
+    """Compare two canonical snapshots. `scope` (optional) filters elements to
+    those whose text contains any of the given terms (case-insensitive)."""
+    old_elements = [e for e in (old.get("elements") or []) if isinstance(e, dict)]
+    new_elements = [e for e in (new.get("elements") or []) if isinstance(e, dict)]
+
+    if scope:
+        terms = [_norm(t) for t in scope if _norm(t)]
+        if terms:
+            old_elements = [e for e in old_elements if any(t in _norm(e.get("text", "")) for t in terms)]
+            new_elements = [e for e in new_elements if any(t in _norm(e.get("text", "")) for t in terms)]
+
+    diff = VersionDiff(from_version=from_version, to_version=to_version)
+    _match_elements(old_elements, new_elements, diff, embed_fn)
+    diff.summary = {
+        "added": len(diff.added),
+        "removed": len(diff.removed),
+        "modified": len(diff.modified),
+        "moved": len(diff.moved),
+        "tables_changed": len(diff.tables),
+    }
+    return diff
+
+
+def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> None:
+    # Pass 1: exact content match.
+    old_index: dict[str, list[int]] = {}
+    for old_pos, element in enumerate(old_elements):
+        old_index.setdefault(_element_fingerprint(element), []).append(old_pos)
+    matched_old: set[int] = set()   # positions into old_elements
+    matched_new: set[int] = set()
+    pairs: list[tuple[int, int, float]] = []  # (old_pos, new_pos, similarity)
+
+    for new_pos, new_el in enumerate(new_elements):
+        fp = _element_fingerprint(new_el)
+        old_pos = next((i for i in old_index.get(fp, []) if i not in matched_old), None)
+        if old_pos is None:
+            continue
+        matched_old.add(old_pos)
+        matched_new.add(new_pos)
+        pairs.append((old_pos, new_pos, 1.0))
+
+    # Pass 2: semantic match on the leftovers (renamed/rewritten/moved).
+    remaining_old = [i for i in range(len(old_elements)) if i not in matched_old]
+    remaining_new = [i for i in range(len(new_elements)) if i not in matched_new]
+    if embed_fn and remaining_old and remaining_new:
+        old_texts = [
+            _norm(old_elements[i].get("text", "")) or _element_fingerprint(old_elements[i])
+            for i in remaining_old
+        ][: _MAX_EMBED_ITEMS]
+        new_texts = [
+            _norm(new_elements[i].get("text", "")) or _element_fingerprint(new_elements[i])
+            for i in remaining_new
+        ][: _MAX_EMBED_ITEMS]
+        try:
+            old_vecs = embed_fn(old_texts)
+            new_vecs = embed_fn(new_texts)
+        except Exception as exc:
+            logger.warning("Semantic match skipped (embedding failed): %s", exc)
+            old_vecs = new_vecs = None
+        if old_vecs and new_vecs:
+            scored = []
+            for oi, old_vec in enumerate(old_vecs):
+                for ni, new_vec in enumerate(new_vecs):
+                    sim = _cosine(old_vec, new_vec)
+                    if sim >= _SIM_THRESHOLD:
+                        scored.append((sim, oi, ni))
+            scored.sort(reverse=True)
+            used_old: set[int] = set()
+            used_new: set[int] = set()
+            for sim, oi, ni in scored:
+                if oi in used_old or ni in used_new:
+                    continue
+                used_old.add(oi)
+                used_new.add(ni)
+                matched_old.add(remaining_old[oi])
+                matched_new.add(remaining_new[ni])
+                pairs.append((remaining_old[oi], remaining_new[ni], sim))
+
+    # Removed (old only) / added (new only). Unmatched tables are reported
+    # too (a whole table appearing/disappearing is a real change).
+    for i, element in enumerate(old_elements):
+        if i not in matched_old:
+            entry = _entry(element, from_version=diff.from_version)
+            if element.get("table_data"):
+                rows = _table_rows(element["table_data"])
+                entry["type"] = "table"
+                entry["table"] = {"rows_removed": rows[:20], "total_rows_removed": len(rows)}
+            diff.removed.append(entry)
+    for i, element in enumerate(new_elements):
+        if i not in matched_new:
+            entry = _entry(element, from_version=diff.to_version)
+            if element.get("table_data"):
+                rows = _table_rows(element["table_data"])
+                entry["type"] = "table"
+                entry["table"] = {"rows_added": rows[:20], "total_rows_added": len(rows)}
+            diff.added.append(entry)
+
+    # Modified / moved / table diffs for matched pairs.
+    for old_pos, new_pos, sim in pairs:
+        old_el, new_el = old_elements[old_pos], new_elements[new_pos]
+        if old_el.get("table_data") and new_el.get("table_data"):
+            table_diff = _diff_tables(old_el["table_data"], new_el["table_data"])
+            if table_diff:
+                table_diff["element_id"] = new_el.get("element_id")
+                table_diff["label"] = new_el.get("label") or old_el.get("label")
+                table_diff["page"] = (new_el.get("page_numbers") or [None])[0]
+                diff.tables.append(table_diff)
+            continue
+        old_text, new_text = old_el.get("text", ""), new_el.get("text", "")
+        changed = sim < 1.0 or _norm(old_text) != _norm(new_text)
+        if not changed:
+            # identical content — detect pure moves
+            if _position_changed(old_el, old_elements, new_el, new_elements):
+                diff.moved.append({
+                    "element_id": new_el.get("element_id"),
+                    "type": new_el.get("element_type"),
+                    "text_excerpt": _excerpt(old_text),
+                    "from": _position_ref(old_el, old_elements),
+                    "to": _position_ref(new_el, new_elements),
+                    "page": (new_el.get("page_numbers") or [None])[0],
+                })
+            continue
+        entry = {
+            "element_id": new_el.get("element_id"),
+            "matched_element_id": old_el.get("element_id"),
+            "type": new_el.get("element_type"),
+            "old_text": _excerpt(old_text),
+            "new_text": _excerpt(new_text),
+            "similarity": round(min(sim, 1.0), 4),
+            "page": (new_el.get("page_numbers") or [None])[0],
+        }
+        if _position_changed(old_el, old_elements, new_el, new_elements):
+            entry["moved_from"] = _position_ref(old_el, old_elements)
+        diff.modified.append(entry)
+
+
+def _entry(element: dict, from_version: str) -> dict:
+    return {
+        "element_id": element.get("element_id"),
+        "type": element.get("element_type"),
+        "text_excerpt": _excerpt(element.get("text", "")),
+        "page": (element.get("page_numbers") or [None])[0],
+        "version": from_version,
+    }
+
+
+def _position_ref(element: dict, elements: list[dict]) -> str:
+    """Human-readable anchor: the nearest preceding heading (or index)."""
+    order = element.get("order", 0)
+    heading = ""
+    for candidate in elements:
+        if candidate.get("order", 0) >= order:
+            break
+        if candidate.get("element_type") == "heading" and candidate.get("text"):
+            heading = candidate["text"].strip()
+    return heading or f"position {order}"
+
+
+def _position_changed(old_el, old_elements, new_el, new_elements) -> bool:
+    return _position_ref(old_el, old_elements) != _position_ref(new_el, new_elements)
+
+
+def _diff_tables(old_table: dict, new_table: dict) -> dict | None:
+    old_rows = _table_rows(old_table)
+    new_rows = _table_rows(new_table)
+    if not old_rows or not new_rows:
+        return None
+
+    old_keys = {_row_key(r): (i, r) for i, r in enumerate(old_rows)}
+    new_keys = {_row_key(r): (i, r) for i, r in enumerate(new_rows)}
+
+    added_rows = [r for k, (_, r) in new_keys.items() if k not in old_keys]
+    removed_rows = [r for k, (_, r) in old_keys.items() if k not in new_keys]
+
+    changed_cells = []
+    for key in new_keys:
+        if key not in old_keys:
+            continue
+        _, old_row = old_keys[key]
+        _, new_row = new_keys[key]
+        for col, (before, after) in enumerate(zip(old_row, new_row)):
+            if _norm(before) != _norm(after):
+                changed_cells.append({"col": col, "before": before, "after": after})
+
+    # Reconciliation: a row whose edit changed its key looks like add+remove.
+    # Pair leftover added/removed rows by cell overlap; matched pairs become
+    # cell-level changes instead.
+    still_added: list[list[str]] = []
+    still_removed: list[list[str]] = []
+    used_removed: set[int] = set()
+    for added in added_rows:
+        best_key, best_score = None, 0.0
+        added_cells = {_norm(v) for v in added if v.strip()}
+        for ri, removed in enumerate(removed_rows):
+            if ri in used_removed:
+                continue
+            removed_cells = {_norm(v) for v in removed if v.strip()}
+            union = added_cells | removed_cells
+            score = len(added_cells & removed_cells) / len(union) if union else 0.0
+            if score > best_score:
+                best_key, best_score = ri, score
+        if best_key is not None and best_score >= 0.3:
+            used_removed.add(best_key)
+            removed = removed_rows[best_key]
+            for col, (before, after) in enumerate(zip(removed, added)):
+                if _norm(before) != _norm(after):
+                    changed_cells.append({"col": col, "before": before, "after": after})
+        else:
+            still_added.append(added)
+    still_removed = [r for ri, r in enumerate(removed_rows) if ri not in used_removed]
+
+    result = {
+        "rows_added": still_added[:20],
+        "rows_removed": still_removed[:20],
+        "cells_changed": changed_cells[:40],
+        "total_rows_added": len(still_added),
+        "total_rows_removed": len(still_removed),
+        "total_cells_changed": len(changed_cells),
+    }
+    if not (still_added or still_removed or changed_cells):
+        return None
+    return result
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(x * x for x in b) ** 0.5
+    if not na or not nb:
+        return 0.0
+    return dot / (na * nb)

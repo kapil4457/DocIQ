@@ -186,6 +186,62 @@ SEARCH_DOCS_TOOL = {
     },
 }
 
+COMPARE_VERSIONS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "compare_document_versions",
+        "description": (
+            "Compare versions of ONE of the user's documents to find what "
+            "changed between them: added, removed, modified or moved "
+            "sections, and table changes. Use ONLY when the question asks "
+            "about differences between document versions or how a document "
+            "evolved over time ('what changed between the last two "
+            "versions?', 'compare version 1 and 3', 'has the termination "
+            "clause changed?'). Do NOT use it for summarizing, explaining "
+            "or quoting the CURRENT content — that is search_documents. If "
+            "the document is ambiguous, ask_user instead of guessing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "document_ref": {
+                    "type": "string",
+                    "description": (
+                        "The document's name (as the user referred to it) "
+                        "or id. Must be identifiable from this conversation; "
+                        "ask_user when ambiguous."
+                    ),
+                },
+                "from_version": {
+                    "type": "string",
+                    "description": (
+                        "Version id (or its unique prefix) to compare FROM, "
+                        "or the keyword 'previous'. Default: the previous "
+                        "available version."
+                    ),
+                },
+                "to_version": {
+                    "type": "string",
+                    "description": (
+                        "Version id (or its unique prefix) to compare TO, "
+                        "or the keyword 'latest'. Default: the latest "
+                        "available version."
+                    ),
+                },
+                "scope": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional keywords (clause names, topics, terms) to "
+                        "restrict the comparison to relevant sections."
+                    ),
+                },
+            },
+            "required": ["document_ref"],
+        },
+    },
+}
+
 ASK_USER_TOOL = {
     "type": "function",
     "function": {
@@ -359,7 +415,7 @@ _QUERY_DATA_TOOL = {
     },
 }
 
-TOOLS = [SEARCH_DOCS_TOOL, LIST_DOCUMENTS_TOOL, _QUERY_DATA_TOOL, ASK_USER_TOOL, SUBMIT_ANSWER_TOOL, REPLY_CONVERSATIONALLY_TOOL]
+TOOLS = [SEARCH_DOCS_TOOL, LIST_DOCUMENTS_TOOL, _QUERY_DATA_TOOL, COMPARE_VERSIONS_TOOL, ASK_USER_TOOL, SUBMIT_ANSWER_TOOL, REPLY_CONVERSATIONALLY_TOOL]
 
 _FORCE_SUBMIT_CHOICE = {
     "type": "function",
@@ -382,6 +438,10 @@ _AGENT_SYSTEM = (
     "Decide each turn:\n"
     "- The user asks about documents, facts, or the world — even if the "
     "message opens with a greeting — → search first.\n"
+    "- The user asks what CHANGED between document versions, which clauses "
+    "were added/removed/modified across revisions, or how a document evolved "
+    "over time → compare_document_versions. NEVER use it for current-content "
+    "questions (summaries, definitions, terms) — that's search_documents.\n"
     "- The user asks what documents/files exist or what you have access to "
     "→ list_documents.\n"
     "- The user asks about themselves or what you know about them ('what do "
@@ -640,6 +700,10 @@ class AgenticRagService:
         # as evidence for ask_user (an MCP-only question can ground a
         # clarifying question without any document search).
         asked_mcp = False
+        # Whether the version-comparison tool was ATTEMPTED this turn — a
+        # failed comparison (ambiguous document/versions) legitimately ends
+        # with ask_user for clarification, no search required.
+        diff_attempted = False
         # Servers whose MCP tools returned results this turn — used to
         # attribute MCP-grounded answers in the visible response footer.
         mcp_servers_used: set[str] = set()
@@ -926,6 +990,87 @@ class AgenticRagService:
                         ),
                     })
 
+                elif fn == "compare_document_versions":
+                    # On-demand version intelligence: resolve → load
+                    # snapshots from R2 → deterministic diff → structured
+                    # result for the model to interpret. Errors (ambiguous
+                    # document, missing versions, no snapshots) are returned
+                    # as recoverable tool messages so the agent can ask_user.
+                    from services.version_diff.service import compare_versions
+                    from utils.exception_handler import AppError
+
+                    diff_attempted = True
+
+                    steps.append({
+                        "category": MessageCategory.TOOL_CALL,
+                        "content": f"compare_document_versions: {args.get('document_ref')}",
+                        "metadata": {
+                            "tool": "compare_document_versions",
+                            "arguments": {
+                                "document_ref": args.get("document_ref"),
+                                "from_version": args.get("from_version"),
+                                "to_version": args.get("to_version"),
+                                "scope": args.get("scope"),
+                            },
+                            "tool_call_id": tool_call_id,
+                        },
+                    })
+
+                    def _embed(texts: list[str]) -> list[list[float]]:
+                        return [
+                            self.gateway.embed_query(
+                                t,
+                                model=config.embedding_model,
+                                timeout=config.embedding_timeout,
+                                dimensions=config.embedding_dimensions,
+                            )
+                            for t in texts
+                        ]
+
+                    try:
+                        with self.retrieval.db_session_factory() as diff_db:
+                            diff_result = compare_versions(
+                                diff_db,
+                                organization_id=conversation.organization_id,
+                                document_ref=str(args.get("document_ref") or ""),
+                                from_version=(str(args["from_version"]) if args.get("from_version") else None),
+                                to_version=(str(args["to_version"]) if args.get("to_version") else None),
+                                scope=[str(s) for s in (args.get("scope") or [])][:5],
+                                embed_fn=_embed,
+                            )
+                    except AppError as exc:
+                        diff_result = {"error": exc.detail}
+                    except Exception as exc:  # noqa: BLE001 — recoverable tool failure
+                        logger.warning("compare_document_versions failed: %s", exc)
+                        diff_result = {"error": f"comparison failed: {str(exc)[:200]}"}
+
+                    import json as _json
+                    result_text = _json.dumps(diff_result, ensure_ascii=False, default=str)[:24_000]
+                    steps.append({
+                        "category": MessageCategory.TOOL_RESULT,
+                        "content": "[tool result: version diff]",
+                        "metadata": {
+                            "tool": "compare_document_versions",
+                            "tool_call_id": tool_call_id,
+                            "summary": diff_result.get("summary"),
+                            "error": diff_result.get("error"),
+                        },
+                    })
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": (
+                            "VERSION DIFF RESULT — structured data computed by "
+                            "a deterministic diff engine; do not invent changes "
+                            "beyond what is listed, and never claim unchanged "
+                            "content was modified. If an 'error' key is "
+                            "present, ask the user for clarification instead "
+                            "of comparing unrelated versions.\n"
+                            "--- DIFF DATA BEGIN ---\n"
+                            f"{result_text}\n--- DIFF DATA END ---"
+                        ),
+                    })
+
                 elif fn == "list_documents":
                     offset = 0
                     try:
@@ -1103,7 +1248,7 @@ class AgenticRagService:
                             "tool_call_id": tool_call_id,
                         },
                     })
-                    if not pool._order and not (mcp_healthy and asked_mcp):
+                    if not pool._order and not ((mcp_healthy and asked_mcp) or diff_attempted):
                         # Same grounding gate as plain-text answers: asking
                         # the user before gathering any evidence skips the
                         # knowledge base. MCP tool calls count as evidence.

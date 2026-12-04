@@ -1,0 +1,1 @@
+"""Document version-diff package."""
