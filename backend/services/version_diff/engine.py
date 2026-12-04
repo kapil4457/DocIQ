@@ -27,7 +27,7 @@ from typing import Callable
 
 logger = logging.getLogger("app.services.version_diff")
 
-_SIM_THRESHOLD = 0.80
+_SIM_THRESHOLD = 0.75
 _TEXT_EXCERPT = 600
 _MAX_EMBED_ITEMS = 400  # cap the semantic pass per side
 
@@ -49,6 +49,32 @@ def _element_fingerprint(element: dict) -> str:
     else:
         payload = _norm(element.get("text", ""))
     return f'{element.get("element_type", "?")}:{hashlib.sha1(payload.encode()).hexdigest()[:16]}'
+
+
+def _table_text_representation(table_data: dict) -> str:
+    """Semantic-matching text for tables: headers + cell values. The CSV
+    fallback path produces table elements with EMPTY text, so a content-hash
+    fingerprint would be embedded — two versions of the same modified table
+    would never match semantically and get misreported as removed+added
+    instead of being granularly diffed."""
+    rows = _table_rows(table_data)
+    if not rows:
+        return ""
+    header = rows[0] if any(v.strip() for v in rows[0]) else []
+    lines = [" | ".join(v for v in header if v.strip())] if header else []
+    lines.extend(" | ".join(v for v in row if v.strip()) for row in rows[1:])
+    return "\n".join(lines)[:2000]
+
+
+def _semantic_text(element: dict) -> str:
+    """Text used for semantic matching: element text, or the table's header +
+    cell content for text-less table elements (CSV fallback)."""
+    text = _norm(element.get("text", ""))
+    if text:
+        return text
+    if element.get("table_data"):
+        return _norm(_table_text_representation(element["table_data"]))
+    return _element_fingerprint(element)
 
 
 def _table_rows(table_data: dict) -> list[list[str]]:
@@ -153,14 +179,8 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
     remaining_old = [i for i in range(len(old_elements)) if i not in matched_old]
     remaining_new = [i for i in range(len(new_elements)) if i not in matched_new]
     if embed_fn and remaining_old and remaining_new:
-        old_texts = [
-            _norm(old_elements[i].get("text", "")) or _element_fingerprint(old_elements[i])
-            for i in remaining_old
-        ][: _MAX_EMBED_ITEMS]
-        new_texts = [
-            _norm(new_elements[i].get("text", "")) or _element_fingerprint(new_elements[i])
-            for i in remaining_new
-        ][: _MAX_EMBED_ITEMS]
+        old_texts = [_semantic_text(old_elements[i]) for i in remaining_old][: _MAX_EMBED_ITEMS]
+        new_texts = [_semantic_text(new_elements[i]) for i in remaining_new][: _MAX_EMBED_ITEMS]
         try:
             old_vecs = embed_fn(old_texts)
             new_vecs = embed_fn(new_texts)
@@ -282,6 +302,17 @@ def _diff_tables(old_table: dict, new_table: dict) -> dict | None:
     added_rows = [r for k, (_, r) in new_keys.items() if k not in old_keys]
     removed_rows = [r for k, (_, r) in old_keys.items() if k not in new_keys]
 
+    def _cell_entry(before: str, after: str, col: int, row_ref: list[str]) -> dict:
+        return {
+            "col": col,
+            "before": before,
+            "after": after,
+            # Context for scoped filtering + the LLM's explanation: the row's
+            # first cell (its label) and the column header (first row).
+            "row_label": (row_ref[0] if row_ref else "") or None,
+            "column_header": (new_rows[0][col] if new_rows and len(new_rows[0]) > col else "") or None,
+        }
+
     changed_cells = []
     for key in new_keys:
         if key not in old_keys:
@@ -290,7 +321,7 @@ def _diff_tables(old_table: dict, new_table: dict) -> dict | None:
         _, new_row = new_keys[key]
         for col, (before, after) in enumerate(zip(old_row, new_row)):
             if _norm(before) != _norm(after):
-                changed_cells.append({"col": col, "before": before, "after": after})
+                changed_cells.append(_cell_entry(before, after, col, new_row))
 
     # Reconciliation: a row whose edit changed its key looks like add+remove.
     # Pair leftover added/removed rows by cell overlap; matched pairs become
@@ -314,7 +345,7 @@ def _diff_tables(old_table: dict, new_table: dict) -> dict | None:
             removed = removed_rows[best_key]
             for col, (before, after) in enumerate(zip(removed, added)):
                 if _norm(before) != _norm(after):
-                    changed_cells.append({"col": col, "before": before, "after": after})
+                    changed_cells.append(_cell_entry(before, after, col, added))
         else:
             still_added.append(added)
     still_removed = [r for ri, r in enumerate(removed_rows) if ri not in used_removed]
@@ -359,6 +390,8 @@ def filter_diff_result(result: dict, scope: list[str]) -> dict:
         for cell in (table.get("cells_changed") or []):
             parts.append(str(cell.get("before", "")))
             parts.append(str(cell.get("after", "")))
+            parts.append(str(cell.get("row_label") or ""))
+            parts.append(str(cell.get("column_header") or ""))
         return " ".join(parts)
 
     def _entry_matches(entry: dict) -> bool:

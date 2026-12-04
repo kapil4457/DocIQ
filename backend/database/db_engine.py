@@ -29,6 +29,11 @@ def _apply_column_migrations(conn) -> None:
         # UPDATE is idempotent — on later boots it matches zero rows.
         ("chat_messages", None,
          "UPDATE chat_messages SET intent = 'small_talk' WHERE intent = 'chit_chat'"),
+        # Version-diff cache: pre-scope-aware-fix rows stored scoped diffs
+        # under full-diff keys; the table is a pure cache, so truncating on
+        # boot guarantees no legacy partial result is ever served as full.
+        ("document_version_diffs", None,
+         "DELETE FROM document_version_diffs"),
         # Hybrid retrieval: lexical index over chunk text (generated tsvector,
         # GIN-indexed). content is immutable per chunk row.
         ("document_chunks", None,
@@ -54,17 +59,16 @@ def _apply_column_migrations(conn) -> None:
 
 def init_db() -> None:
     # Extensions cannot be declared in models, so this stays here.
-    # Everything else (tables, columns, indexes, enum values) is defined on
-    # the models and created by create_all(); columns added to models later
-    # are covered by _apply_column_migrations (create_all never ALTERs).
+    # ORDER MATTERS: create_all must run BEFORE the column migrations — the
+    # migrations ALTER tables that don't exist yet on a fresh database.
     with engine.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    Base.metadata.create_all(bind=engine)
     # engine.BEGIN (not connect): commit-as-you-go requires an explicit
     # commit — with engine.connect() these ALTERs/UPDATEs would silently
     # roll back when the connection closes.
     with engine.begin() as conn:
         _apply_column_migrations(conn)
-    Base.metadata.create_all(bind=engine)
 
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()

@@ -1049,16 +1049,26 @@ class AgenticRagService:
                         },
                     })
 
+                    _embed_cache: dict[str, list[float]] = {}
+
                     def _embed(texts: list[str]) -> list[list[float]]:
-                        return [
-                            self.gateway.embed_query(
-                                t,
-                                model=config.embedding_model,
-                                timeout=config.embedding_timeout,
-                                dimensions=config.embedding_dimensions,
-                            )
-                            for t in texts
-                        ]
+                        # Per-turn memoization: the diff engine asks for the
+                        # same section texts across match rounds (old and new
+                        # sides overlap) — never re-embed a repeated input.
+                        out: list[list[float]] = []
+                        for t in texts:
+                            key = t.strip().lower()
+                            vec = _embed_cache.get(key)
+                            if vec is None:
+                                vec = self.gateway.embed_query(
+                                    t,
+                                    model=config.embedding_model,
+                                    timeout=config.embedding_timeout,
+                                    dimensions=config.embedding_dimensions,
+                                )
+                                _embed_cache[key] = vec
+                            out.append(vec)
+                        return out
 
                     try:
                         with self.retrieval.db_session_factory() as diff_db:

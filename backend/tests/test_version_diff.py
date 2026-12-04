@@ -1,6 +1,6 @@
-"""Deterministic tests for the version-diff engine.
+﻿"""Deterministic tests for the version-diff engine.
 
-The engine is the source of truth — the LLM only interprets its output.
+The engine is the source of truth â€” the LLM only interprets its output.
 Every change category (added/removed/modified/moved/renamed/table diffs)
 must be detected structurally, never by model judgment.
 """
@@ -36,8 +36,24 @@ def _doc(elements) -> dict:
 
 
 def _same_vectors(texts):
-    """Perfect similarity for every pair — forces semantic matches."""
+    """Perfect similarity for every pair â€” forces semantic matches."""
     return [[1.0] * 4 for _ in texts]
+
+
+def _bag_embedder(texts, buckets: int = 32):
+    """Realistic fake: word-hash bag-of-words vectors. Cosine similarity then
+    tracks token overlap, like a real embedding â€” NOT identical-for-everything
+    (which would mask real matching bugs)."""
+    import re as _re
+
+    def vec(t):
+        v = [0.0] * buckets
+        for w in _re.findall(r"[a-z0-9]+", t.lower()):
+            v[hash(w) % buckets] += 1.0
+        norm = sum(x * x for x in v) ** 0.5 or 1.0
+        return [x / norm for x in v]
+
+    return [vec(t) for t in texts]
 
 
 class TestExactChanges(unittest.TestCase):
@@ -83,10 +99,10 @@ class TestSemanticMatching(unittest.TestCase):
         calls = {"n": 0}
         def fake_embed(texts):
             calls["n"] += 1
-            # deterministic pseudo-embedding: same content → same vector
+            # deterministic pseudo-embedding: same content â†’ same vector
             return [[hash(t) % 97 / 97.0] * 4 for t in texts]
 
-        # identical hashes for the two texts would need equal hash() — force
+        # identical hashes for the two texts would need equal hash() â€” force
         # similarity by returning the SAME vector for both sides:
         diff = diff_canonical_documents(old, new, from_version="v1", to_version="v2",
                                         embed_fn=lambda texts: [[0.1, 0.9, 0.5, 0.2]] * len(texts))
@@ -99,8 +115,8 @@ class TestSemanticMatching(unittest.TestCase):
         old = _doc([_el("a", "text", "Payment terms net 30.", 0)])
         new = _doc([_el("b", "text", "Completely unrelated new clause about insurance.", 0)])
         diff = diff_canonical_documents(old, new, from_version="v1", to_version="v2",
-                                        embed_fn=lambda texts: [[0.0, 1.0] if "insurance" in t else [1.0, 0.0] for t in texts])
-        # orthogonal vectors → similarity 0 → no semantic match
+                                        embed_fn=_bag_embedder)
+        # orthogonal vectors â†’ similarity 0 â†’ no semantic match
         self.assertEqual(len(diff.added), 1)
         self.assertEqual(len(diff.removed), 1)
         self.assertEqual(len(diff.modified), 0)
@@ -138,6 +154,41 @@ class TestTables(unittest.TestCase):
         self.assertEqual(diff.added[0]["type"], "table")
         self.assertEqual(diff.added[0]["table"]["total_rows_added"], 2)
 
+    def test_changed_csv_table_semantically_matched(self):
+        # Regression (review finding): CSV-fallback tables carry EMPTY text â€”
+        # the old semantic pass embedded content HASHES, so a modified table
+        # misreported as removed+added instead of a granular diff. Tables now
+        # embed their header+cell content; a realistic overlap-based embedder
+        # must match the modified table and produce cell-level changes.
+        old_table = _table([["Item", "Qty"], ["Widget", "10"], ["Gadget", "5"]])
+        new_table = _table([["Item", "Qty"], ["Widget", "12"], ["Gadget", "5"]])
+        old = _doc([_el("t1", "table", "", 0, table=old_table)])
+        new = _doc([_el("t2", "table", "", 0, table=new_table)])
+        diff = diff_canonical_documents(old, new, from_version="v1", to_version="v2",
+                                        embed_fn=_bag_embedder)
+        self.assertEqual(len(diff.tables), 1, "modified CSV table must match semantically")
+        self.assertEqual(len(diff.added), 0)
+        self.assertEqual(len(diff.removed), 0)
+        cells = diff.tables[0]["cells_changed"]
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["before"], "10")
+        self.assertEqual(cells[0]["after"], "12")
+        # context: row label + column header present for scoped filtering
+        self.assertEqual(cells[0]["row_label"], "Widget")
+        self.assertEqual(cells[0]["column_header"], "Qty")
+
+    def test_changed_table_with_realistic_embeddings_stays_diffed(self):
+        # A cell change that REVERSES the value (10 â†’ 01) keeps the row label;
+        # bag-of-words overlap stays high enough to match the table pair.
+        old = _doc([_el("t1", "table", "", 0,
+                        table=_table([["Clause", "Text"], ["3.2", "Penalties apply after breach"]]))])
+        new = _doc([_el("t2", "table", "", 0,
+                        table=_table([["Clause", "Text"], ["3.2", "Penalties apply after material breach"]]))])
+        diff = diff_canonical_documents(old, new, from_version="v1", to_version="v2",
+                                        embed_fn=_bag_embedder)
+        self.assertEqual(len(diff.tables), 1)
+        self.assertEqual(len(diff.added) + len(diff.removed), 0)
+
 
 class TestScopeAndMoves(unittest.TestCase):
     def test_scope_restricts_diff(self):
@@ -168,6 +219,60 @@ class TestScopeAndMoves(unittest.TestCase):
         diff = diff_canonical_documents(old, new, from_version="v1", to_version="v2")
         self.assertGreaterEqual(len(diff.moved), 1)
         self.assertTrue(any("Section B" in m["text_excerpt"] for m in diff.moved))
+
+
+class TestScopeFiltering(unittest.TestCase):
+    """Cache semantics (review fix #2): the full diff is cached; scope filters
+    the returned COPY — order of scoped/full queries can never matter."""
+
+    def _full_result(self) -> dict:
+        return {
+            "summary": {"added": 1, "removed": 1, "modified": 1, "moved": 1, "tables_changed": 1},
+            "added": [{"element_id": "a1", "type": "text", "text_excerpt": "New arbitration clause for disputes", "page": 2}],
+            "removed": [{"element_id": "r1", "type": "text", "text_excerpt": "Payment terms net 30", "page": 1}],
+            "modified": [{"element_id": "m1", "type": "text", "old_text": "30 days notice", "new_text": "45 days notice", "similarity": 0.9, "page": 1}],
+            "moved": [{"element_id": "v1", "type": "text", "text_excerpt": "Indemnification cap raised", "page": 3}],
+            "tables": [{"element_id": "t1", "label": "Quantities", "rows_added": [], "rows_removed": [],
+                        "cells_changed": [{"col": 1, "before": "10", "after": "12",
+                                           "row_label": "Widget", "column_header": "Qty"}]}],
+        }
+
+    def test_scope_keeps_only_matching_entries(self):
+        from services.version_diff.engine import filter_diff_result
+        filtered = filter_diff_result(self._full_result(), ["arbitration"])
+        self.assertEqual(len(filtered["added"]), 1)
+        self.assertEqual(len(filtered["removed"]), 0)
+        self.assertEqual(len(filtered["modified"]), 0)
+        self.assertEqual(filtered["summary"], {"added": 1, "removed": 0, "modified": 0, "moved": 0, "tables_changed": 0})
+
+    def test_scope_matches_modified_text(self):
+        from services.version_diff.engine import filter_diff_result
+        filtered = filter_diff_result(self._full_result(), ["notice"])
+        self.assertEqual(len(filtered["modified"]), 1)
+        self.assertEqual(len(filtered["added"]), 0)
+
+    def test_scope_matches_table_cell_context(self):
+        from services.version_diff.engine import filter_diff_result
+        # "widget" appears ONLY in the cell's row_label — the topic filter
+        # must still surface the table change.
+        filtered = filter_diff_result(self._full_result(), ["widget"])
+        self.assertEqual(len(filtered["tables"]), 1)
+        # column-header based scope too
+        filtered2 = filter_diff_result(self._full_result(), ["qty"])
+        self.assertEqual(len(filtered2["tables"]), 1)
+
+    def test_filtering_is_idempotent(self):
+        from services.version_diff.engine import filter_diff_result
+        once = filter_diff_result(self._full_result(), ["arbitration"])
+        twice = filter_diff_result(once, ["arbitration"])
+        self.assertEqual(once["summary"], twice["summary"])
+        self.assertEqual(len(once["added"]), len(twice["added"]))
+
+    def test_empty_scope_returns_result_unchanged(self):
+        from services.version_diff.engine import filter_diff_result
+        full = self._full_result()
+        self.assertEqual(filter_diff_result(full, []), full)
+        self.assertEqual(filter_diff_result(full, None), full)
 
 
 if __name__ == "__main__":
