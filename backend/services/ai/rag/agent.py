@@ -215,17 +215,19 @@ COMPARE_VERSIONS_TOOL = {
                 "from_version": {
                     "type": "string",
                     "description": (
-                        "Version id (or its unique prefix) to compare FROM, "
-                        "or the keyword 'previous'. Default: the previous "
+                        "Version id (or its unique prefix), a version number "
+                        "like '1' or 'v1' (1 = oldest available version), or "
+                        "the keyword 'previous'. Default: the previous "
                         "available version."
                     ),
                 },
                 "to_version": {
                     "type": "string",
                     "description": (
-                        "Version id (or its unique prefix) to compare TO, "
-                        "or the keyword 'latest'. Default: the latest "
-                        "available version."
+                        "Version id (or its unique prefix), a version number "
+                        "like '3' or 'v3' (numbered oldest→newest), or the "
+                        "keyword 'latest'. Default: the latest available "
+                        "version."
                     ),
                 },
                 "scope": {
@@ -1068,6 +1070,11 @@ class AgenticRagService:
                                 to_version=(str(args["to_version"]) if args.get("to_version") else None),
                                 scope=[str(s) for s in (args.get("scope") or [])][:5],
                                 embed_fn=_embed,
+                                # Same workspace visibility as retrieval: a
+                                # workspace conversation can never diff a
+                                # document it cannot search.
+                                workspace_id=conversation.workspace_id,
+                                document_ids=document_ids,
                             )
                     except AppError as exc:
                         diff_result = {"error": exc.detail}
@@ -1082,7 +1089,9 @@ class AgenticRagService:
                             "Comparison complete",
                             f"{s.get('modified', 0)} modified · {s.get('added', 0)} added · {s.get('removed', 0)} removed",
                         )
-                    result_text = _json.dumps(diff_result, ensure_ascii=False, default=str)[:24_000]
+                    result_text = _json.dumps(diff_result, ensure_ascii=False, default=str)
+                    if len(result_text) > 24_000:
+                        result_text = result_text[:24_000] + ' …[TRUNCATED — rerun with a narrower "scope" to see the full diff]'
                     steps.append({
                         "category": MessageCategory.TOOL_RESULT,
                         "content": "[tool result: version diff]",

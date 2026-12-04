@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Callable
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from sqlalchemy import or_
 
 from database.models.document import Document
 from database.models.document_version import DocumentVersion, DocumentVersionStatus
@@ -26,62 +28,81 @@ from utils.exception_handler import NotFoundError, BadRequestError
 logger = logging.getLogger("app.services.version_diff")
 
 
-def resolve_document(db: Session, organization_id: uuid.UUID, document_ref: str) -> Document:
-    """Find one org-scoped document by id, exact name, or unique name prefix."""
+def resolve_document(
+    db: Session,
+    organization_id: uuid.UUID,
+    document_ref: str,
+    workspace_id: uuid.UUID | None = None,
+    document_ids: list[uuid.UUID] | None = None,
+) -> Document:
+    """Find one document by id, exact name, or unique name prefix — scoped
+    EXACTLY like retrieval (review fix #1): organization always, and the
+    conversation's workspace visibility (workspace docs + org-global for
+    workspace conversations; org-global only for global ones), plus the
+    conversation's selected document filter when present. A document the
+    retrieval path cannot see is unreachable here too."""
     ref = (document_ref or "").strip()
     if not ref:
         raise BadRequestError("Document reference is required")
+
+    def _base():
+        query = db.query(Document).filter(Document.organizationId == organization_id)
+        if workspace_id is not None:
+            query = query.filter(
+                or_(Document.workspaceId == workspace_id, Document.workspaceId.is_(None))
+            )
+        else:
+            query = query.filter(Document.workspaceId.is_(None))
+        if document_ids is not None:
+            query = query.filter(Document.id.in_(document_ids))
+        return query
+
     document = None
     try:
-        document = db.query(Document).filter(
-            Document.id == uuid.UUID(ref),
-            Document.organizationId == organization_id,
-        ).first()
+        document = _base().filter(Document.id == uuid.UUID(ref)).first()
     except ValueError:
         pass
     if document is None:
-        exact = db.query(Document).filter(
-            Document.document_name == ref,
-            Document.organizationId == organization_id,
-        ).all()
+        exact = _base().filter(Document.document_name == ref).all()
         if len(exact) == 1:
             document = exact[0]
         elif len(exact) > 1:
             raise BadRequestError(f"Multiple documents named {ref!r} — specify the document id")
     if document is None:
-        candidates = db.query(Document).filter(
-            Document.document_name.ilike(f"%{ref}%"),
-            Document.organizationId == organization_id,
-        ).limit(5).all()
+        candidates = _base().filter(Document.document_name.ilike(f"%{ref}%")).limit(5).all()
         if len(candidates) == 1:
             document = candidates[0]
         elif len(candidates) > 1:
             names = ", ".join(c.document_name for c in candidates)
             raise BadRequestError(f"Several documents match {ref!r}: {names} — be more specific")
     if document is None:
-        raise NotFoundError(f"Document {document_ref!r} not found in this organization")
+        raise NotFoundError(f"Document {document_ref!r} not found in this conversation's scope")
     return document
 
 
 def list_versions(db: Session, document: Document) -> list[dict]:
-    """Available versions of a document, newest first."""
+    """Available versions of a document, newest first, with user-facing
+    version numbers (1 = oldest available, so 'compare v1 and v3' maps to
+    chronological order regardless of UUIDs)."""
     rows = (
         db.query(
             DocumentVersion.versionId,
             DocumentVersion.createdAt,
-            DocumentVersion.ingested_at,
         )
         .filter(
             DocumentVersion.documentId == document.id,
             DocumentVersion.status == DocumentVersionStatus.AVAILABLE,
         )
-        .order_by(DocumentVersion.createdAt.desc())
+        .order_by(DocumentVersion.createdAt.asc())
         .all()
     )
-    return [
-        {"version_id": str(r.versionId), "created_at": r.createdAt.isoformat() if r.createdAt else None}
-        for r in rows
+    # numbered 1..N chronologically; returned newest-first for display
+    numbered = [
+        {"version_id": str(r.versionId), "version_number": i + 1,
+         "created_at": r.createdAt.isoformat() if r.createdAt else None}
+        for i, r in enumerate(rows)
     ]
+    return list(reversed(numbered))
 
 
 def resolve_versions(
@@ -106,6 +127,16 @@ def resolve_versions(
             return versions[1]["version_id"]
         elif ref.lower() == "latest":
             return versions[0]["version_id"]
+        elif re.fullmatch(r"v?(\d+)", ref.strip(), re.IGNORECASE):
+            # Human-facing version number: v1 = oldest available (chronological).
+            number = int(re.fullmatch(r"v?(\d+)", ref.strip(), re.IGNORECASE).group(1))
+            match = [v["version_id"] for v in versions if v["version_number"] == number]
+            if match:
+                return match[0]
+            raise NotFoundError(
+                f"Version {ref!r} not found — this document has "
+                f"{len(versions)} available version(s), numbered v1 (oldest) to v{len(versions)} (newest)"
+            )
         else:
             match = [v["version_id"] for v in versions if v["version_id"] == ref]
             if match:
@@ -170,29 +201,48 @@ def compare_versions(
     to_version: str | None = None,
     scope: list[str] | None = None,
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    workspace_id: uuid.UUID | None = None,
+    document_ids: list[uuid.UUID] | None = None,
 ) -> dict:
-    """One comparison invocation: resolve → load snapshots → diff → cache."""
-    document = resolve_document(db, organization_id, document_ref)
+    """One comparison invocation: resolve (scope-enforced) → load snapshots →
+    diff → cache.
+
+    Cache semantics (review fix #2): the FULL diff (no scope) is what gets
+    cached; `scope` is applied as a post-filter on the returned copy. A
+    scoped query can therefore never poison the cache for a full query, or
+    vice versa — both hit the same complete diff and get different views of
+    it."""
+    document = resolve_document(db, organization_id, document_ref,
+                                workspace_id=workspace_id, document_ids=document_ids)
     from_v, to_v = resolve_versions(db, document, from_version, to_version)
 
     cached = _cached_diff(db, organization_id, document.id, from_v, to_v)
     if cached is not None:
         logger.info("Version diff cache hit: %s → %s", from_v[:8], to_v[:8])
-        return {**cached, "document": document.document_name, "document_id": str(document.id), "cached": True}
+        full = {**cached, "document": document.document_name, "document_id": str(document.id), "cached": True}
+    else:
+        old_snapshot = _load_snapshot(from_v)
+        new_snapshot = _load_snapshot(to_v)
 
-    old_snapshot = _load_snapshot(from_v)
-    new_snapshot = _load_snapshot(to_v)
+        from services.version_diff.engine import diff_canonical_documents
+        diff = diff_canonical_documents(
+            old_snapshot, new_snapshot,
+            from_version=from_v, to_version=to_v,
+            embed_fn=embed_fn,
+        )
+        full = {**diff.to_dict(), "document": document.document_name, "document_id": str(document.id), "cached": False}
+        try:
+            _store_diff(db, organization_id, document.id, from_v, to_v, diff.to_dict())
+        except Exception as exc:  # cache write must never fail the comparison
+            logger.warning("Diff cache write failed: %s", exc)
+            db.rollback()
 
-    from services.version_diff.engine import diff_canonical_documents
-    diff = diff_canonical_documents(
-        old_snapshot, new_snapshot,
-        from_version=from_v, to_version=to_v,
-        embed_fn=embed_fn, scope=scope,
-    )
-    result = {**diff.to_dict(), "document": document.document_name, "document_id": str(document.id), "cached": False}
-    try:
-        _store_diff(db, organization_id, document.id, from_v, to_v, diff.to_dict())
-    except Exception as exc:  # cache write must never fail the comparison
-        logger.warning("Diff cache write failed: %s", exc)
-        db.rollback()
-    return result
+    if scope:
+        from services.version_diff.engine import filter_diff_result
+        filtered = filter_diff_result(full, scope)
+        filtered["document"] = full["document"]
+        filtered["document_id"] = full["document_id"]
+        filtered["cached"] = full["cached"]
+        filtered["scope"] = scope
+        return filtered
+    return full

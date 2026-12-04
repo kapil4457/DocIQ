@@ -341,3 +341,46 @@ def _cosine(a: list[float], b: list[float]) -> float:
     if not na or not nb:
         return 0.0
     return dot / (na * nb)
+
+
+def filter_diff_result(result: dict, scope: list[str]) -> dict:
+    """Apply a scope filter (section/clause/topic terms) to an ALREADY-COMPUTED
+    full diff. Table entries match when any of their cells (added/removed/
+    changed) contains a scope term — not just element text (review finding:
+    scoped table comparisons)."""
+    terms = [_norm(t) for t in (scope or []) if _norm(t)]
+    if not terms:
+        return result
+
+    def _table_text(table: dict) -> str:
+        parts: list[str] = []
+        parts.extend(str(cell) for row in (table.get("rows_added") or []) for cell in row)
+        parts.extend(str(cell) for row in (table.get("rows_removed") or []) for cell in row)
+        for cell in (table.get("cells_changed") or []):
+            parts.append(str(cell.get("before", "")))
+            parts.append(str(cell.get("after", "")))
+        return " ".join(parts)
+
+    def _entry_matches(entry: dict) -> bool:
+        text = " ".join([
+            entry.get("text_excerpt", "") or "",
+            entry.get("old_text", "") or "",
+            entry.get("new_text", "") or "",
+            _table_text(entry.get("table") or {}),
+        ])
+        return any(t in _norm(text) for t in terms)
+
+    out = {**result}
+    out["added"] = [e for e in result.get("added", []) if _entry_matches(e)]
+    out["removed"] = [e for e in result.get("removed", []) if _entry_matches(e)]
+    out["modified"] = [e for e in result.get("modified", []) if _entry_matches(e)]
+    out["moved"] = [e for e in result.get("moved", []) if _entry_matches(e)]
+    out["tables"] = [t for t in result.get("tables", []) if _entry_matches({"table": t})]
+    out["summary"] = {
+        "added": len(out["added"]),
+        "removed": len(out["removed"]),
+        "modified": len(out["modified"]),
+        "moved": len(out["moved"]),
+        "tables_changed": len(out["tables"]),
+    }
+    return out

@@ -35,7 +35,8 @@ class TestCompareVersionsTool(unittest.TestCase):
         captured = {}
 
         def fake_compare(db, organization_id, document_ref, from_version=None,
-                         to_version=None, scope=None, embed_fn=None):
+                         to_version=None, scope=None, embed_fn=None,
+                         workspace_id=None, document_ids=None):
             captured.update({
                 "document_ref": document_ref, "from": from_version,
                 "to": to_version, "scope": scope,
