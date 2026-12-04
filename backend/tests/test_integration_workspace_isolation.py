@@ -187,6 +187,39 @@ class WorkspaceIsolationIntegration(unittest.TestCase):
                 self.db, self.doc_a, rid,
                 self._fake_user(member, "participant", self.org_a), "resolved")
 
+    def test_sql_tool_transaction_is_actually_read_only(self):
+        # Regression (review round 3, empirical): SET LOCAL
+        # default_transaction_read_only does NOT flip the current
+        # transaction's mode (CREATE TABLE succeeded under it) — only the
+        # transaction-scoped GUC `transaction_read_only` does. This pins the
+        # enforcement at the database level. The write attempt runs inside a
+        # SAVEPOINT so its failure doesn't abort the surrounding transaction
+        # (a failed statement poisons the rest of the transaction otherwise).
+        from sqlalchemy import text as sql_text
+
+        from database.db_engine import engine  # backend engine (same database)
+
+        with engine.begin() as connection:
+            connection.execute(sql_text("CREATE TEMP VIEW _ro_probe AS SELECT 1 AS x"))
+            connection.execute(sql_text("SET LOCAL statement_timeout = 5000"))
+            connection.execute(sql_text("SET LOCAL transaction_read_only = on"))
+            mode = connection.execute(sql_text("SHOW transaction_read_only")).scalar()
+            self.assertEqual(mode, "on")
+
+            write_failed = False
+            sp = connection.begin_nested()
+            try:
+                connection.execute(sql_text("CREATE TEMP TABLE _ro_probe_write (a int)"))
+                sp.commit()
+            except Exception:
+                sp.rollback()
+                write_failed = True
+            self.assertTrue(write_failed, "writes must be rejected in the read-only transaction")
+
+            # reads still work after the rejected write
+            row = connection.execute(sql_text("SELECT x FROM _ro_probe")).scalar()
+            self.assertEqual(row, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

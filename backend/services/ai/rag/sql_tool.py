@@ -287,7 +287,12 @@ def run_scoped_query(
                 db.execute(text(f"DROP VIEW IF EXISTS {name}"))
                 db.execute(text(f"CREATE TEMP VIEW {name} AS {ddl}"))
             db.execute(text(f"SET LOCAL statement_timeout = {_STATEMENT_TIMEOUT_MS}"))
-            db.execute(text("SET LOCAL default_transaction_read_only = on"))
+            # transaction_read_only (NOT default_transaction_read_only): the
+            # latter only seeds FUTURE transactions — the current one stays
+            # read-write (verified empirically: CREATE TABLE succeeds). The
+            # transaction-scoped GUC actually flips this transaction's mode,
+            # so the model-generated SELECT is database-enforced read-only.
+            db.execute(text("SET LOCAL transaction_read_only = on"))
             rows = db.execute(text(wrapped)).mappings().all()
     finally:
         db.close()

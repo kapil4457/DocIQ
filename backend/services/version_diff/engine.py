@@ -187,14 +187,44 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
         def _match_type(element: dict) -> str:
             return "table" if element.get("table_data") else str(element.get("element_type", "?"))
 
-        candidates: list[tuple[int, int]] = [
-            (oi, ni)
-            for oi in remaining_old
-            for ni in remaining_new
-            if _match_type(old_elements[oi]) == _match_type(new_elements[ni])
-        ][: _MAX_EMBED_ITEMS]
-        old_texts = [_semantic_text(old_elements[oi]) for oi, _ in candidates]
-        new_texts = [_semantic_text(new_elements[ni]) for _, ni in candidates]
+        # Embed UNIQUE element texts PER SIDE (capped per side, not per pair —
+        # the pair cap stranded all but the first few old elements of large
+        # documents, misclassifying them as added/removed). Repeated texts are
+        # deduplicated; elements past the cap fall to added/removed (bounded
+        # cost per diff).
+        old_texts: list[str] = []
+        old_vec_index: dict[int, int] = {}
+        seen: dict[str, int] = {}
+        for oi in remaining_old:
+            t = _semantic_text(old_elements[oi])
+            idx = seen.get(t)
+            if idx is None:
+                idx = len(old_texts)
+                seen[t] = idx
+                old_texts.append(t)
+            old_vec_index[oi] = idx
+        new_texts: list[str] = []
+        new_vec_index: dict[int, int] = {}
+        seen_new: dict[str, int] = {}
+        for ni in remaining_new:
+            t = _semantic_text(new_elements[ni])
+            idx = seen_new.get(t)
+            if idx is None:
+                idx = len(new_texts)
+                seen_new[t] = idx
+                new_texts.append(t)
+            new_vec_index[ni] = idx
+        if len(old_texts) > _MAX_EMBED_ITEMS or len(new_texts) > _MAX_EMBED_ITEMS:
+            logger.warning(
+                "Version diff: %d/%d unique texts exceed the semantic cap (%d) — "
+                "excess unmatched elements fall to added/removed",
+                len(old_texts), len(new_texts), _MAX_EMBED_ITEMS,
+            )
+        old_texts = old_texts[: _MAX_EMBED_ITEMS]
+        new_texts = new_texts[: _MAX_EMBED_ITEMS]
+        # drop index entries beyond the caps
+        old_vec_index = {k: v for k, v in old_vec_index.items() if v < len(old_texts)}
+        new_vec_index = {k: v for k, v in new_vec_index.items() if v < len(new_texts)}
         try:
             old_vecs = embed_fn(old_texts)
             new_vecs = embed_fn(new_texts)
@@ -203,10 +233,18 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
             old_vecs = new_vecs = None
         if old_vecs and new_vecs:
             scored = []
-            for idx, (oi, ni) in enumerate(candidates):
-                sim = _cosine(old_vecs[idx], new_vecs[idx])
-                if sim >= _SIM_THRESHOLD:
-                    scored.append((sim, oi, ni))
+            for oi in remaining_old:
+                if oi not in old_vec_index:
+                    continue
+                old_vec = old_vecs[old_vec_index[oi]]
+                for ni in remaining_new:
+                    if ni not in new_vec_index:
+                        continue
+                    if _match_type(old_elements[oi]) != _match_type(new_elements[ni]):
+                        continue
+                    sim = _cosine(old_vec, new_vecs[new_vec_index[ni]])
+                    if sim >= _SIM_THRESHOLD:
+                        scored.append((sim, oi, ni))
             scored.sort(reverse=True)
             used_old: set[int] = set()
             used_new: set[int] = set()

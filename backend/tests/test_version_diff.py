@@ -40,16 +40,17 @@ def _same_vectors(texts):
     return [[1.0] * 4 for _ in texts]
 
 
-def _bag_embedder(texts, buckets: int = 32):
+def _bag_embedder(texts, buckets: int = 128):
     """Realistic fake: word-hash bag-of-words vectors. Cosine similarity then
     tracks token overlap, like a real embedding â€” NOT identical-for-everything
     (which would mask real matching bugs)."""
     import re as _re
+    import zlib as _zlib
 
     def vec(t):
         v = [0.0] * buckets
         for w in _re.findall(r"[a-z0-9]+", t.lower()):
-            v[hash(w) % buckets] += 1.0
+            v[_zlib.crc32(w.encode()) % buckets] += 1.0
         norm = sum(x * x for x in v) ** 0.5 or 1.0
         return [x / norm for x in v]
 
@@ -289,6 +290,40 @@ class TestScopeFiltering(unittest.TestCase):
         self.assertEqual(len(diff.added), 1)
         self.assertEqual(len(diff.removed), 1)
         self.assertEqual(len(diff.modified), 0)
+
+    def test_large_document_all_pairs_considered(self):
+        # Regression (review): the OLD candidate cap limited PAIRS, so with
+        # 100 unmatched old × 100 new elements only the first ~4 old elements
+        # ever got semantically considered — the rest misclassified as
+        # added/removed. The per-side cap must embed every unique text so
+        # element #100 still finds its counterpart.
+        n = 100
+        # Rich texts: ~10 shared tokens per pair vs 3-4 differing — similarity
+        # within a pair is robustly high, across pairs robustly low (like a
+        # real embedder), so marginal bucket collisions can't flip results.
+        old_elements = [
+            _el(f"o{i}", "text",
+                f"Section about topic T{i}: the supplier must deliver the "
+                f"ordered goods within {i} days after order confirmation", i)
+            for i in range(n)
+        ]
+        new_elements = [
+            _el(f"n{i}", "text",
+                f"Section about topic T{i}: the supplier is required to "
+                f"deliver the ordered goods within {i} days following order confirmation", i)
+            for i in range(n)
+        ]
+        diff = diff_canonical_documents(
+            _doc(old_elements), _doc(new_elements),
+            from_version="v1", to_version="v2",
+            embed_fn=_bag_embedder,  # pair-similar ≈ 0.86, cross-pair ≈ 0.6
+        )
+        self.assertEqual(diff.summary["added"], 0, "stranded old elements must not be reported added")
+        self.assertEqual(diff.summary["removed"], 0)
+        self.assertEqual(diff.summary["modified"], n, "every old element must find its counterpart")
+        # all pairs matched across the FULL element range, not just the first few
+        self.assertEqual({m["element_id"] for m in diff.modified},
+                         {f"n{i}" for i in range(n)})
 
     def test_tables_only_match_tables(self):
         # A table and an unrelated table-like text stay separated; two tables
