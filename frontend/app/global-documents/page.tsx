@@ -728,7 +728,9 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                 <th className="px-4 py-3 text-left font-medium text-zinc-700 dark:text-zinc-300">Versions</th>
               )}
               <th className="px-4 py-3 text-left font-medium text-zinc-700 dark:text-zinc-300">Created</th>
-              <th className="px-4 py-3 text-right font-medium text-zinc-700 dark:text-zinc-300 w-32">Actions</th>
+              {isAdmin && (
+                <th className="px-4 py-3 text-right font-medium text-zinc-700 dark:text-zinc-300 w-32">Actions</th>
+              )}
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
@@ -779,9 +781,9 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                     <td className="px-4 py-3 text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
                       {new Date(doc.createdAt).toLocaleDateString()}
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="flex items-center justify-end gap-1">
-                        {isAdmin && (
+                    {isAdmin && (
+                      <td className="px-4 py-3 text-right">
+                        <div className="flex items-center justify-end gap-1">
                           <Button
                             variant="ghost"
                             size="icon"
@@ -791,9 +793,9 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                           >
                             <Trash2 className="size-4" />
                           </Button>
-                        )}
-                      </div>
-                    </td>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                   {isAdmin && expandedId === doc.documentId && (
                     <tr className="border-b border-zinc-100 dark:border-zinc-800/50 animate-in rise-in-sm duration-300 ease-out-soft">

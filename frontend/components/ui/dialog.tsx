@@ -58,7 +58,7 @@ function DialogTitle({ className, ...props }: React.ComponentProps<"h2">) {
 }
 
 function DialogDescription({ className, ...props }: React.ComponentProps<"p">) {
-  return <p className={cn("text-sm text-zinc-500 dark:text-zinc-400", className)} {...props} />;
+  return <p className={cn("text-sm text-zinc-500 break-words dark:text-zinc-400", className)} {...props} />;
 }
 
 function DialogClose({ onClose }: { onClose: () => void }) {
