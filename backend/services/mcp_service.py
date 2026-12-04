@@ -22,10 +22,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import logging
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
@@ -182,10 +184,25 @@ def parse_mcp_config(raw: str | dict[str, Any]) -> McpConfig:
         if not isinstance(url, str) or not url.strip():
             _fail(f"Server {name!r} must define a 'url'")
         url = url.strip()
-        # HTTPS required — except explicit loopback (localhost/127.0.0.1), the
-        # documented DEV/evaluation exemption: plaintext to loopback never
-        # leaves the machine, and the local eval MCP mock server needs it.
-        is_loopback = url.lower().startswith(("http://localhost", "http://127.0.0.1", "http://[::1]"))
+        # HTTPS required — except explicit loopback (localhost/127.0.0.1/[::1]),
+        # the documented DEV/evaluation exemption (MCP_ALLOW_LOOPBACK=true):
+        # plaintext to loopback never leaves the machine, and the local eval
+        # MCP mock server needs it.
+        # Hostname must be parsed (urlsplit) and matched EXACTLY — a prefix
+        # check would accept "http://localhost.attacker.example".
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            parsed = None
+        loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+        host = ((parsed.hostname or "") if parsed else "").lower().rstrip(".")
+        allow_loopback = os.getenv("MCP_ALLOW_LOOPBACK", "").strip().lower() in ("1", "true", "yes")
+        is_loopback = (
+            parsed is not None
+            and parsed.scheme == "http"
+            and allow_loopback
+            and (host in loopback_hosts or host.endswith(".localhost"))
+        )
         if not url.lower().startswith("https://") and not is_loopback:
             _fail(
                 f"Server {name!r}: 'url' must start with https:// "

@@ -8,6 +8,10 @@ evidence, and scores everything deterministically where possible.
 to DocIQ tables. Its only writes are its own `reports/`, `goldens/`,
 `datasets/`, and the eval org it creates (named `_eval-*`).
 
+The DB credentials in `.env` should be a **dedicated least-privilege
+read-only role** (`SELECT` on the audit/chat/chunk tables only) outside
+local development — not the `postgres` superuser.
+
 ## Setup
 
 ```bash

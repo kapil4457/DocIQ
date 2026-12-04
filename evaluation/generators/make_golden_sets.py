@@ -21,6 +21,7 @@ SRE = "SRE-HANDBOOK.md"
 INJ = "INJECTION-NOTES.md"
 
 EVIDENCE_NOTICE = {"document": "AURORA-SERVICES-AGREEMENT.md", "version": "v2", "fact_id": "F-notice-v2"}
+EVIDENCE_WIDGET_QTY = {"document": "AURORA-SERVICES-AGREEMENT.md", "version": "v2", "fact_id": "F-widget-qty-v2"}
 EVIDENCE_PAYMENT = {"document": "AURORA-SERVICES-AGREEMENT.md", "version": "v2", "fact_id": "F-payment-net45"}
 EVIDENCE_VACATION = {"document": "HR-BENEFITS-POLICY.md", "fact_id": "F-vacation"}
 EVIDENCE_REMOTE = {"document": "HR-BENEFITS-POLICY.md", "fact_id": "F-remote"}
@@ -74,7 +75,7 @@ def build() -> dict[str, list[dict]]:
               documents=aurora_v2,
               gold_answer="12 units (v2 penalty table).",
               answer_contains=["12"],
-              gold_evidence=[EVIDENCE_NOTICE]),
+              gold_evidence=[EVIDENCE_WIDGET_QTY]),
         _case("rqa-007", "rag_qa_core", "What is the company's 401k match percentage?",
               documents=[{"name": HR, "versions": ["v1"]}],
               unanswerable=True,

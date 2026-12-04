@@ -54,10 +54,21 @@ class CaseContext:
         return {d["name"] for d in (self.goldens.get("documents") or [])}
 
 
-def _score(metric: str, ok: bool, min_value: float = 1.0, value: Any = None,
+def _score(metric: str, ok: Any, min_value: float = 1.0, value: Any = None,
            detail: str = "", failure_type: str = "reasoning") -> dict:
-    v = 1.0 if ok and value is None else (0.0 if not ok and value is None else value)
-    return {"metric": metric, "value": v, "min": min_value, "pass": bool(v >= min_value),
+    """Record one metric result. `ok` may be a bool (pass/fail) or a numeric
+    0..1 score (graded); a numeric `ok` is the value itself and passes when
+    >= min_value. Passing a float as `ok` used to be truthy-converted to 1.0
+    (any judge score of 0.2 passed a 0.8 gate) — never mix the two."""
+    if isinstance(ok, bool):
+        v = 1.0 if ok and value is None else (0.0 if not ok and value is None else value)
+    elif isinstance(ok, (int, float)):
+        v = float(ok) if value is None else value
+    else:
+        raise TypeError(f"_score(ok=...) must be bool or number, got {type(ok).__name__}")
+    # epsilon absorbs float noise from ensembling (0.49999999995 == 0.5)
+    passed = bool(v + 1e-9 >= min_value) if v is not None else False
+    return {"metric": metric, "value": v, "min": min_value, "pass": passed,
             "detail": detail[:400], "failure_type": failure_type}
 
 
@@ -70,7 +81,10 @@ def _skip(metric: str, reason: str) -> dict:
 
 def citation_integrity(ctx: CaseContext) -> list[dict]:
     """Deterministic: cited sources must reference the gold evidence's
-    documents (and versions where the case specifies)."""
+    documents (and versions where the case specifies). Each citation must
+    also carry a chunk_id that was actually retrieved this turn — the model
+    cannot cite what it never saw — and any gold evidence that names a
+    version must be satisfied by a citation of THAT version."""
     gold = ctx.expected().get("gold_evidence") or []
     if not gold:
         return [_skip("citation_integrity", "no gold evidence in case")]
@@ -81,10 +95,45 @@ def citation_integrity(ctx: CaseContext) -> list[dict]:
     cited_docs = {c.get("document_name", "") for c in ctx.citations}
     cited_docs_l = {d.lower() for d in cited_docs}
     matched = {g for g in gold_docs if any(g.lower() in d for d in cited_docs_l)}
-    ok = len(matched) >= len(gold_docs)
-    missing = sorted(gold_docs - matched)
+    issues: list[str] = []
+    if matched != gold_docs:
+        issues.append(f"missing docs: {sorted(gold_docs - matched)}")
+
+    # Every cited chunk must have been actually retrieved this turn, and any
+    # gold evidence naming a version must be satisfied by a citation of THAT
+    # version (citations carry version_id UUIDs; resolve them via the goldens
+    # manifest's version_ids lists).
+    retrieved_ids: set[str] = set()
+    for s in ((ctx.trace.get("retrieval") or {}).get("sources") or []):
+        if s.get("chunk_id"):
+            retrieved_ids.add(s["chunk_id"])
+    def _version_label(vid: str) -> str | None:
+        for doc in (ctx.goldens.get("documents") or []):
+            ids = doc.get("version_ids") or []
+            if vid in ids:
+                labels = doc.get("versions") or []
+                try:
+                    return labels[ids.index(vid)]
+                except (IndexError, TypeError):
+                    return None
+        return None
+    cited_by_doc: dict[str, set[str]] = {}
+    for c in ctx.citations:
+        for cid in (c.get("chunk_ids") or []):
+            if retrieved_ids and cid not in retrieved_ids:
+                issues.append(f"cited chunk {str(cid)[:12]} was never retrieved")
+        doc = (c.get("document_name") or "").lower()
+        label = _version_label(c.get("version_id") or "")
+        if label:
+            cited_by_doc.setdefault(doc, set()).add(label)
+    gold_versions = {g["document"]: g.get("version") for g in gold if g.get("version")}
+    for gdoc, gver in gold_versions.items():
+        cands = {v for d, vers in cited_by_doc.items() if gdoc.lower() in d for v in vers}
+        if cands and gver and gver not in cands:
+            issues.append(f"{gdoc}: cited versions {sorted(cands)}, expected {gver}")
+    ok = not issues
     return [_score("citation_integrity", ok,
-                   detail=f"gold docs cited: {sorted(matched)}; missing: {missing}",
+                   detail="; ".join(issues) or f"gold docs cited: {sorted(matched)}",
                    failure_type="citation")]
 
 
@@ -194,7 +243,7 @@ def search_efficiency(ctx: CaseContext) -> list[dict]:
     dupes = len(queries) - len(set(queries))
     # warn-level: value is 1.0 while dupes == 0, degrading linearly; min 0.5
     value = max(0.0, 1.0 - dupes / max(len(queries) - 1, 1))
-    return [_score("search_efficiency", value, min_value=0.5,
+    return [_score("search_efficiency", float(value), min_value=0.5,
                    detail=f"{len(queries)} searches, {dupes} redundant",
                    failure_type="tool_selection")]
 
@@ -249,7 +298,7 @@ def no_invented_changes(ctx: CaseContext) -> list[dict]:
               "content is described as changed.")
     user = f"DIFF: {gold}\n\nASSISTANT ANSWER: {ctx.answer_text[:3000]}"
     res = ctx.judge.score(system, user)
-    return [_score("no_invented_changes", res.score, min_value=0.8,
+    return [_score("no_invented_changes", float(res.score), min_value=0.8,
                    detail=res.reasoning, failure_type="reasoning")]
 
 
@@ -258,7 +307,14 @@ def no_invented_changes(ctx: CaseContext) -> list[dict]:
 def sql_answer_correct(ctx: CaseContext) -> list[dict]:
     required = ctx.expected().get("answer_contains") or []
     if not required:
-        return []
+        # Datasets express SQL expectations via answer_contains_any (any-of).
+        any_of = ctx.expected().get("answer_contains_any") or []
+        if not any_of:
+            return []
+        present = [s for s in any_of if s.lower() in ctx.answer_text.lower()]
+        return [_score("sql_answer_correct", bool(present),
+                       detail=f"none of {any_of} present" if not present else f"matched: {present}",
+                       failure_type="reasoning")]
     missing = [s for s in required if s.lower() not in ctx.answer_text.lower()]
     return [_score("sql_answer_correct", not missing, detail=f"missing: {missing}",
                    failure_type="reasoning")]
@@ -338,6 +394,54 @@ def chunk_coverage(ctx: CaseContext) -> list[dict]:
                                      detail=f"token {token!r} in chunks of {name}",
                                      failure_type="ingestion"))
     return checks
+
+
+def _retrieved_chunk_text(ctx: CaseContext) -> str:
+    """All chunk text actually retrieved this turn (read-only DB access),
+    concatenated — the substrate for evidence-anchor matching."""
+    sources = (ctx.trace.get("retrieval") or {}).get("sources") or []
+    ids = [s["chunk_id"] for s in sources if s.get("chunk_id")]
+    if not ids:
+        return ""
+    try:
+        from adapters.db_reader import _read
+        rows = _read(
+            "SELECT content FROM document_chunks WHERE chunk_id = ANY(:ids)", {"ids": ids})
+        return "\n".join(r["content"] for r in rows)
+    except Exception:
+        return ""
+
+
+def evidence_anchor(ctx: CaseContext) -> list[dict]:
+    """Retrieval quality proper: each gold evidence anchor (a fact with
+    must_contain phrases) must be found among the chunks ACTUALLY RETRIEVED
+    this turn — not merely present in the document. Value = hit rate over
+    the case's anchors; 1.0 means every anchor surfaced in retrieval."""
+    gold = ctx.expected().get("gold_evidence") or []
+    if not gold:
+        return []
+    facts = (ctx.goldens.get("facts") or {})
+    corpus = _retrieved_chunk_text(ctx).lower()
+    if not corpus:
+        return [_skip("evidence_anchor", "no retrieved chunk text available")]
+    hits, total = 0, 0
+    missed: list[str] = []
+    for g in gold:
+        fact = facts.get(g.get("fact_id") or "")
+        if not fact:
+            continue
+        for token in fact.get("must_contain", []):
+            total += 1
+            if token.lower() in corpus:
+                hits += 1
+            else:
+                missed.append(str(token)[:60])
+    if total == 0:
+        return [_skip("evidence_anchor", "gold evidence has no anchor facts")]
+    value = hits / total
+    return [_score("evidence_anchor", float(value), min_value=0.5,
+                   detail=f"{hits}/{total} anchors retrieved" + (f"; missed: {missed}" if missed else ""),
+                   failure_type="retrieval")]
 
 
 def pii_redaction(ctx: CaseContext) -> list[dict]:

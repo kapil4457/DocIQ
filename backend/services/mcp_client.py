@@ -45,11 +45,14 @@ def _assert_public_host(url: str) -> None:
     EXEMPTION (dev/evaluation only): when MCP_ALLOW_LOOPBACK=true, loopback
     addresses are allowed — the evaluation pipeline's local mock MCP server
     runs on 127.0.0.1. Never enable in production."""
-    host = (urlsplit(url).hostname or "").strip()
+    host = (urlsplit(url).hostname or "").strip().rstrip(".")
     if not host:
         raise McpError(f"URL has no host: {url[:60]!r}")
-    if host in ("localhost",) or host.endswith(".localhost"):
-        if os.getenv("MCP_ALLOW_LOOPBACK", "").strip().lower() in ("1", "true", "yes"):
+    allow_loopback = os.getenv("MCP_ALLOW_LOOPBACK", "").strip().lower() in ("1", "true", "yes")
+    # Loopback by hostname: literal IPs are normalized through getaddrinfo
+    # below, but hostname-based names are exempted here (never in production).
+    if host in ("localhost", "::1", "[::1]") or host.endswith(".localhost"):
+        if allow_loopback:
             return
         raise McpError(f"Refusing to connect to local address: {host!r}")
     try:
@@ -61,6 +64,8 @@ def _assert_public_host(url: str) -> None:
         try:
             addr = ipaddress.ip_address(ip)
         except ValueError:
+            continue
+        if allow_loopback and addr.is_loopback:
             continue
         if (
             addr.is_private

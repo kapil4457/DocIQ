@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import time
 from pathlib import Path
@@ -22,17 +23,20 @@ def write_report(reports_dir: Path, suite: str, report: dict) -> Path:
 
 def render_html(report: dict) -> str:
     s = report["summary"]
+    # Metric details embed model answer text and error strings — escape
+    # everything interpolated into the report (answer text is untrusted).
+    esc = lambda v: html.escape(str(v), quote=False)
     rows = []
     for r in report["results"][:50]:
         color = {"pass": "var(--pass)", "fail": "var(--fail)", "error": "var(--warn)"}.get(r["status"], "var(--muted)")
         fails = [f"{x['metric']}: {x['detail']}" for x in r.get("scores", []) if x.get("pass") is False]
-        rows.append(f"<tr><td>{r['id']}</td><td style='color:{color};font-weight:600'>{r['status']}</td>"
-                    f"<td>{r.get('failure_type') or '—'}</td><td>{'; '.join(fails) or '—'}</td></tr>")
+        rows.append(f"<tr><td>{esc(r['id'])}</td><td style='color:{color};font-weight:600'>{esc(r['status'])}</td>"
+                    f"<td>{esc(r.get('failure_type') or '—')}</td><td>{esc('; '.join(fails) or '—')}</td></tr>")
     metrics = "".join(
-        f"<div class='tile'><b>{m}</b><span>{v['mean']:.2f}</span><small>n={v['n']}</small></div>"
+        f"<div class='tile'><b>{esc(m)}</b><span>{v['mean']:.2f}</span><small>n={v['n']}</small></div>"
         for m, v in s.get("metrics", {}).items())
-    failure_rows = "".join(f"<li><b>{k}</b> × {v}</li>" for k, v in s.get("failure_types", {}).items()) or "<li>none</li>"
-    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{report['suite']} report</title>
+    failure_rows = "".join(f"<li><b>{esc(k)}</b> × {v}</li>" for k, v in s.get("failure_types", {}).items()) or "<li>none</li>"
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{esc(report['suite'])} report</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 2rem; background: #f7f8fa; color: #1a1d23; }}
 h1 {{ font-size: 1.5rem; }} .grid {{ display: flex; gap: 1rem; flex-wrap: wrap; margin: 1rem 0; }}
@@ -43,8 +47,8 @@ table {{ border-collapse: collapse; width: 100%; font-size: 13px; }}
 td, th {{ border-bottom: 1px solid #e2e6ec; padding: .5rem; text-align: left; }}
 .meta {{ color: #5b6472; font-size: .85rem; }}
 </style></head><body>
-<h1>{report['suite']} — {report['mode']}</h1>
-<p class="meta">{report.get('run_meta', {}).get('started_at', '')} · dataset {report.get('run_meta', {}).get('dataset_version', '?')} · commit {report.get('run_meta', {}).get('commit_sha', '?')} · cost {s.get('cost', {})}</p>
+<h1>{esc(report['suite'])} — {esc(report['mode'])}</h1>
+<p class="meta">{esc(report.get('run_meta', {}).get('started_at', ''))} · dataset {esc(report.get('run_meta', {}).get('dataset_version', '?'))} · commit {esc(report.get('run_meta', {}).get('commit_sha', '?'))} · cost {esc(s.get('cost', {}))}</p>
 <div class="grid">
   <div class="tile"><b>cases</b><span>{s['cases']}</span></div>
   <div class="tile"><b>pass</b><span style="color:var(--pass)">{s['pass']}</span></div>
@@ -74,7 +78,9 @@ def pin_baseline(suite: str, report: dict) -> Path:
 
 def check_gate(suite: str, report: dict, tolerance: float = 0.05) -> list[str]:
     """Returns a list of violations (empty = gate passes). Only meaningful
-    against a pinned baseline from a reviewed run."""
+    against a pinned baseline from a reviewed run. The baseline is only
+    comparable when the dataset version matches — a changed corpus silently
+    shifts every metric, so a mismatch is itself a violation."""
     path = CONF.reports_dir / "baseline.json"
     if not path.exists():
         return [f"no baseline pinned for gate ({path}) — run `evaluation pin <suite>` first"]
@@ -82,6 +88,11 @@ def check_gate(suite: str, report: dict, tolerance: float = 0.05) -> list[str]:
     if not baseline:
         return [f"no baseline for suite {suite}"]
     violations = []
+    current_dv = (report.get("run_meta") or {}).get("dataset_version")
+    if baseline.get("dataset_version") and current_dv and current_dv != baseline["dataset_version"]:
+        violations.append(
+            f"dataset_version changed since baseline: {baseline['dataset_version'][:12]} → "
+            f"{current_dv[:12]} — re-pin the baseline before gating")
     pr = report["summary"]["pass_rate"]
     if pr < baseline["pass_rate"] - tolerance:
         violations.append(f"pass_rate {pr:.2f} < baseline {baseline['pass_rate']:.2f} - {tolerance}")

@@ -15,7 +15,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = []
+# `uv pip install -e ".[judges]"` enables the G-Eval correctness scorer
+# (heavy dependency; everything else degrades to a graceful skip without it).
+judges = [
+    "deepeval>=0.21",
+]
 
 [tool.uv]
 package = false

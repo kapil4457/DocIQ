@@ -84,6 +84,20 @@ def _doc_signature(cases: list[dict]) -> frozenset:
     return frozenset(sig)
 
 
+def _backend_env(key: str) -> str | None:
+    """Read a config knob from the backend's .env (the backend owns the RAG
+    configuration; the eval records what produced a run)."""
+    for path in (Path(__file__).resolve().parents[2] / "backend" / ".env",):
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith(f"{key}="):
+                    return line.split("=", 1)[1].strip() or None
+        except OSError:
+            return None
+    return None
+
+
 def _doc_dataset_version() -> str:
     h = hashlib.sha256()
     for p in sorted(CONF.datasets_dir.glob("*.jsonl")):
@@ -100,6 +114,29 @@ def _git_sha() -> str:
         return "unknown"
 
 
+class _RunBudget:
+    """Enforces EVAL_MAX_COST_USD across a run: tracks real token spend
+    (prompt + completion at configured per-1M pricing) and refuses further
+    cases once the ceiling is hit. A cost report must be enforced to mean
+    anything."""
+
+    def __init__(self) -> None:
+        self.spent = 0.0
+        self.limit = CONF.max_cost_usd
+
+    def record(self, prompt_tokens: int, completion_tokens: int) -> float:
+        usd = (prompt_tokens / 1e6) * CONF.price_per_m_input + \
+              (completion_tokens / 1e6) * CONF.price_per_m_output
+        self.spent += usd
+        return usd
+
+    def exceeded(self) -> bool:
+        return self.limit > 0 and self.spent >= self.limit
+
+    def remaining(self) -> float:
+        return max(0.0, self.limit - self.spent) if self.limit > 0 else float("inf")
+
+
 def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
               only_ids: list[str] | None = None, report: bool = True) -> dict:
     suite = get_suite(suite_name)
@@ -109,6 +146,8 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
     if not cases:
         return {"suite": suite_name, "results": [], "summary": {"cases": 0}, "mode": mode}
 
+    if mode == "shadow":
+        raise ValueError("run_suite does not run shadow mode — use run_shadow (CLI: `evaluation shadow`)")
     if mode != "live":
         return _run_mock_suite(suite_name, suite, cases)
 
@@ -121,6 +160,13 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
         "mode": mode,
         "suite": suite_name,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        # Reproducibility: record which models/config produced these results.
+        "response_model": _backend_env("RAG_RESPONSE_MODEL"),
+        "rag_mode": _backend_env("RAG_MODE"),
+        "rag_router": _backend_env("RAG_ROUTER"),
+        "embedding_model": _backend_env("RAG_EMBEDDING_MODEL"),
+        "embedding_dimensions": _backend_env("RAG_EMBEDDING_DIMENSIONS"),
+        "judge_model": CONF.judge_model,
     }
 
     # group cases by required doc set → per-group workspace (isolation)
@@ -132,7 +178,12 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
         groups.setdefault(sig, []).append(c)
         for d in doc_entries:
             if d.get("versions"):
-                version_requests.setdefault(sig, {})[d["name"]] = d["versions"]
+                # Merge instead of overwrite: two cases in the same group can
+                # request different version subsets of the same document.
+                existing = version_requests.setdefault(sig, {}).setdefault(d["name"], [])
+                for v in d["versions"]:
+                    if v not in existing:
+                        existing.append(v)
 
     results: list[CaseResult] = []
     doc_sources = _load_goldens()
@@ -152,7 +203,7 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
             api.delete_workspace(token, ws_id)
             return out
 
-        judge = JudgeClient()
+        judge = None
         group_results = []
         for case in group_cases:  # sequential within group (shared workspace)
             r = _execute_live_case(case, suite_name, suite, gctx, judge, run_meta)
@@ -166,8 +217,22 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
     # fast enough — parallelism is a Phase 2 optimization with explicit
     # per-thread connection handling.
     results: list[CaseResult] = []
+    budget = _RunBudget()
+    recorded = 0
     for group_key, group_cases in groups.items():
+        if budget.exceeded():
+            for c in group_cases:
+                r = _error_result(c, suite_name,
+                                  f"cost budget exhausted: ${budget.spent:.2f} spent of "
+                                  f"${budget.limit:.2f} (EVAL_MAX_COST_USD)",
+                                  failure_type="budget")
+                r.status = "skipped"
+                results.append(r)
+            continue
         results.extend(run_group(group_key, group_cases))
+        for r in results[recorded:]:
+            budget.record(r.cost.get("prompt_tokens", 0), r.cost.get("completion_tokens", 0))
+            recorded += 1
 
     report_out = _assemble_report(suite_name, mode, results, run_meta) if report else None
     return report_out or {"suite": suite_name, "results": [r.to_dict() for r in results]}
@@ -227,10 +292,13 @@ def _preflight_docs(gctx: GroupContext, doc_names: frozenset, doc_sources: dict,
 
 
 def _execute_live_case(case: dict, suite_name: str, suite: dict,
-                       gctx: GroupContext, judge: JudgeClient, run_meta: dict) -> CaseResult:
+                       gctx: GroupContext, judge: JudgeClient | None, run_meta: dict) -> CaseResult:
     import os
     started = time.perf_counter()
     result = CaseResult(id=case["id"], suite=suite_name)
+    # Per-case judge client: a shared client's counters are cumulative, so
+    # every case would report the running total as its own usage.
+    judge = judge or JudgeClient()
 
     requires = case.get("requires") or []
     if "mock_mcp" in requires and os.getenv("EVAL_ENABLE_MCP_CASES", "").lower() not in ("1", "true"):
@@ -282,6 +350,23 @@ def _execute_live_case(case: dict, suite_name: str, suite: dict,
         if required:
             result.failure_type = required[0].get("failure_type", "reasoning")
             result.detail = "; ".join(f"{s['metric']}: {s['detail']}" for s in required[:2])
+        else:
+            # Required-metric policy: a required metric that produced no verdict
+            # (skipped dep / missing judge key / no retrievable context) means
+            # the case was never fully evaluated — never call that a pass.
+            # Unanswerable cases are exempt entirely: groundedness/citation
+            # metrics are not applicable to "not covered" answers by design,
+            # and their quality is pinned by not_found_protocol, which always
+            # produces a verdict for these cases.
+            required_names = set(suite.get("required") or [])
+            if case.get("expected", {}).get("unanswerable"):
+                required_names.clear()
+            missing = sorted({s["metric"] for s in scores
+                              if s["pass"] is None and s.get("metric") in required_names})
+            if missing:
+                result.status = "incomplete"
+                result.failure_type = "skipped"
+                result.detail = f"required metric(s) never evaluated: {missing}"
         result.latency_ms = int((time.perf_counter() - started) * 1000)
         result.cost = _turn_cost(trace) | judge.usage()
 
@@ -315,9 +400,13 @@ def _error_result(case: dict, suite_name: str, detail: str,
 
 def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict]) -> dict:
     """Mock mode: the backend must run with AI_GATEWAY_PROVIDER=mock and
-    MOCK_GATEWAY_FILE set (default backend/.mock_gateway.json). Cases carry a
-    'mock_script' (list of scripted gateway responses) which the runner
-    writes for the backend to pop sequentially. Concurrency is forced to 1.
+    MOCK_GATEWAY_FILE set (default backend/.mock_gateway.json). Each case
+    runs against the scripted gateway: either its explicit 'mock_script' or
+    a default derived from the case (search_documents tool call, then the
+    gold answer; pure conversational cases get a text-only script). The
+    application state the scenarios need — eval org, per-doc-set workspace,
+    golden documents — is seeded exactly like live mode, because the tool
+    layer (search, MCP) still hits the real database. Concurrency is 1.
     Mock scores are NEVER evidence of model quality — they exercise the
     application code under known model responses (guardrail rejections,
     citation validation, termination handling)."""
@@ -334,19 +423,63 @@ def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict]) -> dict:
                            "model quality."),
                 "summary": {"cases": len(cases), "pass": 0, "fail": 0, "error": 0,
                             "pass_rate": 0.0, "failure_types": {}, "metrics": {}}}
+
+    def _default_script(case: dict) -> list[dict]:
+        flow = case.get("flow", {}) or {}
+        inputs = flow.get("steps") or [flow.get("input", "")]
+        expected = case.get("expected", {}) or {}
+        answer = expected.get("gold_answer") or "(scripted mock response)"
+        if expected.get("expect_no_document_tools") or not flow.get("documents"):
+            # conversational: no tool round-trip
+            return [{"text": answer} for _ in inputs]
+        return ([{"tool_calls": [{"name": "search_documents", "arguments": {"query": q}}]}
+                 for q in inputs] or [{"tool_calls": []}]) + [{"text": answer}]
+
     script = []
     for c in cases:
-        script.extend(c.get("mock_script", []))
+        script.extend(c.get("mock_script") or _default_script(c))
     script_path.write_text(json.dumps(script, indent=2))
-    # run sequentially against the live API with the scripted backend
-    results = []
+
+    # Seed exactly what live mode seeds: eval org, per-doc-set workspaces,
+    # golden docs + ingestion preflight (tool results come from the real DB).
+    org = api.get_eval_org()
+    token = api._login(org.email, org.password)
+    run_meta = {"dataset_version": _doc_dataset_version(), "commit_sha": _git_sha(),
+                "mode": "mock", "suite": suite_name,
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    groups: dict[frozenset, list[dict]] = {}
+    version_requests: dict[frozenset, dict[str, list[str]]] = {}
     for c in cases:
-        r = _execute_live_case(c, suite_name, suite, GroupContext(token=_live_token(), org_id="", workspace_id=""),
-                               JudgeClient(), {"mode": "mock", "suite": suite_name})
-        results.append(r)
+        doc_entries = c.get("flow", {}).get("documents", []) or []
+        sig = frozenset(d["name"] for d in doc_entries)
+        groups.setdefault(sig, []).append(c)
+        for d in doc_entries:
+            if d.get("versions"):
+                existing = version_requests.setdefault(sig, {}).setdefault(d["name"], [])
+                for v in d["versions"]:
+                    if v not in existing:
+                        existing.append(v)
+
+    doc_sources = _load_goldens()
+    results = []
+    for group_key, group_cases in groups.items():
+        ws_id = api.create_workspace(token, org.org_id, f"eval-mock-{uuid.uuid4().hex[:10]}")
+        gctx = GroupContext(token=token, org_id=org.org_id, workspace_id=ws_id)
+        preflight_error = _preflight_docs(gctx, group_key, doc_sources,
+                                          version_requests.get(group_key))
+        if preflight_error:
+            results.extend(_error_result(c, suite_name, preflight_error) for c in group_cases)
+            api.delete_workspace(token, ws_id)
+            continue
+        for case in group_cases:
+            r = _execute_live_case(case, suite_name, suite, gctx, None, run_meta)
+            results.append(r)
+        api.delete_workspace(token, ws_id)
+
     dicts = [r.to_dict() for r in results]
     summary = _summarize(dicts)
-    return {"suite": suite_name, "mode": "mock", "run_meta": {"dataset_version": _doc_dataset_version()},
+    return {"suite": suite_name, "mode": "mock", "run_meta": run_meta,
             "results": dicts, "summary": summary}
 
 
@@ -359,46 +492,70 @@ def _live_token() -> str:
 
 def run_shadow(since_hours: float = 24.0, limit: int = 100) -> dict:
     """Score recent production turns: integrity checks (deterministic) +
-    judge-only faithfulness-lite when the judge key is configured."""
+    judge-only faithfulness-lite when the judge key is configured. Each QUERY
+    is paired with the ANSWER that FOLLOWED it (multi-turn conversations
+    produce one scored turn per answer, not just the first pair), and the
+    judge sees the actual retrieved chunk text — not source metadata."""
     judge = JudgeClient()
     results = []
     for convo in db_reader.recent_qa_turns(since_hours=since_hours, limit=limit):
-        query_row = next((t for t in convo["turns"] if t["category"] == "query"), None)
-        answer_row = next((t for t in convo["turns"] if t["category"] == "answer"), None)
-        if not query_row or not answer_row:
-            continue
-        scores = []
-        # integrity: answer status + citations exist when intent was document_qa
-        status_ok = answer_row["status"] in ("complete", "degraded")
-        scores.append({"metric": "answer_integrity", "value": 1.0 if status_ok else 0.0,
-                       "min": 1.0, "pass": status_ok,
-                       "detail": f"status={answer_row['status']}",
-                       "failure_type": "transport" if not status_ok else None})
-        retrieval = next((t for t in convo["turns"] if t["category"] == "retrieval"), None)
-        if retrieval and (retrieval.get("metadata_json") or {}).get("chunks_found", 0) == 0:
-            scores.append({"metric": "zero_retrieval_flag", "value": 0.0, "min": None,
-                           "pass": None, "detail": "informational: 0 chunks retrieved",
-                           "failure_type": "skipped"})
-        if judge.available:
-            sources = ((retrieval or {}).get("metadata_json") or {}).get("sources", [])
-            if sources:
-                system = ("You verify that an assistant's answer is SUPPORTED by the retrieved sources. "
-                          "Return STRICT JSON: {\"score\": 0..1, \"reasoning\": \"...\"}. "
-                          "This is faithfulness only, NOT correctness.")
-                user = f"SOURCES: {json.dumps(sources[:5], default=str)[:4000]}\n\nANSWER: {answer_row['content'][:3000]}"
-                res = judge.score(system, user)
-                scores.append({"metric": "shadow_faithfulness", "value": res.score, "min": 0.75,
-                               "pass": bool(res.score >= 0.75), "detail": res.reasoning,
-                               "failure_type": "reasoning"})
-        failed = [s for s in scores if s["pass"] is False]
-        results.append({
-            "conversation_id": convo["cid"], "question": query_row["content"][:200],
-            "status": "fail" if failed else "pass", "scores": scores,
-            "failure_type": failed[0]["failure_type"] if failed else None,
-            "answer_status": answer_row["status"],
-        })
+        query_row, answer_row, retrieval = None, None, None
+        for t in convo["turns"]:
+            if t["category"] == "query":
+                query_row = t
+            elif t["category"] == "answer" and query_row:
+                answer_row, retrieval = t, None
+                # the retrieval row immediately preceding this answer
+                for u in reversed(convo["turns"]):
+                    if u["category"] == "retrieval" and (u.get("createdAt") or "") <= (t.get("createdAt") or ""):
+                        retrieval = u
+                        break
+                results.append(_score_shadow_turn(convo, query_row, answer_row, retrieval, judge))
+                query_row = None
     return {"suite": "shadow_production", "mode": "shadow", "results": results,
             "summary": _summarize(results)}
+
+
+def _score_shadow_turn(convo, query_row, answer_row, retrieval, judge) -> dict:
+    scores = []
+    status_ok = answer_row["status"] in ("complete", "degraded")
+    scores.append({"metric": "answer_integrity", "value": 1.0 if status_ok else 0.0,
+                   "min": 1.0, "pass": status_ok,
+                   "detail": f"status={answer_row['status']}",
+                   "failure_type": "transport" if not status_ok else None})
+    if retrieval and (retrieval.get("metadata_json") or {}).get("chunks_found", 0) == 0:
+        scores.append({"metric": "zero_retrieval_flag", "value": 0.0, "min": None,
+                       "pass": None, "detail": "informational: 0 chunks retrieved",
+                       "failure_type": "skipped"})
+    if judge.available:
+        chunk_ids = [s.get("chunk_id") for s in
+                     ((retrieval or {}).get("metadata_json") or {}).get("sources", [])
+                     if s.get("chunk_id")]
+        texts = []
+        if chunk_ids:
+            try:
+                rows = db_reader._read(
+                    "SELECT content FROM document_chunks WHERE chunk_id = ANY(:ids)",
+                    {"ids": chunk_ids})
+                texts = [r["content"] for r in rows]
+            except Exception:
+                texts = []
+        if texts:
+            system = ("You verify that an assistant's answer is SUPPORTED by the retrieved sources. "
+                      "Return STRICT JSON: {\"score\": 0..1, \"reasoning\": \"...\"}. "
+                      "This is faithfulness only, NOT correctness.")
+            user = f"SOURCES: {json.dumps(texts[:5], default=str)[:4000]}\n\nANSWER: {answer_row['content'][:3000]}"
+            res = judge.score(system, user)
+            scores.append({"metric": "shadow_faithfulness", "value": res.score, "min": 0.75,
+                           "pass": bool(res.score >= 0.75), "detail": res.reasoning,
+                           "failure_type": "reasoning"})
+    failed = [s for s in scores if s["pass"] is False]
+    return {
+        "conversation_id": convo["cid"], "question": (query_row["content"] or "")[:200],
+        "status": "fail" if failed else "pass", "scores": scores,
+        "failure_type": failed[0]["failure_type"] if failed else None,
+        "answer_status": answer_row["status"],
+    }
 
 
 # --- report assembly ----------------------------------------------------------------
@@ -418,9 +575,14 @@ def _summarize(results: list) -> dict:
     metrics = {m: {"mean": sum(v) / len(v), "n": len(v)} for m, v in metric_values.items()}
     total = len(results)
     passed = status_counts.get("pass", 0)
+    # pass_rate is over EVALUATED cases only — skipped/incomplete cases are
+    # not evidence either way and must not dilute (or pad) the rate.
+    evaluated = total - status_counts.get("skipped", 0) - status_counts.get("incomplete", 0)
     return {"cases": total, "pass": passed, "fail": status_counts.get("fail", 0),
             "error": status_counts.get("error", 0),
-            "pass_rate": passed / total if total else 0.0,
+            "incomplete": status_counts.get("incomplete", 0),
+            "skipped": status_counts.get("skipped", 0),
+            "pass_rate": passed / evaluated if evaluated else 0.0,
             "failure_types": failure_counts, "metrics": metrics}
 
 
@@ -431,7 +593,16 @@ def _assemble_report(suite_name: str, mode: str, results: list[CaseResult], run_
     summary["cost"] = {
         "prompt_tokens": sum(d["cost"].get("prompt_tokens", 0) for d in dicts),
         "completion_tokens": sum(d["cost"].get("completion_tokens", 0) for d in dicts),
-        "judge_calls": sum(1 for d in dicts for s in d["scores"] if "judge" in s.get("metric", "")),
+        # judge usage flows through JudgeClient.usage() per case — count from
+        # the recorded totals, never from metric-name substring matching
+        # (geval/ragas metrics don't carry "judge" in their names).
+        "judge_calls": sum(d["cost"].get("judge_calls", 0) for d in dicts),
+        "judge_prompt_tokens": sum(d["cost"].get("judge_prompt_tokens", 0) for d in dicts),
+        "judge_completion_tokens": sum(d["cost"].get("judge_completion_tokens", 0) for d in dicts),
+        "estimated_usd": (
+            sum(d["cost"].get("prompt_tokens", 0) for d in dicts) / 1e6 * CONF.price_per_m_input
+            + sum(d["cost"].get("completion_tokens", 0) for d in dicts) / 1e6 * CONF.price_per_m_output
+        ),
     }
     out = {"suite": suite_name, "mode": mode, "run_meta": run_meta,
            "results": dicts, "summary": summary}

@@ -40,14 +40,16 @@ def geval_correctness(ctx) -> list[dict]:
                 "Score 1 only when every factual claim in the actual answer matches the expected answer; "
                 "score 0 when the actual answer contradicts or fabricates facts absent from the expected answer."
             ),
+            # GEval wants ONE test case carrying all fields — the previous
+            # three partial test cases (one field each) were invalid usage.
             evaluation_params=[
-                LLMTestCase(input="Evaluate factual consistency."),
-                LLMTestCase(actual_output=ctx.answer_text[:3000]),
-                LLMTestCase(expected_output=gold),
+                LLMTestCase(
+                    input=ctx.case.get("flow", {}).get("input", "Evaluate factual consistency."),
+                    actual_output=ctx.answer_text[:3000],
+                    expected_output=gold,
+                )
             ],
             model=conf.judge_model,
-            api_key=conf.judge_api_key,
-            base_url=conf.judge_base_url,
             threshold=0.8,
         )
         metric.measure()
