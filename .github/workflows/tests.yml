@@ -93,3 +93,71 @@ jobs:
         run: uv sync
       - name: Offline eval tests
         run: uv run python -m unittest discover -s tests -v
+
+  evaluation-mock-e2e:
+    # End-to-end mock evaluation: boots the REAL backend (mock scripted
+    # gateway + Postgres), then runs a doc-free suite through the eval runner
+    # over HTTP. Proves the mock path — gateway scripting, eval-org bootstrap,
+    # run + score + report — actually executes, not just that components parse.
+    # Doc-free suite: ingestion needs a document worker (ClamAV/R2), out of CI scope.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: dociq_mock_e2e
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+      - name: Configure + boot backend (mock gateway)
+        working-directory: backend
+        env:
+          JWT_SECRET_KEY: ci-test-secret-not-a-real-key
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5433"
+          POSTGRES_DB: dociq_mock_e2e
+          POSTGRES_USERNAME: postgres
+          POSTGRES_PASSWORD: postgres
+          AI_GATEWAY_PROVIDER: mock
+          MOCK_GATEWAY_FILE: ${{ github.workspace }}/backend/.mock_gateway.json
+        run: |
+          cp .env.example .env
+          {
+            echo "JWT_SECRET_KEY=$JWT_SECRET_KEY"
+            echo "POSTGRES_HOST=$POSTGRES_HOST"
+            echo "POSTGRES_PORT=$POSTGRES_PORT"
+            echo "POSTGRES_DB=$POSTGRES_DB"
+            echo "POSTGRES_USERNAME=$POSTGRES_USERNAME"
+            echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+            echo "AI_GATEWAY_PROVIDER=mock"
+            echo "MOCK_GATEWAY_FILE=$MOCK_GATEWAY_FILE"
+          } >> .env
+          nohup uv run uvicorn main:app --host 127.0.0.1 --port 8000 > backend.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8000/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8000/health || (cat backend.log && exit 1)
+      - name: Run mock suite end-to-end
+        working-directory: evaluation
+        env:
+          EVAL_API_BASE: http://127.0.0.1:8000
+          MOCK_GATEWAY_FILE: ${{ github.workspace }}/backend/.mock_gateway.json
+          EVAL_JUDGE_API_KEY: ""
+        run: |
+          cp .env.example .env
+          echo "EVAL_API_BASE=http://127.0.0.1:8000" >> .env
+          echo "MOCK_GATEWAY_FILE=$MOCK_GATEWAY_FILE" >> .env
+          uv sync
+          uv run python -m runner.main run small_talk --mode mock

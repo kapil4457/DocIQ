@@ -24,14 +24,24 @@ def ragas_available() -> bool:
     return RAGAS_AVAILABLE
 
 
+RAGAS_METRIC_NAMES = ["faithfulness", "answer_relevancy", "context_precision", "context_recall"]
+
+
+def _skip_all_ragas(detail: str) -> list[dict]:
+    """Emit one named skip entry PER metric — never a single generic 'ragas'
+    entry. The required-metric completeness check in the runner looks for
+    exact metric names; a generic aggregate would hide that faithfulness was
+    never evaluated."""
+    return [{"metric": m, "value": None, "min": None, "pass": None,
+             "detail": detail, "failure_type": "skipped"} for m in RAGAS_METRIC_NAMES]
+
+
 def score_rag_metrics(ctx) -> list[dict]:
     """Runs the four core RAG metrics for one case. Uses the judge model for
     all LLM-backed steps (set via Ragas' global LLM config). Returns
     [{metric, value, min, pass, detail}] with skips when unavailable."""
     if not RAGAS_AVAILABLE:
-        return [{"metric": "ragas", "value": None, "min": None, "pass": None,
-                 "detail": "ragas not installed — install via `uv pip install ragas datasets`",
-                 "failure_type": "skipped"}]
+        return _skip_all_ragas("ragas not installed — install via `uv pip install ragas datasets`")
 
     gold_answer = (ctx.expected().get("gold_answer") or "").strip()
     # "Not covered" answers make faithfulness/context precision meaningless:
@@ -39,17 +49,13 @@ def score_rag_metrics(ctx) -> list[dict]:
     # measures whether an answer is grounded in evidence; unanswerable cases
     # are already scored deterministically (not_found_when_unanswerable).
     if ctx.expected().get("unanswerable"):
-        return [{"metric": "ragas", "value": None, "min": None, "pass": None,
-                 "detail": "skipped for unanswerable cases (groundedness not applicable)",
-                 "failure_type": "skipped"}]
+        return _skip_all_ragas("skipped for unanswerable cases (groundedness not applicable)")
     # Ragas needs the retrieved CONTEXT TEXT, not IDs — pull it from the
     # audit trace's retrieval row (sources carry chunk refs, not text), so we
     # reconstruct context from the source pool blocks stored in trace steps.
     context_texts = _context_texts(ctx)
     if not context_texts:
-        return [{"metric": "ragas", "value": None, "min": None, "pass": None,
-                 "detail": "no retrieved context text available for ragas",
-                 "failure_type": "skipped"}]
+        return _skip_all_ragas("no retrieved context text available for ragas")
 
     data = {
         "question": [ctx.case["flow"]["input"]],
@@ -62,14 +68,12 @@ def score_rag_metrics(ctx) -> list[dict]:
         from ragas import evaluate
         from langchain_openai import ChatOpenAI
     except Exception as exc:
-        return [{"metric": "ragas", "value": None, "min": None, "pass": None,
-                 "detail": f"ragas deps unavailable: {exc}", "failure_type": "skipped"}]
+        return _skip_all_ragas(f"ragas deps unavailable: {exc}")
 
     from config import get_eval_config
     conf = get_eval_config()
     if not conf.judge_api_key:
-        return [{"metric": "ragas", "value": None, "min": None, "pass": None,
-                 "detail": "EVAL_JUDGE_API_KEY not configured", "failure_type": "skipped"}]
+        return _skip_all_ragas("EVAL_JUDGE_API_KEY not configured")
 
     judge_llm = ChatOpenAI(
         model=conf.judge_model, temperature=0,
@@ -88,8 +92,7 @@ def score_rag_metrics(ctx) -> list[dict]:
             raise_exceptions=False,
         )
     except Exception as exc:
-        return [{"metric": "ragas", "value": None, "min": None, "pass": None,
-                 "detail": f"ragas run failed: {exc}", "failure_type": "skipped"}]
+        return _skip_all_ragas(f"ragas run failed: {exc}")
 
     out = []
     thresholds = {"faithfulness": 0.80, "answer_relevancy": 0.70,
@@ -182,3 +185,8 @@ def _judge_embeddings():
                                 base_url=conf.judge_base_url)
     except Exception:
         return None
+
+
+# Mock mode must be zero-cost: this scorer judges model output and would
+# otherwise make provider calls against scripted responses.
+score_rag_metrics.requires_judge = True

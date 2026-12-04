@@ -62,14 +62,24 @@ td, th {{ border-bottom: 1px solid #e2e6ec; padding: .5rem; text-align: left; }}
 </body></html>"""
 
 
+def _baseline_entry_path(suite: str, mode: str) -> str:
+    # Mock and live scores are fundamentally different populations (scripted
+    # responses vs real model decisions) — they are stored and gated separately.
+    return f"{suite}.{mode}"
+
+
 def pin_baseline(suite: str, report: dict) -> Path:
     path = CONF.reports_dir / "baseline.json"
     baseline = json.loads(path.read_text()) if path.exists() else {}
-    baseline[suite] = {
+    mode = report.get("mode", "live")
+    # Legacy flat baselines (pre mode-separation) are live-baseline artifacts.
+    if suite in baseline and isinstance(baseline[suite], dict) and "pass_rate" in baseline[suite]:
+        baseline[f"{suite}.live"] = baseline.pop(suite)
+    baseline[_baseline_entry_path(suite, mode)] = {
         "pass_rate": report["summary"]["pass_rate"],
         "metrics": {m: v["mean"] for m, v in report["summary"].get("metrics", {}).items()},
         "pinned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "dataset_version": report.get("run_meta", {}).get("dataset_version"),
+        "dataset_version": (report.get("run_meta") or {}).get("dataset_version"),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(baseline, indent=2))
@@ -78,16 +88,26 @@ def pin_baseline(suite: str, report: dict) -> Path:
 
 def check_gate(suite: str, report: dict, tolerance: float = 0.05) -> list[str]:
     """Returns a list of violations (empty = gate passes). Only meaningful
-    against a pinned baseline from a reviewed run. The baseline is only
-    comparable when the dataset version matches — a changed corpus silently
-    shifts every metric, so a mismatch is itself a violation."""
+    against a pinned baseline from a reviewed run, of the SAME mode (mock and
+    live baselines are separate) and the SAME dataset version — a changed
+    corpus silently shifts every metric, so a mismatch is itself a violation."""
     path = CONF.reports_dir / "baseline.json"
     if not path.exists():
         return [f"no baseline pinned for gate ({path}) — run `evaluation pin <suite>` first"]
-    baseline = json.loads(path.read_text()).get(suite)
+    mode = report.get("mode", "live")
+    store = json.loads(path.read_text())
+    baseline = store.get(_baseline_entry_path(suite, mode)) or store.get(suite)
+    if isinstance(baseline, dict) and "pass_rate" not in baseline:
+        baseline = None
     if not baseline:
-        return [f"no baseline for suite {suite}"]
+        return [f"no {mode} baseline for suite {suite}"]
     violations = []
+    # Incomplete cases are not evidence either way — a gate must not pass on
+    # a report where required metrics were never evaluated.
+    if (report["summary"].get("incomplete") or 0) > 0:
+        violations.append(
+            f"{report['summary']['incomplete']} incomplete case(s) — required metrics were "
+            "never evaluated; fix coverage before gating")
     current_dv = (report.get("run_meta") or {}).get("dataset_version")
     if baseline.get("dataset_version") and current_dv and current_dv != baseline["dataset_version"]:
         violations.append(

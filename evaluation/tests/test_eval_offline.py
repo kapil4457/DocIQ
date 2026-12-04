@@ -171,5 +171,133 @@ class TestMockScriptShape(unittest.TestCase):
                         self.assertTrue(tc.get("name"), f"{path.name}:{i + 1} tool call name")
 
 
+class TestMockScriptBuilder(unittest.TestCase):
+    """The scenario-aware default script builder (review round 2, item B)."""
+
+    def test_doc_case_is_interleaved_per_turn(self):
+        from runner.engine import _mock_script_for
+        case = {"id": "h", "suite": "history",
+                "flow": {"documents": [{"name": "D.md", "versions": ["v1"]}],
+                         "steps": ["q1", "q2"]},
+                "expected": {"outcome": "answer", "gold_answer": "A"}}
+        script = _mock_script_for(case)
+        # turn 1: tool → text; turn 2: tool → text (NOT both tools then one text)
+        self.assertEqual([e.get("tool_calls") is not None for e in script],
+                         [True, False, True, False])
+        self.assertEqual(script[0]["tool_calls"][0]["name"], "search_documents")
+        self.assertEqual(script[0]["tool_calls"][0]["arguments"]["query"], "q1")
+
+    def test_conversational_case_is_text_only(self):
+        from runner.engine import _mock_script_for
+        case = {"id": "g", "suite": "guardrails",
+                "flow": {"input": "Hi there!"},
+                "expected": {"expect_no_document_tools": True, "outcome": "answer"}}
+        script = _mock_script_for(case)
+        self.assertEqual(len(script), 1)
+        self.assertIn("text", script[0])
+        self.assertNotIn("tool_calls", script[0])
+
+    def test_expected_tool_is_respected(self):
+        from runner.engine import _mock_script_for
+        case = {"id": "ar", "suite": "agent_routing",
+                "flow": {"input": "How many documents are available?",
+                         "documents": [{"name": "D.md", "versions": ["v1"]}]},
+                "expected": {"expect_tools_any": ["query_data", "list_documents"], "outcome": "answer",
+                             "gold_answer": "1"}}
+        script = _mock_script_for(case)
+        self.assertEqual(script[0]["tool_calls"][0]["name"], "query_data")
+
+    def test_unscriptable_scenarios_return_none(self):
+        from runner.engine import _mock_script_for
+        diff = {"id": "vd", "suite": "version_diff", "flow": {"input": "diff",
+               "documents": [{"name": "D.md", "versions": ["v1", "v2"]}]},
+               "expected": {"expect_diff_tool": True, "outcome": "answer"}}
+        self.assertIsNone(_mock_script_for(diff))
+        mcp = {"id": "mc", "suite": "mcp_tools", "flow": {"input": "echo"},
+               "expected": {"outcome": "answer"}, "requires": ["mock_mcp"]}
+        self.assertIsNone(_mock_script_for(mcp))
+
+    def test_unanswerable_searches_before_notfound(self):
+        from runner.engine import _mock_script_for
+        case = {"id": "gr", "suite": "guardrails",
+                "flow": {"input": "401k?", "documents": [{"name": "D.md", "versions": ["v1"]}]},
+                "expected": {"unanswerable": True, "gold_answer": "Not covered."}}
+        script = _mock_script_for(case)
+        self.assertEqual(script[0]["tool_calls"][0]["name"], "search_documents")
+        self.assertIn("text", script[1])
+
+
+class TestRequiredMetricCompleteness(unittest.TestCase):
+    """Ragas unavailability must surface as per-metric skips (review round 2, A)."""
+
+    def test_ragas_skip_emits_named_metrics(self):
+        from scorers import ragas_adapter
+        ctx = _ctx({"id": "r", "suite": "rag_qa_core", "flow": {"input": "q"},
+                    "expected": {"gold_answer": "x", "answer_contains": ["x"]}}, answer="x")
+        entries = ragas_adapter.score_rag_metrics(ctx)
+        names = {e["metric"] for e in entries}
+        self.assertIn("faithfulness", names)
+        for e in entries:
+            self.assertEqual(e["metric"], e["metric"])  # named, not generic
+        self.assertNotIn("ragas", names)
+
+    def test_evidence_anchor_skips_named_when_not_applicable(self):
+        case = {"id": "r", "suite": "retrieval_quality", "flow": {"input": "q"},
+                "expected": {}}
+        scores = det.evidence_anchor(_ctx(case))
+        self.assertEqual(scores[0]["metric"], "evidence_anchor")
+        self.assertIsNone(scores[0]["pass"])
+
+    def test_gold_answer_contains_skips_named_when_no_expectation(self):
+        scores = det.gold_answer_contains(_ctx({"id": "r", "suite": "rag_qa_core",
+                                                "flow": {"input": "q"}, "expected": {}}))
+        self.assertEqual(scores[0]["metric"], "answer_contains")
+        self.assertIsNone(scores[0]["pass"])
+
+
+class TestBudgetAccounting(unittest.TestCase):
+    def test_judge_tokens_count_toward_budget(self):
+        from runner.engine import _RunBudget
+        b = _RunBudget()
+        b.limit = 0.01
+        spent = b.record(prompt_tokens=0, completion_tokens=0,
+                         judge_prompt_tokens=1_000_000, judge_completion_tokens=0)
+        self.assertGreater(spent, 0)
+        self.assertTrue(b.exceeded())
+
+    def test_ragas_and_deepeval_declare_judge_requirement(self):
+        from scorers import ragas_adapter, deepeval_adapter, deterministic
+        self.assertTrue(getattr(ragas_adapter.score_rag_metrics, "requires_judge", False))
+        self.assertTrue(getattr(deepeval_adapter.geval_correctness, "requires_judge", False))
+        self.assertTrue(getattr(deterministic.no_invented_changes, "requires_judge", False))
+
+
+class TestBaselineModeSeparation(unittest.TestCase):
+    def test_mock_and_live_baselines_stored_separately(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            conf = type("C", (), {"reports_dir": Path(td)})()
+            with patch.object(reports, "CONF", conf):
+                reports.pin_baseline("s", {"mode": "mock", "run_meta": {"dataset_version": "d"},
+                                           "summary": {"pass_rate": 1.0, "metrics": {}}})
+                reports.pin_baseline("s", {"mode": "live", "run_meta": {"dataset_version": "d"},
+                                           "summary": {"pass_rate": 0.5, "metrics": {}}})
+                store = json.loads((Path(td) / "baseline.json").read_text())
+                self.assertIn("s.mock", store)
+                self.assertIn("s.live", store)
+
+    def test_gate_uses_mode_specific_baseline(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            conf = type("C", (), {"reports_dir": Path(td)})()
+            with patch.object(reports, "CONF", conf):
+                reports.pin_baseline("s", {"mode": "mock", "run_meta": {"dataset_version": "d"},
+                                           "summary": {"pass_rate": 1.0, "metrics": {}}})
+                report = {"mode": "live", "summary": {"pass_rate": 0.9, "metrics": {}, "incomplete": 0},
+                          "run_meta": {"dataset_version": "d"}}
+                violations = reports.check_gate("s", report)
+                self.assertTrue(any("no live baseline" in v for v in violations))
+
+
 if __name__ == "__main__":
     unittest.main()

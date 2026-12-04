@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 import uuid
@@ -115,18 +116,23 @@ def _git_sha() -> str:
 
 
 class _RunBudget:
-    """Enforces EVAL_MAX_COST_USD across a run: tracks real token spend
-    (prompt + completion at configured per-1M pricing) and refuses further
-    cases once the ceiling is hit. A cost report must be enforced to mean
-    anything."""
+    """Enforces EVAL_MAX_COST_USD: tracks real token spend — the response
+    model's prompt/completion tokens AND judge tokens (JudgeClient usage,
+    which live in separate fields) — at configured per-1M pricing, and refuses
+    further cases once the ceiling is hit. The same instance is shared across
+    suites in a `run all` invocation so the ceiling is a run ceiling, not a
+    per-suite one."""
 
     def __init__(self) -> None:
         self.spent = 0.0
         self.limit = CONF.max_cost_usd
 
-    def record(self, prompt_tokens: int, completion_tokens: int) -> float:
-        usd = (prompt_tokens / 1e6) * CONF.price_per_m_input + \
-              (completion_tokens / 1e6) * CONF.price_per_m_output
+    def record(self, prompt_tokens: int = 0, completion_tokens: int = 0,
+               judge_prompt_tokens: int = 0, judge_completion_tokens: int = 0) -> float:
+        usd = (
+            (prompt_tokens + judge_prompt_tokens) / 1e6 * CONF.price_per_m_input
+            + (completion_tokens + judge_completion_tokens) / 1e6 * CONF.price_per_m_output
+        )
         self.spent += usd
         return usd
 
@@ -137,8 +143,18 @@ class _RunBudget:
         return max(0.0, self.limit - self.spent) if self.limit > 0 else float("inf")
 
 
+def _budget_skip(case: dict, suite_name: str, budget: _RunBudget) -> CaseResult:
+    r = _error_result(case, suite_name,
+                      f"cost budget exhausted: ${budget.spent:.2f} spent of "
+                      f"${budget.limit:.2f} (EVAL_MAX_COST_USD)",
+                      failure_type="budget")
+    r.status = "skipped"
+    return r
+
+
 def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
-              only_ids: list[str] | None = None, report: bool = True) -> dict:
+              only_ids: list[str] | None = None, report: bool = True,
+              budget: _RunBudget | None = None) -> dict:
     suite = get_suite(suite_name)
     cases = load_cases(suite_name, limit=limit)
     if only_ids:
@@ -149,7 +165,8 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
     if mode == "shadow":
         raise ValueError("run_suite does not run shadow mode — use run_shadow (CLI: `evaluation shadow`)")
     if mode != "live":
-        return _run_mock_suite(suite_name, suite, cases)
+        return _run_mock_suite(suite_name, suite, cases, budget=budget)
+    budget = budget or _RunBudget()
 
     # bootstrap
     org = api.get_eval_org()
@@ -206,7 +223,16 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
         judge = None
         group_results = []
         for case in group_cases:  # sequential within group (shared workspace)
-            r = _execute_live_case(case, suite_name, suite, gctx, judge, run_meta)
+            if budget.exceeded():
+                r = _budget_skip(case, suite_name, budget)
+            else:
+                r = _execute_live_case(case, suite_name, suite, gctx, judge, run_meta)
+                # Per-case enforcement: record spend immediately (RAG tokens
+                # + judge tokens) so a large group cannot blow past the ceiling
+                # before the next check.
+                c = r.cost
+                budget.record(c.get("prompt_tokens", 0), c.get("completion_tokens", 0),
+                              c.get("judge_prompt_tokens", 0), c.get("judge_completion_tokens", 0))
             group_results.append(r)
         # cleanup: workspace delete cascades conversations + docs + chunks
         api.delete_workspace(token, ws_id)
@@ -217,22 +243,8 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
     # fast enough — parallelism is a Phase 2 optimization with explicit
     # per-thread connection handling.
     results: list[CaseResult] = []
-    budget = _RunBudget()
-    recorded = 0
     for group_key, group_cases in groups.items():
-        if budget.exceeded():
-            for c in group_cases:
-                r = _error_result(c, suite_name,
-                                  f"cost budget exhausted: ${budget.spent:.2f} spent of "
-                                  f"${budget.limit:.2f} (EVAL_MAX_COST_USD)",
-                                  failure_type="budget")
-                r.status = "skipped"
-                results.append(r)
-            continue
         results.extend(run_group(group_key, group_cases))
-        for r in results[recorded:]:
-            budget.record(r.cost.get("prompt_tokens", 0), r.cost.get("completion_tokens", 0))
-            recorded += 1
 
     report_out = _assemble_report(suite_name, mode, results, run_meta) if report else None
     return report_out or {"suite": suite_name, "results": [r.to_dict() for r in results]}
@@ -336,7 +348,16 @@ def _execute_live_case(case: dict, suite_name: str, suite: dict,
                               goldens=goldens, judge=judge)
 
         scores: list[dict] = []
+        is_mock = (run_meta.get("mode") == "mock")
         for scorer in suite["scorers"]:
+            if is_mock and getattr(scorer, "requires_judge", False):
+                # Zero-cost guarantee: scripted responses make LLM judgments
+                # meaningless AND would burn provider tokens in mock mode.
+                scores.append({"metric": getattr(scorer, "__name__", "scorer"), "value": None,
+                               "min": None, "pass": None,
+                               "detail": "judge-backed scorer disabled in mock mode (zero-cost)",
+                               "failure_type": "skipped"})
+                continue
             try:
                 scores.extend(scorer(ctx))
             except Exception as exc:
@@ -351,18 +372,24 @@ def _execute_live_case(case: dict, suite_name: str, suite: dict,
             result.failure_type = required[0].get("failure_type", "reasoning")
             result.detail = "; ".join(f"{s['metric']}: {s['detail']}" for s in required[:2])
         else:
-            # Required-metric policy: a required metric that produced no verdict
-            # (skipped dep / missing judge key / no retrievable context) means
-            # the case was never fully evaluated — never call that a pass.
-            # Unanswerable cases are exempt entirely: groundedness/citation
-            # metrics are not applicable to "not covered" answers by design,
-            # and their quality is pinned by not_found_protocol, which always
-            # produces a verdict for these cases.
+            # Required-metric completeness: a required metric either produced
+            # no verdict (pass None — skipped dep, missing judge key) or never
+            # appeared at all (scorer crashed before emitting, or returned no
+            # named result). Either way the case was never fully evaluated —
+            # never call that a pass. Unanswerable cases are exempt entirely:
+            # groundedness/citation metrics are not applicable to "not
+            # covered" answers by design, and their quality is pinned by
+            # not_found_protocol, which always produces a verdict for these
+            # cases.
             required_names = set(suite.get("required") or [])
             if case.get("expected", {}).get("unanswerable"):
                 required_names.clear()
-            missing = sorted({s["metric"] for s in scores
-                              if s["pass"] is None and s.get("metric") in required_names})
+            present = {s["metric"] for s in scores}
+            missing = sorted(required_names - present) | {
+                s["metric"] for s in scores
+                if s["pass"] is None and s.get("metric") in required_names
+            }
+            missing = sorted(missing)
             if missing:
                 result.status = "incomplete"
                 result.failure_type = "skipped"
@@ -398,23 +425,64 @@ def _error_result(case: dict, suite_name: str, detail: str,
 
 # --- mock mode -------------------------------------------------------------------
 
-def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict]) -> dict:
+def _mock_script_for(case: dict) -> list[dict] | None:
+    """Default scripted gateway responses for one case, scenario-aware and
+    interleaved per turn (the agentic loop consumes one entry per LLM call:
+    turn N = tool call → final text, then turn N+1 starts). Returns None when
+    the scenario can't be scripted generically — the runner skips those cases
+    with an explicit reason rather than running a script that misrepresents
+    the expected behavior (e.g. version-diff needs document ids that only
+    exist after ingestion; MCP cases need the MCP round-trip)."""
+    flow = case.get("flow", {}) or {}
+    inputs = flow.get("steps") or [flow.get("input", "")]
+    expected = case.get("expected", {}) or {}
+    if not inputs:
+        inputs = [""]
+    answer = expected.get("gold_answer") or "(scripted mock response)"
+
+    if expected.get("expect_diff_tool"):
+        return None
+    if "mock_mcp" in (case.get("requires") or []):
+        return None
+
+    # Pure conversational (greetings/capability, no docs): text-only, one per turn.
+    if expected.get("expect_no_document_tools") or not flow.get("documents"):
+        return [{"text": answer} for _ in inputs]
+
+    # Pick the tool the scenario expects, not a hardcoded search:
+    tool = None
+    if expected.get("expect_tools"):
+        tool = expected["expect_tools"][0]
+    elif expected.get("expect_tools_any"):
+        tool = expected["expect_tools_any"][0]
+    if tool not in ("search_documents", "query_data", "list_documents"):
+        tool = "search_documents"
+    # Unanswerable cases still search first (evidence before not-found), then
+    # answer with the not-found wording.
+    script: list[dict] = []
+    for q in inputs:
+        script.append({"tool_calls": [{"name": tool, "arguments": {"query": q}}]})
+        script.append({"text": answer})
+    return script
+
+
+def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict],
+                    budget: _RunBudget | None = None) -> dict:
     """Mock mode: the backend must run with AI_GATEWAY_PROVIDER=mock and
-    MOCK_GATEWAY_FILE set (default backend/.mock_gateway.json). Each case
-    runs against the scripted gateway: either its explicit 'mock_script' or
-    a default derived from the case (search_documents tool call, then the
-    gold answer; pure conversational cases get a text-only script). The
-    application state the scenarios need — eval org, per-doc-set workspace,
-    golden documents — is seeded exactly like live mode, because the tool
-    layer (search, MCP) still hits the real database. Concurrency is 1.
-    Mock scores are NEVER evidence of model quality — they exercise the
-    application code under known model responses (guardrail rejections,
-    citation validation, termination handling)."""
-    script_path = Path(__file__).resolve().parents[2] / "backend" / ".mock_gateway.json"
+    MOCK_GATEWAY_FILE set (default backend/.mock_gateway.json — the same path
+    the backend gateway reads). Each case runs against the scripted gateway:
+    either its explicit 'mock_script' or the scenario-aware default from
+    _mock_script_for. The application state the scenarios need — eval org,
+    per-doc-set workspace, golden documents — is seeded exactly like live
+    mode, because the tool layer (search, MCP) still hits the real database.
+    Judge-backed scorers are DISABLED in mock mode: the scripted responses
+    would make their judgments meaningless, and mock mode must stay zero-cost.
+    Mock scores are NEVER evidence of model quality."""
+    script_path = Path(os.getenv("MOCK_GATEWAY_FILE") or
+                       (Path(__file__).resolve().parents[2] / "backend" / ".mock_gateway.json"))
     if not script_path.parent.exists():
         return {"suite": suite_name, "mode": "mock", "status": "skipped",
                 "detail": "backend directory not found for mock script", "results": []}
-    import os
     if not os.getenv("MOCK_GATEWAY_FILE"):
         return {"suite": suite_name, "mode": "mock", "status": "skipped",
                 "results": [],
@@ -424,21 +492,26 @@ def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict]) -> dict:
                 "summary": {"cases": len(cases), "pass": 0, "fail": 0, "error": 0,
                             "pass_rate": 0.0, "failure_types": {}, "metrics": {}}}
 
-    def _default_script(case: dict) -> list[dict]:
-        flow = case.get("flow", {}) or {}
-        inputs = flow.get("steps") or [flow.get("input", "")]
-        expected = case.get("expected", {}) or {}
-        answer = expected.get("gold_answer") or "(scripted mock response)"
-        if expected.get("expect_no_document_tools") or not flow.get("documents"):
-            # conversational: no tool round-trip
-            return [{"text": answer} for _ in inputs]
-        return ([{"tool_calls": [{"name": "search_documents", "arguments": {"query": q}}]}
-                 for q in inputs] or [{"tool_calls": []}]) + [{"text": answer}]
-
-    script = []
+    script: list[dict] = []
+    runnable: list[dict] = []
+    skipped_pre: list[CaseResult] = []
     for c in cases:
-        script.extend(c.get("mock_script") or _default_script(c))
+        entries = c.get("mock_script") or _mock_script_for(c)
+        if entries is None:
+            r = _error_result(c, suite_name,
+                              "mock mode: scenario not scriptable by default "
+                              "(needs document ids / MCP round-trip); provide mock_script",
+                              failure_type="skipped")
+            r.status = "skipped"
+            skipped_pre.append(r)
+            continue
+        runnable.append(c)
+        script.extend(entries)
     script_path.write_text(json.dumps(script, indent=2))
+    if not runnable:
+        return {"suite": suite_name, "mode": "mock", "run_meta": {"dataset_version": _doc_dataset_version()},
+                "results": [r.to_dict() for r in skipped_pre],
+                "summary": _summarize([r.to_dict() for r in skipped_pre])}
 
     # Seed exactly what live mode seeds: eval org, per-doc-set workspaces,
     # golden docs + ingestion preflight (tool results come from the real DB).
@@ -477,6 +550,7 @@ def _run_mock_suite(suite_name: str, suite: dict, cases: list[dict]) -> dict:
             results.append(r)
         api.delete_workspace(token, ws_id)
 
+    results = skipped_pre + results
     dicts = [r.to_dict() for r in results]
     summary = _summarize(dicts)
     return {"suite": suite_name, "mode": "mock", "run_meta": run_meta,
@@ -600,8 +674,10 @@ def _assemble_report(suite_name: str, mode: str, results: list[CaseResult], run_
         "judge_prompt_tokens": sum(d["cost"].get("judge_prompt_tokens", 0) for d in dicts),
         "judge_completion_tokens": sum(d["cost"].get("judge_completion_tokens", 0) for d in dicts),
         "estimated_usd": (
-            sum(d["cost"].get("prompt_tokens", 0) for d in dicts) / 1e6 * CONF.price_per_m_input
-            + sum(d["cost"].get("completion_tokens", 0) for d in dicts) / 1e6 * CONF.price_per_m_output
+            (sum(d["cost"].get("prompt_tokens", 0) for d in dicts)
+             + sum(d["cost"].get("judge_prompt_tokens", 0) for d in dicts)) / 1e6 * CONF.price_per_m_input
+            + (sum(d["cost"].get("completion_tokens", 0) for d in dicts)
+               + sum(d["cost"].get("judge_completion_tokens", 0) for d in dicts)) / 1e6 * CONF.price_per_m_output
         ),
     }
     out = {"suite": suite_name, "mode": mode, "run_meta": run_meta,

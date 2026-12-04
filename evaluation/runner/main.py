@@ -38,7 +38,7 @@ def main():
 
     args = parser.parse_args()
 
-    from runner.engine import run_suite, run_shadow, _summarize
+    from runner.engine import run_suite, run_shadow, _summarize, _RunBudget
     from runner.reports import check_gate, pin_baseline
 
     if args.command == "shadow":
@@ -71,9 +71,13 @@ def main():
     mode = args.mode or ("mock" if args.gate else None)
 
     all_violations = []
+    # One budget for the whole invocation: `run all` shares the ceiling across
+    # suites so the limit is a run ceiling, not a per-suite one.
+    budget = _RunBudget()
     for suite in suites:
         print(f"=== {suite} ===", flush=True)
-        report = run_suite(suite, mode=mode or "live", limit=args.limit, only_ids=args.only)
+        report = run_suite(suite, mode=mode or "live", limit=args.limit, only_ids=args.only,
+                           budget=budget)
         summary = report.get("summary", {})
         print(f"  cases={summary.get('cases', 0)} pass={summary.get('pass', 0)} "
               f"fail={summary.get('fail', 0)} error={summary.get('error', 0)} "
