@@ -25,6 +25,10 @@ def _apply_column_migrations(conn) -> None:
         ("chat_conversations", "deleted_at", 'ALTER TABLE chat_conversations ADD COLUMN deleted_at TIMESTAMP WITH TIME ZONE'),
         ("users", "mcp_config", "ALTER TABLE users ADD COLUMN mcp_config JSONB"),
         ("users", "mcp_enabled", "ALTER TABLE users ADD COLUMN mcp_enabled BOOLEAN DEFAULT FALSE NOT NULL"),
+        # Intent rename chit_chat → small_talk (industry-standard label). The
+        # UPDATE is idempotent — on later boots it matches zero rows.
+        ("chat_messages", None,
+         "UPDATE chat_messages SET intent = 'small_talk' WHERE intent = 'chit_chat'"),
         # Hybrid retrieval: lexical index over chunk text (generated tsvector,
         # GIN-indexed). content is immutable per chunk row.
         ("document_chunks", None,
@@ -55,7 +59,10 @@ def init_db() -> None:
     # are covered by _apply_column_migrations (create_all never ALTERs).
     with engine.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-    with engine.connect() as conn:
+    # engine.BEGIN (not connect): commit-as-you-go requires an explicit
+    # commit — with engine.connect() these ALTERs/UPDATEs would silently
+    # roll back when the connection closes.
+    with engine.begin() as conn:
         _apply_column_migrations(conn)
     Base.metadata.create_all(bind=engine)
 

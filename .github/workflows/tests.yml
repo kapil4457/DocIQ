@@ -15,8 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        # Must match pyproject's requires-python (>=3.14) or uv sync refuses.
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Install dependencies
         run: uv sync
       - name: Unit tests
@@ -28,6 +29,9 @@ jobs:
 
   document-service:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: document_service
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,4 +42,4 @@ jobs:
           python -m venv .venv
           .venv/bin/pip install -r requirements.txt
       - name: Unit tests (deterministic, DB-free)
-        run: .venv/bin/python -m unittest discover -s document_service/tests -t . -v
+        run: .venv/bin/python -m unittest discover -s tests -t . -v

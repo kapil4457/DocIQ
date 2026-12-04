@@ -608,7 +608,7 @@ class RagOrchestrator:
             status=result.status,
             metadata_json={
                 **({"needs_info": result.needs_info} if result.needs_info else {}),
-                **({"chit_chat": True} if result.intent == INTENT_CHIT_CHAT else {}),
+                **({"small_talk": True} if result.intent == INTENT_CHIT_CHAT else {}),
                 "agentic": {
                     "iterations": len(result.steps),
                     **retrieval_metadata,
@@ -728,7 +728,7 @@ class RagOrchestrator:
             model=result.model or config.response_model,
             provider=result.provider,
             status="complete",
-            metadata_json={"chit_chat": True, **retrieval_metadata},
+            metadata_json={"small_talk": True, **retrieval_metadata},
         )
         db.add(assistant)
         db.commit()

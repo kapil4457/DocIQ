@@ -1,7 +1,7 @@
 """Intent classifier interface — routes each query to the right flow.
 
 Known intents (extensible): document_qa (default), version_comparison,
-chit_chat. Unknown/low-confidence classification fails open to document_qa.
+small_talk. Unknown/low-confidence classification fails open to document_qa.
 Future intents (tool_use etc.) plug into the same ABC.
 """
 
@@ -15,8 +15,10 @@ logger = logging.getLogger("app.ai.classifiers")
 
 INTENT_DOCUMENT_QA = "document_qa"
 INTENT_VERSION_COMPARISON = "version_comparison"
-INTENT_CHIT_CHAT = "chit_chat"
-KNOWN_INTENTS = (INTENT_DOCUMENT_QA, INTENT_VERSION_COMPARISON, INTENT_CHIT_CHAT)
+INTENT_SMALL_TALK = "small_talk"
+# Back-compat alias: legacy rows and older code paths still reference it.
+INTENT_CHIT_CHAT = INTENT_SMALL_TALK
+KNOWN_INTENTS = (INTENT_DOCUMENT_QA, INTENT_VERSION_COMPARISON, INTENT_SMALL_TALK)
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,9 @@ def normalize_intent(
 ) -> ClassificationResult:
     """Guardrail: map anything unknown/low-confidence to the default intent."""
     label = (intent or "").strip().lower()
+    # Legacy label from older prompts/models — accepted and normalized.
+    if label == "chit_chat":
+        label = INTENT_SMALL_TALK
     if label not in KNOWN_INTENTS:
         return ClassificationResult(INTENT_DOCUMENT_QA, 0.0, source, is_compound=bool(is_compound))
     try:

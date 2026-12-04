@@ -23,7 +23,7 @@ _SYSTEM = (
     '{"intent": "<label>", "confidence": <0..1>, "is_compound": <true|false>}. '
     "Labels: document_qa (asks about uploaded documents), version_comparison "
     "(asks how something changed/was updated across document versions or over "
-    "time), chit_chat (greetings, small talk, unrelated). "
+    "time), small_talk (greetings, small talk, unrelated). "
     "is_compound is true ONLY if the message asks more than one distinct "
     "question or mixes topics. No other text."
 )

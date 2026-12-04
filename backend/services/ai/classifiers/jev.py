@@ -65,7 +65,7 @@ class JevIntentClassifier(BaseIntentClassifier):
                         "'document_qa' = asks something about their uploaded documents. "
                         "'version_comparison' = asks how something changed/was updated "
                         "ACROSS document versions or over time. "
-                        "'chit_chat' = greetings, small talk, or anything unrelated to documents."
+                        "'small_talk' = greetings, small talk, or anything unrelated to documents."
                     ),
                     "criteria": {label: None for label in KNOWN_INTENTS},
                 },

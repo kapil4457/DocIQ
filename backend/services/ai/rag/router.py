@@ -36,7 +36,7 @@ _ROUTE_SYSTEM = (
     "numbers, amounts and dates exactly as the history states them. If the "
     "message is already standalone, return it unchanged. If the message is "
     "not a question, copy it unchanged.\n"
-    "- intent: \"chit_chat\" ONLY for pure greetings/small talk, thanks, and "
+    "- intent: \"small_talk\" ONLY for pure greetings/small talk, thanks, and "
     "questions about the assistant itself (\"what can you do?\", \"what can "
     "you help me with?\"). EVERYTHING that asks about facts, documents or the "
     "world is \"document_qa\" — even when mixed with a greeting (\"Hola!! "
@@ -55,7 +55,7 @@ class RoutingDecision:
     legacy two-step flow — same shape either way)."""
 
     standalone_question: str
-    intent: str  # INTENT_DOCUMENT_QA | INTENT_CHIT_CHAT
+    intent: str  # INTENT_DOCUMENT_QA | INTENT_SMALL_TALK
     is_compound: bool
     confidence: float
     router: str  # "unified" | "unified_fallback" | "legacy"
