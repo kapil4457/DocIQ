@@ -116,9 +116,11 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       # S3-compatible object storage stand-in (R2_ENDPOINT_URL override);
-      # ensure_bucket auto-creates the bucket on first startup.
+      # ensure_bucket auto-creates the bucket on first startup. MinIO's
+      # community images were removed from Docker Hub in 2025 — quay.io is
+      # the registry that still serves them.
       minio:
-        image: minio/minio
+        image: quay.io/minio/minio:latest
         env:
           MINIO_ROOT_USER: minio
           MINIO_ROOT_PASSWORD: minioadmin
