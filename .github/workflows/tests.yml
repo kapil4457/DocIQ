@@ -134,6 +134,10 @@ jobs:
           POSTGRES_PASSWORD: postgres
           AI_GATEWAY_PROVIDER: mock
           MOCK_GATEWAY_FILE: ${{ github.workspace }}/backend/.mock_gateway.json
+          # No object storage in this job: doc-free suite, never uploads.
+          # Unset so /health reports object-storage as "not configured" (200).
+          R2_ACCOUNT_ID: ""
+          R2_ENDPOINT_URL: ""
         run: |
           cp .env.example .env
           {
@@ -145,6 +149,8 @@ jobs:
             echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
             echo "AI_GATEWAY_PROVIDER=mock"
             echo "MOCK_GATEWAY_FILE=$MOCK_GATEWAY_FILE"
+            echo "R2_ACCOUNT_ID="
+            echo "R2_ENDPOINT_URL="
           } >> .env
           nohup uv run uvicorn main:app --host 127.0.0.1 --port 8000 > backend.log 2>&1 &
           for i in $(seq 1 60); do

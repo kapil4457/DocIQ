@@ -69,7 +69,11 @@ def check_pgvector() -> tuple[bool, str | None]:
 
 @register_health_check("object-storage")
 def check_object_storage() -> tuple[bool, str | None]:
-    from utils.object_storage import _client, BUCKET_NAME
+    from utils import object_storage as store
 
-    _client().head_bucket(Bucket=BUCKET_NAME)
+    # Unconfigured storage is not a health failure — it is skipped. A store
+    # that IS configured but unreachable is a genuine failure (503).
+    if not store.ENDPOINT_OVERRIDE and not store.ACCOUNT_ID:
+        return True, "not configured — skipped"
+    store._client().head_bucket(Bucket=store.BUCKET_NAME)
     return True, "bucket accessible"
