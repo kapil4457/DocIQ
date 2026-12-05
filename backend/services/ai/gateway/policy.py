@@ -128,8 +128,14 @@ class PolicyGateway(BaseGateway):
                  model: str | None, tools: list[dict[str, Any]] | None = None,
                  tool_choice: Any = None, task: str = "generation") -> GenerationResult:
         ctx = ai_context.get_ai_request_context()
+        from services.ai.config import get_ai_config
+        is_mock = get_ai_config().gateway_mode == "mock"
 
-        if model is None:
+        if is_mock:
+            # Evaluation mock mode must work without a seeded model catalog
+            # and must never fall through to a live provider.
+            chain = [ModelChoice(provider="mock", model="mock_scripted", task=task)]
+        elif model is None:
             from services.ai.gateway import model_config
             org_id = ctx.organization_id if ctx is not None else None
             chain = model_config.resolve_for_org(org_id, task)
@@ -167,6 +173,7 @@ class PolicyGateway(BaseGateway):
         deadline = time.monotonic() + total_timeout
 
         prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
+        track_usage = ctx is not None and not is_mock
 
         def _call(candidate, chosen_model: str) -> GenerationResult:
             gateway = self._gateway_for(candidate)
@@ -176,7 +183,7 @@ class PolicyGateway(BaseGateway):
             provider = gateway.provider_name
             reservation_id = None
             accounting_failed = False
-            if ctx is not None:
+            if track_usage:
                 from services.ai.credits import pricing
                 reservation_id = self._reserve_budget(
                     ctx, pricing.estimate_cost_micros(
@@ -194,7 +201,7 @@ class PolicyGateway(BaseGateway):
                     model=chosen_model, tools=tools, tool_choice=tool_choice,
                 )
             except GatewayError as exc:
-                if ctx is not None:
+                if track_usage:
                     if not self._record_usage(
                         task=task, provider=provider, model=chosen_model,
                         prompt_tokens=exc.prompt_tokens or 0,
@@ -212,7 +219,7 @@ class PolicyGateway(BaseGateway):
                     reservation_id = None
                 raise
             else:
-                if ctx is not None:
+                if track_usage:
                     if not self._record_usage(
                         task=task, provider=result.provider or provider,
                         model=result.model or chosen_model,
@@ -244,11 +251,18 @@ class PolicyGateway(BaseGateway):
                     dimensions: int | None = None) -> list[float]:
         ctx = ai_context.get_ai_request_context()
         from services.ai.config import get_ai_config
-        selected_model = model or get_ai_config().embedding_model
-        candidate = ModelChoice(provider="", model=selected_model, task="embedding")
+        config = get_ai_config()
+        is_mock = config.gateway_mode == "mock"
+        selected_model = model or config.embedding_model
+        candidate = ModelChoice(
+            provider="mock" if is_mock else "",
+            model=selected_model,
+            task="embedding",
+        )
 
         gateway = self._gateway_for(candidate)
         provider = candidate.provider or gateway.provider_name
+        track_usage = ctx is not None and not is_mock
         try:
             total_timeout = max(0.1, float(os.getenv("RAG_GATEWAY_TOTAL_TIMEOUT", "120")))
         except ValueError:
@@ -267,7 +281,7 @@ class PolicyGateway(BaseGateway):
 
             reservation_id = None
             accounting_failed = False
-            if ctx is not None:
+            if track_usage:
                 from services.ai.credits import pricing
                 reservation_id = self._reserve_budget(
                     ctx, pricing.estimate_cost_micros(
@@ -285,7 +299,7 @@ class PolicyGateway(BaseGateway):
                 )
             except GatewayError as exc:
                 last_error = exc
-                if ctx is not None:
+                if track_usage:
                     if not self._record_usage(
                         task="embedding", provider=provider, model=selected_model,
                         prompt_tokens=exc.prompt_tokens or 0,
@@ -308,7 +322,7 @@ class PolicyGateway(BaseGateway):
                     raise
                 time.sleep(min(retry_base * (2 ** attempt), remaining))
             else:
-                if ctx is not None:
+                if track_usage:
                     from services.ai.tokens import estimate_tokens
                     if not self._record_usage(
                         task="embedding", provider=provider, model=selected_model,

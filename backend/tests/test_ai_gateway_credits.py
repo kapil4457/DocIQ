@@ -68,6 +68,19 @@ class TestDatabaseModelSelection(unittest.TestCase):
         self.assertEqual(result.model, "db-chat")
         self.assertEqual(self.inner.models, ["db-chat"])
 
+    def test_mock_mode_uses_scripted_candidate_without_database_catalog(self):
+        with patch("services.ai.config.get_ai_config") as get_config, \
+                patch("services.ai.gateway.model_config.resolve_for_org",
+                      side_effect=AssertionError("mock mode must not query model catalog")):
+            get_config.return_value.gateway_mode = "mock"
+            result = self.gateway.complete(
+                system="", messages=[], max_tokens=8, temperature=0,
+                timeout=1, model=None, task="light",
+            )
+
+        self.assertEqual(result.model, "mock_scripted")
+        self.assertEqual(self.inner.models, ["mock_scripted"])
+
     def test_embedding_uses_code_config_when_model_is_unset(self):
         with patch("services.ai.config.get_ai_config") as get_config:
             get_config.return_value.embedding_model = "code-embedding"
