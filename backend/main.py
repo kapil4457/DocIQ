@@ -32,8 +32,14 @@ async def lifespan(app: FastAPI):
     logger.info("Starting DocIQ backend...")
     init_db()
     logger.info("Database initialized successfully")
-    ensure_bucket()
-    logger.info("Object storage ready")
+    # Storage readiness is not a startup requirement: uploads fail fast on
+    # first use if R2 is misconfigured, so a broken/absent object store must
+    # not prevent the API from serving (e.g. doc-free eval runs in CI).
+    try:
+        ensure_bucket()
+        logger.info("Object storage ready")
+    except Exception as exc:
+        logger.warning("Object storage unavailable at startup (deferred to first use): %s", exc)
     yield
     logger.info("Shutting down DocIQ backend...")
 

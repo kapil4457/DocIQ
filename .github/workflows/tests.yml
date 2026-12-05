@@ -115,22 +115,9 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-      # S3-compatible object storage stand-in (R2_ENDPOINT_URL override);
-      # ensure_bucket auto-creates the bucket on first startup. MinIO's
-      # community images were removed from Docker Hub in 2025 — quay.io is
-      # the registry that still serves them.
-      minio:
-        image: quay.io/minio/minio:latest
-        env:
-          MINIO_ROOT_USER: minio
-          MINIO_ROOT_PASSWORD: minioadmin
-        ports:
-          - 9000:9000
-        options: >-
-          --health-cmd "mc ready local"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    # No object storage service: this job runs a doc-free suite (small_talk),
+    # which never uploads. The backend defers storage readiness to first use,
+    # so the .env.example R2 placeholders are fine here.
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -147,10 +134,6 @@ jobs:
           POSTGRES_PASSWORD: postgres
           AI_GATEWAY_PROVIDER: mock
           MOCK_GATEWAY_FILE: ${{ github.workspace }}/backend/.mock_gateway.json
-          R2_ENDPOINT_URL: http://127.0.0.1:9000
-          R2_ACCESS_KEY_ID: minio
-          R2_SECRET_ACCESS_KEY: minioadmin
-          R2_BUCKET_NAME: dociq-mock-e2e
         run: |
           cp .env.example .env
           {
@@ -162,10 +145,6 @@ jobs:
             echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
             echo "AI_GATEWAY_PROVIDER=mock"
             echo "MOCK_GATEWAY_FILE=$MOCK_GATEWAY_FILE"
-            echo "R2_ENDPOINT_URL=$R2_ENDPOINT_URL"
-            echo "R2_ACCESS_KEY_ID=$R2_ACCESS_KEY_ID"
-            echo "R2_SECRET_ACCESS_KEY=$R2_SECRET_ACCESS_KEY"
-            echo "R2_BUCKET_NAME=$R2_BUCKET_NAME"
           } >> .env
           nohup uv run uvicorn main:app --host 127.0.0.1 --port 8000 > backend.log 2>&1 &
           for i in $(seq 1 60); do
