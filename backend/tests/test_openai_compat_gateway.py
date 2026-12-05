@@ -8,11 +8,56 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from services.ai.gateways.base import GatewayError, GenerationResult
-from services.ai.gateways.openai_compat import _parse
+from services.ai.gateways.openai_compat import OpenAICompatGateway, _parse
 from services.ai.gateways import registry
 
 
 class TestOpenAICompatibleGateway(unittest.TestCase):
+    def test_completion_http_error_preserves_provider_usage(self):
+        response = MagicMock()
+        response.status_code = 503
+        response.text = "temporarily unavailable"
+        response.json.return_value = {
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+        }
+        gateway = OpenAICompatGateway(
+            provider_name="custom-provider",
+            base_url="https://gateway.invalid/v1",
+            api_key="test-key",
+        )
+        gateway._session.post = MagicMock(return_value=response)
+
+        with self.assertRaises(GatewayError) as raised:
+            gateway.complete(
+                system="", messages=[], max_tokens=8, temperature=0,
+                timeout=1, model="model-1",
+            )
+
+        self.assertEqual(raised.exception.prompt_tokens, 12)
+        self.assertEqual(raised.exception.completion_tokens, 3)
+        gateway._session.post.assert_called_once()
+
+    def test_embedding_error_preserves_usage_without_adapter_retries(self):
+        response = MagicMock()
+        response.status_code = 503
+        response.text = "temporarily unavailable"
+        response.json.return_value = {
+            "usage": {"prompt_tokens": 9, "completion_tokens": 2},
+        }
+        gateway = OpenAICompatGateway(
+            provider_name="custom-provider",
+            base_url="https://gateway.invalid/v1",
+            api_key="test-key",
+        )
+        gateway._session.post = MagicMock(return_value=response)
+
+        with self.assertRaises(GatewayError) as raised:
+            gateway.embed_query("query", model="embed-model", timeout=1)
+
+        self.assertEqual(raised.exception.prompt_tokens, 9)
+        self.assertEqual(raised.exception.completion_tokens, 2)
+        gateway._session.post.assert_called_once()
+
     def test_default_gateway_proxy_delegates_to_database_gateway(self):
         gateway = MagicMock()
         gateway.provider_name = "custom-provider"

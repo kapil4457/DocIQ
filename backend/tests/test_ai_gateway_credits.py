@@ -229,11 +229,14 @@ class TestPolicyGatewayUsage(unittest.TestCase):
         from services.ai.gateway import context as ai_context
 
         events = []
+        reservations = []
 
         class _Credits:
             @staticmethod
             def reserve_budget(db, **kwargs):
-                return None
+                reservation_id = f"reservation-{len(reservations) + 1}"
+                reservations.append(reservation_id)
+                return reservation_id
 
             @staticmethod
             def record_usage(db, **kwargs):
@@ -284,6 +287,11 @@ class TestPolicyGatewayUsage(unittest.TestCase):
                 row["model"] == "model-b" and not row["failed"]
                 for row in events
             ))
+            self.assertEqual(len(reservations), 2)
+            self.assertEqual(
+                {row["reservation_id"] for row in events},
+                set(reservations),
+            )
         finally:
             ai_context.clear_ai_request_context()
 
@@ -367,6 +375,63 @@ class TestPolicyGatewayUsage(unittest.TestCase):
                  patch("services.ai.credits.pricing.estimate_cost_micros", return_value=1):
                 gateway.embed_query("query text", model="embedding-model", timeout=1)
             self.assertEqual(events, ["reserve", "embed", "record"])
+        finally:
+            ai_context.clear_ai_request_context()
+
+    def test_embedding_retries_are_reserved_and_ledgered_per_attempt(self):
+        from services.ai.gateway.policy import PolicyGateway
+        from services.ai.gateway import context as ai_context
+
+        events = []
+        reservations = []
+
+        class _Credits:
+            @staticmethod
+            def reserve_budget(db, **kwargs):
+                reservation_id = f"embedding-reservation-{len(reservations) + 1}"
+                reservations.append(reservation_id)
+                return reservation_id
+
+            @staticmethod
+            def record_usage(db, **kwargs):
+                events.append(kwargs)
+                return True
+
+        class _FlakyEmbeddingGateway(_FakeGateway):
+            def embed_query(self, text, model, timeout, dimensions=None):
+                self.embedding_models.append(model)
+                if len(self.embedding_models) == 1:
+                    raise GatewayError(
+                        "temporary embedding failure",
+                        prompt_tokens=7,
+                        completion_tokens=1,
+                    )
+                return [0.0] * 8
+
+        gateway = PolicyGateway(
+            _FlakyEmbeddingGateway(),
+            build_for_provider=lambda provider: _FakeGateway(),
+            db_session_factory=lambda: type("Session", (), {"close": lambda self: None})(),
+        )
+        import uuid as _uuid
+        ai_context.set_ai_request_context(ai_context.AiRequestContext(
+            organization_id=_uuid.uuid4(), user_id=_uuid.uuid4()))
+        try:
+            with patch("services.ai.gateway.policy.credits", _Credits), \
+                 patch("services.ai.gateway.policy.max_retries", return_value=1), \
+                 patch("services.ai.gateway.policy.retry_base_seconds", return_value=0), \
+                 patch("services.ai.credits.pricing.estimate_cost_micros", return_value=1):
+                gateway.embed_query("query text", model="embedding-model", timeout=1)
+            self.assertEqual(len(reservations), 2)
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0]["prompt_tokens"], 7)
+            self.assertEqual(events[0]["completion_tokens"], 1)
+            self.assertTrue(events[0]["failed"])
+            self.assertFalse(events[1]["failed"])
+            self.assertEqual(
+                [event["reservation_id"] for event in events],
+                reservations,
+            )
         finally:
             ai_context.clear_ai_request_context()
 

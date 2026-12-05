@@ -21,7 +21,11 @@ from typing import Any, Callable
 
 from services.ai.credits import service as credits
 from services.ai.gateway import context as ai_context
-from services.ai.gateway.resilience import complete_with_resilience
+from services.ai.gateway.resilience import (
+    complete_with_resilience,
+    max_retries,
+    retry_base_seconds,
+)
 from services.ai.gateway.selection import ModelChoice
 from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
 
@@ -162,89 +166,79 @@ class PolicyGateway(BaseGateway):
             total_timeout = 120.0
         deadline = time.monotonic() + total_timeout
 
+        prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
+
         def _call(candidate, chosen_model: str) -> GenerationResult:
             gateway = self._gateway_for(candidate)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise GatewayError("Total gateway deadline exceeded")
-            return gateway.complete(
-                system=system, messages=messages, max_tokens=max_tokens,
-                temperature=temperature, timeout=min(timeout, remaining), model=chosen_model,
-                tools=tools, tool_choice=tool_choice,
-            )
-
-        reservation_id = None
-        if ctx is not None:
-            from services.ai.credits import pricing
-
-            prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
-            estimates = []
-            for candidate in chain:
-                if isinstance(candidate, dict):
-                    provider = candidate.get("gateway") or candidate.get("provider") or self._inner.provider_name
-                    candidate_model = candidate["model"]
-                else:
-                    provider = candidate.provider or self._inner.provider_name
-                    candidate_model = candidate.model
-                estimates.append(pricing.estimate_cost_micros(
-                    provider, candidate_model, prompt_chars, max_tokens))
-            reservation_id = self._reserve_budget(ctx, max(estimates, default=0))
+            provider = gateway.provider_name
+            reservation_id = None
+            accounting_failed = False
+            if ctx is not None:
+                from services.ai.credits import pricing
+                reservation_id = self._reserve_budget(
+                    ctx, pricing.estimate_cost_micros(
+                        provider, chosen_model, prompt_chars, max_tokens))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if reservation_id is not None:
+                    self._release_budget(reservation_id)
+                    reservation_id = None
+                raise GatewayError("Total gateway deadline exceeded before provider attempt")
+            try:
+                result = gateway.complete(
+                    system=system, messages=messages, max_tokens=max_tokens,
+                    temperature=temperature, timeout=min(timeout, remaining),
+                    model=chosen_model, tools=tools, tool_choice=tool_choice,
+                )
+            except GatewayError as exc:
+                if ctx is not None:
+                    if not self._record_usage(
+                        task=task, provider=provider, model=chosen_model,
+                        prompt_tokens=exc.prompt_tokens or 0,
+                        completion_tokens=exc.completion_tokens or 0,
+                        failed=True, reservation_id=reservation_id,
+                        metadata_json={
+                            "usage_available": exc.usage_available,
+                            "error_type": type(exc).__name__,
+                        },
+                    ):
+                        accounting_failed = True
+                        raise AiUsageAccountingError(
+                            "Failed to persist usage for an unsuccessful provider attempt"
+                        ) from exc
+                    reservation_id = None
+                raise
+            else:
+                if ctx is not None:
+                    if not self._record_usage(
+                        task=task, provider=result.provider or provider,
+                        model=result.model or chosen_model,
+                        prompt_tokens=result.prompt_tokens or 0,
+                        completion_tokens=result.completion_tokens or 0,
+                        failed=False, reservation_id=reservation_id,
+                    ):
+                        accounting_failed = True
+                        raise AiUsageAccountingError(
+                            "Failed to persist usage for a successful provider response"
+                        )
+                    reservation_id = None
+                return result
+            finally:
+                if reservation_id is not None and not accounting_failed:
+                    self._release_budget(reservation_id)
 
         # Light tasks fail fast to their fallback chain (no same-model retry):
         # during a provider hang, 2 retries x timeout would hold the UI ~90s
         # before fallback ever fired.
         retries_override = 0 if task == "light" else None
-        call_succeeded = False
-        accounting_failed = False
-
-        def _record_failed_attempt(candidate, candidate_model: str,
-                                   error: GatewayError) -> None:
-            nonlocal accounting_failed
-            if ctx is None:
-                return
-            if isinstance(candidate, dict):
-                provider = candidate.get("gateway") or candidate.get("provider")
-            else:
-                provider = getattr(candidate, "provider", None)
-            recorded = self._record_usage(
-                task=task,
-                provider=provider or self._inner.provider_name,
-                model=candidate_model,
-                prompt_tokens=error.prompt_tokens or 0,
-                completion_tokens=error.completion_tokens or 0,
-                failed=True,
-                metadata_json={
-                    "usage_available": error.usage_available,
-                    "error_type": type(error).__name__,
-                },
-            )
-            if not recorded:
-                accounting_failed = True
-                raise AiUsageAccountingError(
-                    "Failed to persist usage for an unsuccessful provider attempt"
-                ) from error
-
-        try:
-            result = complete_with_resilience(
-                task=task, build_gateway=self._gateway_for, complete_call=_call,
-                chain=chain, retries_override=retries_override, deadline=deadline,
-                on_attempt_failure=_record_failed_attempt,
-                on_fallback=lambda frm, to: logger.warning(
-                    "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
-            call_succeeded = True
-            if ctx is not None and not self._record_usage(
-                    task=task, provider=result.provider, model=result.model,
-                    prompt_tokens=result.prompt_tokens or 0,
-                    completion_tokens=result.completion_tokens or 0,
-                    failed=False, reservation_id=reservation_id):
-                accounting_failed = True
-                raise AiUsageAccountingError(
-                    "Failed to persist usage for a successful provider response"
-                )
-            return result
-        finally:
-            if reservation_id is not None and not call_succeeded and not accounting_failed:
-                self._release_budget(reservation_id)
+        return complete_with_resilience(
+            task=task, build_gateway=self._gateway_for, complete_call=_call,
+            chain=chain, retries_override=retries_override, deadline=deadline,
+            on_fallback=lambda frm, to: logger.warning(
+                "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
 
     def embed_query(self, text: str, model: str | None, timeout: float,
                     dimensions: int | None = None) -> list[float]:
@@ -255,48 +249,81 @@ class PolicyGateway(BaseGateway):
 
         gateway = self._gateway_for(candidate)
         provider = candidate.provider or gateway.provider_name
-
-        reservation_id = None
-        if ctx is not None:
-            from services.ai.credits import pricing
-            reservation_id = self._reserve_budget(
-                ctx, pricing.estimate_cost_micros(
-                    provider, selected_model, len(text), 0))
-        call_succeeded = False
-        accounting_failed = False
         try:
-            result = gateway.embed_query(text, model=selected_model, timeout=timeout,
-                                         dimensions=dimensions)
-            call_succeeded = True
+            total_timeout = max(0.1, float(os.getenv("RAG_GATEWAY_TOTAL_TIMEOUT", "120")))
+        except ValueError:
+            total_timeout = 120.0
+        deadline = time.monotonic() + total_timeout
+        retries = max_retries()
+        retry_base = retry_base_seconds()
+        last_error: GatewayError | None = None
+
+        for attempt in range(retries + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if last_error is not None:
+                    raise last_error
+                raise GatewayError("Total embedding deadline exceeded")
+
+            reservation_id = None
+            accounting_failed = False
             if ctx is not None:
-                from services.ai.tokens import estimate_tokens
-                if not self._record_usage(
-                    task="embedding", provider=provider, model=selected_model,
-                    prompt_tokens=estimate_tokens(text), completion_tokens=0,
-                    failed=False, reservation_id=reservation_id):
-                    accounting_failed = True
-                    raise AiUsageAccountingError(
-                        "Failed to persist usage for a successful embedding response"
-                    )
-            return result
-        except GatewayError as exc:
-            if ctx is not None and not self._record_usage(
-                    task="embedding", provider=provider, model=selected_model,
-                    prompt_tokens=exc.prompt_tokens or 0,
-                    completion_tokens=exc.completion_tokens or 0,
-                    failed=True,
-                    metadata_json={
-                        "usage_available": exc.usage_available,
-                        "error_type": type(exc).__name__,
-                    }):
-                accounting_failed = True
-                raise AiUsageAccountingError(
-                    "Failed to persist usage for an unsuccessful embedding response"
-                ) from exc
-            raise
-        finally:
-            if reservation_id is not None and not call_succeeded and not accounting_failed:
-                self._release_budget(reservation_id)
+                from services.ai.credits import pricing
+                reservation_id = self._reserve_budget(
+                    ctx, pricing.estimate_cost_micros(
+                        provider, selected_model, len(text), 0))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if reservation_id is not None:
+                    self._release_budget(reservation_id)
+                    reservation_id = None
+                raise GatewayError("Total embedding deadline exceeded before provider attempt")
+            try:
+                result = gateway.embed_query(
+                    text, model=selected_model, timeout=min(timeout, remaining),
+                    dimensions=dimensions,
+                )
+            except GatewayError as exc:
+                last_error = exc
+                if ctx is not None:
+                    if not self._record_usage(
+                        task="embedding", provider=provider, model=selected_model,
+                        prompt_tokens=exc.prompt_tokens or 0,
+                        completion_tokens=exc.completion_tokens or 0,
+                        failed=True, reservation_id=reservation_id,
+                        metadata_json={
+                            "usage_available": exc.usage_available,
+                            "error_type": type(exc).__name__,
+                        },
+                    ):
+                        accounting_failed = True
+                        raise AiUsageAccountingError(
+                            "Failed to persist usage for an unsuccessful embedding attempt"
+                        ) from exc
+                    reservation_id = None
+                if attempt == retries:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(retry_base * (2 ** attempt), remaining))
+            else:
+                if ctx is not None:
+                    from services.ai.tokens import estimate_tokens
+                    if not self._record_usage(
+                        task="embedding", provider=provider, model=selected_model,
+                        prompt_tokens=estimate_tokens(text), completion_tokens=0,
+                        failed=False, reservation_id=reservation_id,
+                    ):
+                        accounting_failed = True
+                        raise AiUsageAccountingError(
+                            "Failed to persist usage for a successful embedding response"
+                        )
+                    reservation_id = None
+                return result
+            finally:
+                if reservation_id is not None and not accounting_failed:
+                    self._release_budget(reservation_id)
 
 
 # --- DB-configured gateway adapters (cached per gateway name) -------------------

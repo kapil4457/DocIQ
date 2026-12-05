@@ -48,7 +48,6 @@ def complete_with_resilience(
     build_gateway: Callable[[object], object],   # candidate (dict|ModelChoice|provider) -> BaseGateway
     complete_call: Callable[[object, str], object],  # (candidate, model) -> GenerationResult
     on_fallback: Callable[[str, str], None] | None = None,  # (from, to) for audit
-    on_attempt_failure: Callable[[object, str, GatewayError], None] | None = None,
     chain: Sequence[ModelChoice | dict[str, Any]] | None = None,
     retries_override: int | None = None,      # per-task retry budget (e.g. light: 0)
     deadline: float | None = None,            # absolute time.monotonic() deadline
@@ -79,7 +78,7 @@ def complete_with_resilience(
             attempts.append("total gateway deadline exceeded")
             break
         try:
-            gateway = build_gateway(choice)
+            build_gateway(choice)
         except Exception as exc:  # noqa: BLE001 — gateway unavailable → next candidate
             attempts.append(f"{_label_of(choice)}: gateway unavailable ({exc})")
             continue
@@ -91,8 +90,6 @@ def complete_with_resilience(
             try:
                 return complete_call(choice, model)
             except GatewayError as exc:
-                if on_attempt_failure is not None:
-                    on_attempt_failure(choice, model, exc)
                 attempts.append(f"{_label_of(choice)}: {exc}")
                 if attempt < retries:
                     delay = base * (2 ** attempt)

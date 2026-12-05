@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any
 
 import requests
 
 from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
-from services.ai.gateway.resilience import max_retries, retry_base_seconds
-
-logger = logging.getLogger("app.ai.gateways.openai_compat")
-_RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
 
 class OpenAICompatGateway(BaseGateway):
@@ -64,61 +59,42 @@ class OpenAICompatGateway(BaseGateway):
     def embed_query(self, text: str, model: str | None, timeout: float,
                     dimensions: int | None = None) -> list[float]:
         if not model:
-            raise GatewayError("Embedding model must be selected from the database catalog")
+            raise GatewayError("Embedding model must be set in the backend AI configuration")
         payload: dict[str, Any] = {"model": model, "input": [text]}
         if dimensions:
             payload["dimensions"] = dimensions
-        retries = max_retries()
-        last_error: GatewayError | None = None
-        for attempt in range(retries + 1):
-            try:
-                res = self._session.post(
-                    f"{self.base_url}/embeddings", json=payload, timeout=timeout)
-            except requests.RequestException as exc:
-                last_error = GatewayError(f"{self.provider_name} embedding failed: {exc}")
-            else:
-                if res.status_code == 200:
-                    try:
-                        body = res.json()
-                    except ValueError as exc:
-                        raise GatewayError(
-                            f"{self.provider_name} returned invalid embedding JSON"
-                        ) from exc
-                    data = body.get("data") if isinstance(body, dict) else None
-                    vector = (
-                        data[0].get("embedding")
-                        if isinstance(data, list) and data and isinstance(data[0], dict)
-                        else None
-                    )
-                    if not isinstance(vector, list) or not vector:
-                        raise GatewayError(f"{self.provider_name} embedding returned no vector")
-                    if dimensions and len(vector) != dimensions:
-                        raise GatewayError(
-                            f"{self.provider_name} embedding dimension mismatch: "
-                            f"got {len(vector)}, expected {dimensions}"
-                        )
-                    try:
-                        return [float(value) for value in vector]
-                    except (TypeError, ValueError) as exc:
-                        raise GatewayError(
-                            f"{self.provider_name} embedding returned non-numeric values"
-                        ) from exc
-
-                last_error = _response_error(res, self.provider_name)
-                if res.status_code not in _RETRYABLE_STATUS:
-                    raise last_error
-
-            if attempt < retries:
-                delay = retry_base_seconds() * (2 ** attempt)
-                logger.warning(
-                    "%s embedding attempt %d/%d failed (%s); retrying in %.1fs",
-                    self.provider_name, attempt + 1, retries + 1, last_error, delay,
-                )
-                time.sleep(delay)
-
-        raise GatewayError(
-            f"{self.provider_name} embedding failed after {retries + 1} attempts: {last_error}"
-        ) from last_error
+        try:
+            res = self._session.post(
+                f"{self.base_url}/embeddings", json=payload, timeout=timeout)
+        except requests.RequestException as exc:
+            raise GatewayError(f"{self.provider_name} embedding failed: {exc}") from exc
+        if res.status_code != 200:
+            raise _response_error(res, self.provider_name)
+        try:
+            body = res.json()
+        except ValueError as exc:
+            raise GatewayError(
+                f"{self.provider_name} returned invalid embedding JSON"
+            ) from exc
+        data = body.get("data") if isinstance(body, dict) else None
+        vector = (
+            data[0].get("embedding")
+            if isinstance(data, list) and data and isinstance(data[0], dict)
+            else None
+        )
+        if not isinstance(vector, list) or not vector:
+            raise GatewayError(f"{self.provider_name} embedding returned no vector")
+        if dimensions and len(vector) != dimensions:
+            raise GatewayError(
+                f"{self.provider_name} embedding dimension mismatch: "
+                f"got {len(vector)}, expected {dimensions}"
+            )
+        try:
+            return [float(value) for value in vector]
+        except (TypeError, ValueError) as exc:
+            raise GatewayError(
+                f"{self.provider_name} embedding returned non-numeric values"
+            ) from exc
 
 
 def _response_error(response: requests.Response, provider: str) -> GatewayError:

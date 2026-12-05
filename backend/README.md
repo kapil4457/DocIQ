@@ -214,16 +214,17 @@ flowchart TB
     classDef done fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
     classDef store fill:#faf5ff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95;
 
-    CALL["model call<br/>task = generation | routing | light | embedding"] --> CTX{"AI request context set?<br/>(orchestrator sets org + user<br/>per turn via contextvar)"}
-    CTX -- "yes" --> EST{"estimate-gate:<br/>prompt estimate + output cap<br/>fits the member's monthly budget?"}
-    CTX -- "no (cron / worker / probe)" --> CHAIN
+    CALL["model call<br/>task = generation | routing | light | embedding"] --> CHAIN["candidate chain from the database:<br/>organization task chain<br/>→ default gateway catalog"]
+    CHAIN --> CTX{"AI request context set?<br/>(orchestrator sets org + user<br/>per turn via contextvar)"}
+    CTX -- "yes" --> EST{"reserve this attempt's estimate:<br/>prompt estimate + output cap<br/>fits the member's monthly budget?"}
+    CTX -- "no (cron / worker / probe)" --> TRY
+    EST -- "yes" --> TRY
     EST -- "no" --> D402["402 AiCreditsExhausted<br/>(UI shows the credits banner)"]
-    EST -- "yes" --> CHAIN["candidate chain from the database:<br/>organization task chain<br/>→ default gateway catalog"]
-    CHAIN --> TRY{"call attempt"}
+    TRY{"one provider attempt"}
     TRY -- "transient failure<br/>(429 / timeout / 5xx)" --> BACKOFF["exponential backoff<br/>retry cap + shared gateway deadline"]
-    BACKOFF --> TRY
+    BACKOFF --> EST
     TRY -- "candidate exhausted" --> NEXT{"more candidates<br/>in the chain?"}
-    NEXT -- yes --> TRY
+    NEXT -- yes --> EST
     NEXT -- "no — all failed" --> GERR["GatewayError with every<br/>attempt's reason<br/>(orchestrator degrades per its paths)"]
     TRY -- success --> LEDGER["ledger write:<br/>task · provider · model · tokens ·<br/>cost_cents (price locked at call time)"]
     LEDGER --> RESULT["result back to the caller"]
@@ -273,8 +274,8 @@ flowchart TB
     P -->|"task=generation · routing · light · embedding<br/>attributed to the conversation owner"| LEDGER
     LEDGER --> ALLOC[("ai_credit_allocations<br/>monthly budget in cents<br/>per member (org admin sets)")]
     ALLOC --> BAL{"balance = allocation −<br/>current-period usage − active reservations<br/>(resets on the 1st — no cron)"}
-    BAL -- "remaining ≥ estimate" --> CALL["atomically reserve estimate<br/>then call provider"]
-    CALL -->|"success: actual usage replaces hold"| LEDGER
+    BAL -- "remaining ≥ per-attempt estimate" --> CALL["atomically reserve this attempt<br/>then call provider once"]
+    CALL -->|"attempt outcome: ledger actual usage<br/>and release this attempt's hold"| LEDGER
     BAL -- "remaining ≤ 0 or < estimate" --> BLOCK["402 refused<br/>UI shows the credits banner"]
     LEDGER --> AUDIT[("ai_credit_allocation_history<br/>every budget change: who · when ·<br/>new value · previous value")]
     LEDGER --> STATS["stats in two categories<br/>ingestion | response<br/>member level + org level<br/>(charging basis: seats × per-member usage)"]
