@@ -175,6 +175,11 @@ jobs:
         working-directory: evaluation
         env:
           EVAL_API_BASE: http://127.0.0.1:8000
+          EVAL_DB_HOST: localhost
+          EVAL_DB_PORT: "5433"
+          EVAL_DB_NAME: dociq_mock_e2e
+          EVAL_DB_USER: postgres
+          EVAL_DB_PASSWORD: postgres
           MOCK_GATEWAY_FILE: ${{ github.workspace }}/backend/.mock_gateway.json
           EVAL_JUDGE_API_KEY: ""
           EVAL_SUPER_ADMIN_EMAIL: ci-admin@dociqtests.com

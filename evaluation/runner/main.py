@@ -87,6 +87,10 @@ def main():
               f"fail={summary.get('fail', 0)} error={summary.get('error', 0)} "
               f"incomplete={summary.get('incomplete', 0)} "
               f"pass_rate={summary.get('pass_rate', 0):.0%}", flush=True)
+        for result in report.get("results", []):
+            if result.get("status") == "error":
+                print(f"  ERROR {result.get('id', '<unknown>')}: "
+                      f"{result.get('detail') or 'no details'}", flush=True)
         if summary.get("failure_types"):
             print(f"  failure types: {summary['failure_types']}", flush=True)
         if report.get("summary", {}).get("cost"):

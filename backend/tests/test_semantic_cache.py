@@ -68,6 +68,9 @@ class TestResponseCacheEligibility(unittest.TestCase):
         config = SimpleNamespace(
             semantic_cache_enabled=True,
             semantic_cache_bypass=False,
+            embedding_model="test-embedding",
+            embedding_timeout=1.0,
+            embedding_dimensions=3,
         )
         self.orchestrator = RagOrchestrator(config, db_session_factory=None)
         self.conversation = SimpleNamespace(
@@ -82,6 +85,8 @@ class TestResponseCacheEligibility(unittest.TestCase):
             "intent": "document_qa",
             "metadata_json": {},
             "citations": self.citations,
+            "model": "test-model",
+            "provider": "test-provider",
         }
         values.update(overrides)
         return SimpleNamespace(**values)
@@ -91,7 +96,7 @@ class TestResponseCacheEligibility(unittest.TestCase):
             self._assistant(status="degraded"),
             self._assistant(metadata_json={"needs_info": "Which date?"}),
             self._assistant(citations={"sources": []}),
-            self._assistant(intent="chit_chat"),
+            self._assistant(intent="small_talk"),
         ]
         with patch("services.ai.rag.orchestrator.semantic_cache.store") as store:
             for assistant in invalid_answers:
@@ -119,7 +124,7 @@ class TestResponseCacheEligibility(unittest.TestCase):
         from services.ai.credits.service import AiCreditsExhaustedError
 
         class _Gateway:
-            def embed_query(self, **kwargs):
+            def embed_query(self, text, **kwargs):
                 raise AiCreditsExhaustedError("exhausted")
 
         self.orchestrator._gateway_lazy = lambda: _Gateway()

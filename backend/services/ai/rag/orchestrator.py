@@ -706,27 +706,23 @@ class RagOrchestrator:
         citations = (assistant.citations or {}).get("sources", [])
         if not _has_verified_citations(citations, sources):
             return
-        try:
-            semantic_cache.store(
-                db,
-                organization_id=conversation.organization_id,
-                workspace_id=conversation.workspace_id,
-                user_id=user_id,
-                query=query,
-                query_embedding=query_embedding,
-                payload={
-                    "content": assistant.content,
-                    "citations": citations,
-                    "sources": sources,
-                    "model": assistant.model,
-                    "provider": assistant.provider,
-                    "status": assistant.status,
-                    "grounded": True,
-                },
-            )
-        except Exception as exc:  # noqa: BLE001 — cache writes are best-effort
-            logger.warning("Semantic cache store failed (non-fatal): %s", exc)
-            db.rollback()
+        semantic_cache.store(
+            db,
+            organization_id=conversation.organization_id,
+            workspace_id=conversation.workspace_id,
+            user_id=user_id,
+            query=query,
+            query_embedding=query_embedding,
+            payload={
+                "content": assistant.content,
+                "citations": citations,
+                "sources": sources,
+                "model": assistant.model,
+                "provider": assistant.provider,
+                "status": assistant.status,
+                "grounded": True,
+            },
+        )
 
     # -- agentic path ----------------------------------------------------------
 

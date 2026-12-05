@@ -310,13 +310,21 @@ class TestBaselineModeSeparation(unittest.TestCase):
 class TestEvaluationErrorExit(unittest.TestCase):
     def test_fail_on_errors_exits_nonzero_for_multiple_case_errors(self):
         report = {"summary": {"cases": 2, "pass": 0, "fail": 0, "error": 2,
-                              "incomplete": 0, "pass_rate": 0.0}}
+                              "incomplete": 0, "pass_rate": 0.0},
+                  "results": [
+                      {"id": "st-001", "status": "error", "detail": "database unavailable"},
+                      {"id": "st-002", "status": "error", "detail": "request timed out"},
+                  ]}
         with patch.object(sys, "argv", [
             "evaluation", "run", "small_talk", "--mode", "mock", "--fail-on-errors",
-        ]), patch("runner.engine.run_suite", return_value=report):
+        ]), patch("runner.engine.run_suite", return_value=report), \
+                patch("builtins.print") as print_mock:
             with self.assertRaises(SystemExit) as exc:
                 eval_main.main()
         self.assertEqual(exc.exception.code, 1)
+        output = [call.args[0] for call in print_mock.call_args_list]
+        self.assertIn("  ERROR st-001: database unavailable", output)
+        self.assertIn("  ERROR st-002: request timed out", output)
 
 
 class TestFlowOutcomeAggregate(unittest.TestCase):
