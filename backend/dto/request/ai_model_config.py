@@ -21,6 +21,10 @@ class UpsertModelRequest(BaseModel):
     allowed: bool = True
 
 
+class UpdateModelRequest(UpsertModelRequest):
+    active: bool = True
+
+
 class SetModelAllowedRequest(BaseModel):
     allowed: bool
 

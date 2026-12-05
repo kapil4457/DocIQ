@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Loader2, Server, Plus, Save, Building2, ChevronDown, ChevronRight, Plug,
+  Loader2, Server, Plus, Save, Building2, ChevronDown, ChevronRight, Plug, Pencil, Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,7 +14,7 @@ import { RateLimitError } from "@/lib/rate-limit";
 import { DropdownSelect } from "@/components/ui/dropdown-select";
 import {
   GatewayEntry, ModelCatalogEntry, TaskChainEntry,
-  fetchGateways, upsertGateway, fetchModels, upsertModel, setModelAllowed,
+  fetchGateways, upsertGateway, fetchModels, upsertModel, updateModel, deleteModel, setModelAllowed,
   fetchOrganizations, fetchOrgTaskChains, setOrgTaskChain, deleteOrgTaskChain,
   deleteGateway,
 } from "@/lib/ai-model-config";
@@ -84,7 +84,7 @@ export default function AiGatewaysPage() {
   const loadGatewayDetail = async (gatewayId: string) => {
     setModels((prev) => ({ ...prev, [gatewayId]: prev[gatewayId] ?? [] as ModelCatalogEntry[] }));
     try {
-      const m = await fetchModels(gatewayId);
+      const m = await fetchModels(gatewayId, true);
       setModels((prev) => ({ ...prev, [gatewayId]: m.models ?? [] }));
     } catch (e) {
       toastError("Failed to load gateway detail", e instanceof Error ? e.message : "Unknown error");
@@ -200,7 +200,10 @@ export default function AiGatewaysPage() {
               {expanded[g.id] && (
                 <GatewayDetail gateway={g} detail={models[g.id]}
                                onRefresh={load}
-                               onDetailChanged={() => loadGatewayDetail(g.id)}
+                               onDetailChanged={async () => {
+                                 await loadGatewayDetail(g.id);
+                                 if (selectedOrg) await loadOrgChains(selectedOrg);
+                               }}
                                run={run} saving={saving} />
               )}
             </div>
@@ -364,8 +367,25 @@ function GatewayDetail({ gateway, detail, onRefresh, onDetailChanged, run, savin
   run: (key: string, fn: () => Promise<unknown>, done: string) => Promise<void>;
   saving: string | null;
 }) {
-  const chatModels = (detail ?? []).filter((m) => m.modality === "chat");
   const [editing, setEditing] = useState(false);
+  const [editingModel, setEditingModel] = useState<ModelCatalogEntry | null>(null);
+  const [modelForm, setModelForm] = useState<{
+    model: string;
+    displayName: string;
+    modality: "chat" | "embedding";
+    inputPerM: string;
+    outputPerM: string;
+    allowed: boolean;
+    active: boolean;
+  }>({
+    model: "",
+    displayName: "",
+    modality: "chat",
+    inputPerM: "",
+    outputPerM: "",
+    allowed: true,
+    active: true,
+  });
   const [form, setForm] = useState({
     displayName: gateway.displayName,
     baseUrl: gateway.baseUrl ?? "",
@@ -373,6 +393,58 @@ function GatewayDetail({ gateway, detail, onRefresh, onDetailChanged, run, savin
     isDefault: gateway.isDefault,
   });
   const editKey = `gateway-edit:${gateway.id}`;
+  const modelEditKey = editingModel ? `model-edit:${editingModel.id}` : "";
+  const inputPrice = Number(modelForm.inputPerM);
+  const outputPrice = Number(modelForm.outputPerM);
+  const modelFormValid = Boolean(
+    modelForm.model.trim()
+    && modelForm.displayName.trim()
+    && modelForm.inputPerM !== ""
+    && modelForm.outputPerM !== ""
+    && Number.isFinite(inputPrice)
+    && inputPrice >= 0
+    && Number.isFinite(outputPrice)
+    && outputPrice >= 0,
+  );
+
+  const startEditingModel = (model: ModelCatalogEntry) => {
+    setEditingModel(model);
+    setModelForm({
+      model: model.model,
+      displayName: model.displayName,
+      modality: model.modality === "embedding" ? "embedding" : "chat",
+      inputPerM: String(model.inputPerM ?? 0),
+      outputPerM: String(model.outputPerM ?? 0),
+      allowed: model.allowed,
+      active: model.active,
+    });
+  };
+
+  const saveModel = async () => {
+    if (!editingModel || !modelFormValid) return;
+    const current = editingModel;
+    await run(modelEditKey, async () => {
+      await updateModel(gateway.id, current.id, {
+        model: modelForm.model.trim(),
+        displayName: modelForm.displayName.trim(),
+        modality: modelForm.modality,
+        inputPerM: inputPrice,
+        outputPerM: outputPrice,
+        allowed: modelForm.allowed,
+        active: modelForm.active,
+      });
+      setEditingModel(null);
+      await onDetailChanged();
+    }, "Model updated");
+  };
+
+  const removeModel = async (model: ModelCatalogEntry) => {
+    if (!window.confirm(`Delete "${model.displayName}" from ${gateway.displayName}?`)) return;
+    await run(`model-delete:${model.id}`, async () => {
+      await deleteModel(gateway.id, model.id);
+      await onDetailChanged();
+    }, "Model deleted");
+  };
 
   const saveGateway = async () => {
     await run(editKey, async () => {
@@ -430,25 +502,99 @@ function GatewayDetail({ gateway, detail, onRefresh, onDetailChanged, run, savin
             <tr>
               <th className="py-1">Model</th><th className="py-1">Type</th>
               <th className="py-1 text-right">Input $/1M</th><th className="py-1 text-right">Output $/1M</th>
-              <th className="py-1 text-center">Allowed</th>
+              <th className="py-1 text-center">Allowed</th><th className="py-1 text-center">Active</th>
+              <th className="py-1 text-right">Actions</th>
             </tr>
           </thead>
           <tbody>
             {(detail ?? []).map((m) => (
               <tr key={m.id} className="border-t border-zinc-100 dark:border-zinc-800">
-                <td className="py-1.5"><span className="font-medium">{m.displayName}</span> <span className="text-zinc-500">{m.model}</span></td>
-                <td className="py-1.5">{m.modality}</td>
-                <td className="py-1.5 text-right tabular-nums">{m.inputPerM?.toFixed(2)}</td>
-                <td className="py-1.5 text-right tabular-nums">{m.outputPerM?.toFixed(2)}</td>
-                <td className="py-1.5 text-center">
-                  <button
-                    type="button"
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${m.allowed ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300" : "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"}`}
-                    onClick={() => run(`allowed:${m.id}`, () => setModelAllowed(m.id, !m.allowed), m.allowed ? "Model disallowed" : "Model allowed").then(onDetailChanged)}
-                  >
-                    {m.allowed ? "allowed" : "blocked"}
-                  </button>
-                </td>
+                {editingModel?.id === m.id ? (
+                  <>
+                    <td className="py-1.5">
+                      <Input aria-label="Model ID" className="min-w-40" value={modelForm.model}
+                             onChange={(e) => setModelForm({ ...modelForm, model: e.target.value })} />
+                      <Input aria-label="Display name" className="mt-1 min-w-40" value={modelForm.displayName}
+                             onChange={(e) => setModelForm({ ...modelForm, displayName: e.target.value })} />
+                    </td>
+                    <td className="py-1.5">
+                      <select aria-label="Model type" className="rounded-md border border-zinc-200 bg-white px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
+                              value={modelForm.modality}
+                              onChange={(e) => {
+                                const value = e.target.value;
+                                if (value === "chat" || value === "embedding") {
+                                  setModelForm({ ...modelForm, modality: value });
+                                }
+                              }}>
+                        <option value="chat">chat</option>
+                        <option value="embedding">embedding</option>
+                      </select>
+                    </td>
+                    <td className="py-1.5">
+                      <Input aria-label="Input price per million" className="ml-auto w-24 text-right"
+                             type="number" min="0" step="any" value={modelForm.inputPerM}
+                             onChange={(e) => setModelForm({ ...modelForm, inputPerM: e.target.value })} />
+                    </td>
+                    <td className="py-1.5">
+                      <Input aria-label="Output price per million" className="ml-auto w-24 text-right"
+                             type="number" min="0" step="any" value={modelForm.outputPerM}
+                             onChange={(e) => setModelForm({ ...modelForm, outputPerM: e.target.value })} />
+                    </td>
+                    <td className="py-1.5 text-center">
+                      <input aria-label="Model allowed" type="checkbox" checked={modelForm.allowed}
+                             onChange={(e) => setModelForm({ ...modelForm, allowed: e.target.checked })} />
+                    </td>
+                    <td className="py-1.5 text-center">
+                      <input aria-label="Model active" type="checkbox" checked={modelForm.active}
+                             onChange={(e) => setModelForm({ ...modelForm, active: e.target.checked })} />
+                    </td>
+                    <td className="py-1.5 text-right">
+                      <div className="flex justify-end gap-1">
+                        <Button size="sm" disabled={!modelFormValid || saving === modelEditKey}
+                                onClick={saveModel}>
+                          {saving === modelEditKey ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
+                          Save
+                        </Button>
+                        <Button size="sm" variant="ghost" disabled={saving === modelEditKey}
+                                onClick={() => setEditingModel(null)}>Cancel</Button>
+                      </div>
+                    </td>
+                  </>
+                ) : (
+                  <>
+                    <td className="py-1.5"><span className="font-medium">{m.displayName}</span> <span className="text-zinc-500">{m.model}</span></td>
+                    <td className="py-1.5">{m.modality}</td>
+                    <td className="py-1.5 text-right tabular-nums">{m.inputPerM?.toFixed(2)}</td>
+                    <td className="py-1.5 text-right tabular-nums">{m.outputPerM?.toFixed(2)}</td>
+                    <td className="py-1.5 text-center">
+                      <button
+                        type="button"
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${m.allowed ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300" : "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"}`}
+                        onClick={() => run(`allowed:${m.id}`, () => setModelAllowed(m.id, !m.allowed), m.allowed ? "Model disallowed" : "Model allowed").then(onDetailChanged)}
+                      >
+                        {m.allowed ? "allowed" : "blocked"}
+                      </button>
+                    </td>
+                    <td className="py-1.5 text-center">
+                      <Badge className={m.active ? "" : "opacity-60"}>{m.active ? "active" : "inactive"}</Badge>
+                    </td>
+                    <td className="py-1.5 text-right">
+                      <div className="flex justify-end gap-1">
+                        <Button type="button" size="sm" variant="ghost" title={`Edit ${m.displayName}`}
+                                aria-label={`Edit ${m.displayName}`} disabled={saving !== null}
+                                onClick={() => startEditingModel(m)}>
+                          <Pencil className="size-3.5" />
+                        </Button>
+                        <Button type="button" size="sm" variant="ghost" title={`Delete ${m.displayName}`}
+                                aria-label={`Delete ${m.displayName}`} disabled={saving !== null}
+                                className="text-rose-600 hover:text-rose-700 dark:text-rose-400"
+                                onClick={() => removeModel(m)}>
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    </td>
+                  </>
+                )}
               </tr>
             ))}
           </tbody>

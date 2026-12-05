@@ -24,6 +24,7 @@ class ModelCatalogEntry(BaseModel):
     displayName: str
     modality: str
     allowed: bool
+    active: bool = True
     inputPerM: float | None = None
     outputPerM: float | None = None
 

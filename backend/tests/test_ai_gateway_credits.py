@@ -463,7 +463,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
     from database.models.workspace import Workspace  # noqa: E402
     from database.models.ai_credit import AiCreditReservation, AiCreditUsage  # noqa: E402
     from database.models.ai_model_config import (  # noqa: E402
-        AiGatewayRegistry, AiModelCatalog, AiOrgModelConfig,
+        AiGatewayRegistry, AiModelCatalog, AiModelPrice, AiOrgModelConfig,
     )
     from services.ai.credits import service as credits  # noqa: E402
     from services.ai.credits import pricing  # noqa: E402
@@ -778,6 +778,92 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 )
             finally:
                 pricing._db_price_cache = None
+
+        def test_model_configuration_can_be_updated_with_price_history(self):
+            gateway = AiGatewayRegistry(
+                name=f"model-update-{_uuid.uuid4().hex[:8]}",
+                display_name="Model update",
+                createdBy=self.user,
+                modifiedBy=self.user,
+            )
+            self.db.add(gateway)
+            self.db.flush()
+            model = model_config.upsert_model(
+                self.db, actor_id=self.user, gateway_id=gateway.id,
+                model="before-model", display_name="Before model", modality="chat",
+                input_per_m=0.1, output_per_m=0.2, allowed=True)
+            pricing._db_price_cache = (time.monotonic(), {"stale": {}})
+
+            updated = model_config.update_model(
+                self.db, actor_id=self.user, gateway_id=gateway.id,
+                model_id=model.id, model="after-model", display_name="After model",
+                modality="chat", input_per_m=0.25, output_per_m=0.5,
+                allowed=False, active=False)
+
+            self.assertEqual(updated.id, model.id)
+            self.assertEqual(updated.model, "after-model")
+            self.assertEqual(updated.display_name, "After model")
+            self.assertFalse(updated.allowed)
+            self.assertFalse(updated.active)
+            self.assertEqual(float(updated.input_per_m), 0.25)
+            self.assertEqual(float(updated.output_per_m), 0.5)
+            self.assertEqual(
+                model_config.list_models(self.db, gateway_id=gateway.id),
+                [],
+            )
+            inactive = model_config.list_models(
+                self.db, gateway_id=gateway.id, include_inactive=True)
+            self.assertEqual([entry["id"] for entry in inactive], [str(model.id)])
+            self.assertEqual(
+                self.db.query(AiModelPrice).filter(
+                    AiModelPrice.model_id == model.id,
+                ).count(),
+                2,
+            )
+            self.assertIsNone(pricing._db_price_cache)
+
+        def test_model_delete_requires_org_chains_to_be_removed_first(self):
+            from core.exception_handler import BadRequestError
+
+            gateway = AiGatewayRegistry(
+                name=f"model-delete-{_uuid.uuid4().hex[:8]}",
+                display_name="Model delete",
+                createdBy=self.user,
+                modifiedBy=self.user,
+            )
+            self.db.add(gateway)
+            self.db.flush()
+            model = model_config.upsert_model(
+                self.db, actor_id=self.user, gateway_id=gateway.id,
+                model="deletable-model", display_name="Deletable model",
+                modality="chat", input_per_m=0.1, output_per_m=0.2, allowed=True)
+            self.db.add(AiOrgModelConfig(
+                organization_id=self.org.id,
+                task="generation",
+                primary_model_id=model.id,
+                fallback1_model_id=None,
+                fallback2_model_id=None,
+                createdBy=self.user,
+                modifiedBy=self.user,
+            ))
+            self.db.commit()
+
+            with self.assertRaises(BadRequestError):
+                model_config.delete_model(
+                    self.db, gateway_id=gateway.id, model_id=model.id)
+            self.assertIsNotNone(self.db.get(AiModelCatalog, model.id))
+
+            model_config.delete_org_model_config(
+                self.db, organization_id=self.org.id, task="generation")
+            self.assertTrue(model_config.delete_model(
+                self.db, gateway_id=gateway.id, model_id=model.id))
+            self.assertIsNone(self.db.get(AiModelCatalog, model.id))
+            self.assertEqual(
+                self.db.query(AiModelPrice).filter(
+                    AiModelPrice.model_id == model.id,
+                ).count(),
+                0,
+            )
 
         def test_org_model_chain_resolves_gateway_and_model(self):
             gateway_name = f"chain-{_uuid.uuid4().hex[:8]}"

@@ -27,7 +27,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from core.exception_handler import AppError, BadRequestError
+from core.exception_handler import AppError, BadRequestError, NotFoundError
 from database.models.ai_model_config import (
     AiGatewayRegistry,
     AiModelCatalog,
@@ -159,8 +159,11 @@ def seed_default_gateway(db: Session, *, actor_id: uuid.UUID) -> AiGatewayRegist
 # --- models + prices ---------------------------------------------------------
 
 def list_models(db: Session, *, gateway_id: uuid.UUID | None = None,
-                only_allowed: bool = False) -> list[dict]:
-    stmt = select(AiModelCatalog).where(AiModelCatalog.active == True)  # noqa: E712
+                only_allowed: bool = False,
+                include_inactive: bool = False) -> list[dict]:
+    stmt = select(AiModelCatalog)
+    if not include_inactive:
+        stmt = stmt.where(AiModelCatalog.active == True)  # noqa: E712
     if gateway_id is not None:
         stmt = stmt.where(AiModelCatalog.gateway_id == gateway_id)
     if only_allowed:
@@ -173,6 +176,7 @@ def _model_dict(r: AiModelCatalog) -> dict:
     return {
         "id": str(r.id), "gatewayId": str(r.gateway_id), "model": r.model,
         "displayName": r.display_name, "modality": r.modality, "allowed": r.allowed,
+        "active": r.active,
         "inputPerM": float(r.input_per_m) if r.input_per_m is not None else None,
         "outputPerM": float(r.output_per_m) if r.output_per_m is not None else None,
     }
@@ -202,6 +206,77 @@ def upsert_model(db: Session, *, actor_id: uuid.UUID, gateway_id: uuid.UUID, mod
     db.commit()
     _invalidate_gateway(gateway_id)
     return row
+
+
+def update_model(db: Session, *, actor_id: uuid.UUID, gateway_id: uuid.UUID,
+                 model_id: uuid.UUID, model: str, display_name: str,
+                 modality: str, input_per_m: float, output_per_m: float,
+                 allowed: bool, active: bool) -> AiModelCatalog:
+    if modality not in ("chat", "embedding"):
+        raise BadRequestError("modality must be 'chat' or 'embedding'")
+    row = db.get(AiModelCatalog, model_id)
+    if row is None or row.gateway_id != gateway_id:
+        raise NotFoundError("Unknown model for gateway")
+
+    model = model.strip()
+    display_name = display_name.strip()
+    if not model or not display_name:
+        raise BadRequestError("Model ID and display name are required")
+    duplicate = db.execute(select(AiModelCatalog.id).where(
+        AiModelCatalog.gateway_id == gateway_id,
+        AiModelCatalog.model == model,
+        AiModelCatalog.id != model_id,
+    )).scalar_one_or_none()
+    if duplicate is not None:
+        raise BadRequestError("A model with this ID already exists under the gateway")
+
+    if modality == "embedding" and row.modality == "chat" and _model_is_referenced(db, model_id):
+        raise BadRequestError(
+            "A model used by an organization task chain must remain a chat model")
+
+    prices_changed = (
+        row.input_per_m is None or row.output_per_m is None
+        or float(row.input_per_m) != input_per_m
+        or float(row.output_per_m) != output_per_m
+    )
+    row.model = model
+    row.display_name = display_name
+    row.modality = modality
+    row.input_per_m = input_per_m
+    row.output_per_m = output_per_m
+    row.allowed = allowed
+    row.active = active
+    if prices_changed:
+        db.add(AiModelPrice(
+            model_id=row.id,
+            input_per_m=input_per_m,
+            output_per_m=output_per_m,
+            changed_by=actor_id,
+        ))
+    db.commit()
+    _invalidate_gateway(gateway_id)
+    return row
+
+
+def delete_model(db: Session, *, gateway_id: uuid.UUID, model_id: uuid.UUID) -> bool:
+    row = db.get(AiModelCatalog, model_id)
+    if row is None or row.gateway_id != gateway_id:
+        return False
+    if _model_is_referenced(db, model_id):
+        raise BadRequestError(
+            "Model is used by an organization task chain; replace or remove that chain first")
+    db.delete(row)
+    db.commit()
+    _invalidate_gateway(gateway_id)
+    return True
+
+
+def _model_is_referenced(db: Session, model_id: uuid.UUID) -> bool:
+    return db.execute(select(AiOrgModelConfig.id).where(
+        (AiOrgModelConfig.primary_model_id == model_id)
+        | (AiOrgModelConfig.fallback1_model_id == model_id)
+        | (AiOrgModelConfig.fallback2_model_id == model_id)
+    ).limit(1)).scalar_one_or_none() is not None
 
 
 def delete_gateway(db: Session, *, gateway_id: uuid.UUID) -> bool:
@@ -370,5 +445,7 @@ def _invalidate(organization_id: uuid.UUID) -> None:
 
 
 def _invalidate_gateway(gateway_id: uuid.UUID) -> None:
-    # gateway config changes can affect any org using it — clear everything
+    # Gateway and catalog changes can affect every organization's chain.
     _cache.clear()
+    from services.ai.credits.pricing import invalidate_price_cache
+    invalidate_price_cache()

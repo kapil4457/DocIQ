@@ -86,6 +86,11 @@ _db_price_cache: tuple[float, dict] | None = None  # (loaded_at_monotonic, {key:
 _DB_PRICE_TTL = 60.0
 
 
+def invalidate_price_cache() -> None:
+    global _db_price_cache
+    _db_price_cache = None
+
+
 def _db_prices() -> dict:
     """DB-catalog prices (platform super admin manages); TTL-cached."""
     global _db_price_cache

@@ -23,6 +23,7 @@ from dto.request.ai_model_config import (
     SetOrgTaskConfigRequest,
     UpsertGatewayRequest,
     UpsertModelRequest,
+    UpdateModelRequest,
 )
 from dto.response.ai_model_config import (
     GatewayEntry,
@@ -79,9 +80,35 @@ def delete_gateway(gateway_id: uuid.UUID, admin: SuperAdmin,
 
 @router.get("/{gateway_id}/models", response_model=ModelCatalogResponse)
 def list_models(gateway_id: uuid.UUID, admin: SuperAdmin,
-                db: Annotated[Session, Depends(get_db)]):
+                db: Annotated[Session, Depends(get_db)],
+                include_inactive: bool = False):
     return ModelCatalogResponse(
-        models=[ModelCatalogEntry(**m) for m in svc.list_models(db, gateway_id=gateway_id)])
+        models=[ModelCatalogEntry(**m) for m in svc.list_models(
+            db, gateway_id=gateway_id, include_inactive=include_inactive)])
+
+
+@router.put("/{gateway_id}/models/{model_id}")
+def update_model(gateway_id: uuid.UUID, model_id: uuid.UUID,
+                 request: UpdateModelRequest, admin: SuperAdmin,
+                 db: Annotated[Session, Depends(get_db)]):
+    row = svc.update_model(
+        db, actor_id=admin.id, gateway_id=gateway_id, model_id=model_id,
+        model=request.model, display_name=request.displayName,
+        modality=request.modality, input_per_m=request.inputPerM,
+        output_per_m=request.outputPerM, allowed=request.allowed,
+        active=request.active,
+    )
+    return {"model": svc._model_dict(row), "message": "Model updated"}
+
+
+@router.delete("/{gateway_id}/models/{model_id}")
+def delete_model(gateway_id: uuid.UUID, model_id: uuid.UUID, admin: SuperAdmin,
+                 db: Annotated[Session, Depends(get_db)]):
+    removed = svc.delete_model(db, gateway_id=gateway_id, model_id=model_id)
+    if not removed:
+        from core.exception_handler import NotFoundError
+        raise NotFoundError("Unknown model for gateway")
+    return {"removed": True, "message": "Model deleted"}
 
 
 @router.put("/{gateway_id}/models")

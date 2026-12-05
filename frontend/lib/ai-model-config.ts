@@ -19,8 +19,19 @@ export interface ModelCatalogEntry {
   displayName: string;
   modality: "chat" | "embedding" | string;
   allowed: boolean;
+  active: boolean;
   inputPerM: number | null;
   outputPerM: number | null;
+}
+
+export interface ModelConfigInput {
+  model: string;
+  displayName: string;
+  modality: "chat" | "embedding";
+  inputPerM: number;
+  outputPerM: number;
+  allowed: boolean;
+  active: boolean;
 }
 
 export interface TaskChainEntry {
@@ -47,20 +58,36 @@ export function upsertGateway(input: {
 
 // --- models per gateway ---
 
-export function fetchModels(gatewayId: string): Promise<{ models: ModelCatalogEntry[] }> {
-  return apiFetch(`/admin/ai-gateways/${gatewayId}/models`);
+export function fetchModels(gatewayId: string, includeInactive = false): Promise<{ models: ModelCatalogEntry[] }> {
+  const query = includeInactive ? "?include_inactive=true" : "";
+  return apiFetch(`/admin/ai-gateways/${gatewayId}/models${query}`);
 }
 
-export function upsertModel(gatewayId: string, input: {
-  model: string;
-  displayName: string;
-  modality: string;
-  inputPerM: number;
-  outputPerM: number;
-  allowed: boolean;
-}): Promise<{ model: ModelCatalogEntry }> {
+export function upsertModel(
+  gatewayId: string,
+  input: Omit<ModelConfigInput, "active">,
+): Promise<{ model: ModelCatalogEntry }> {
   return apiFetch(`/admin/ai-gateways/${gatewayId}/models`, {
     method: "PUT", body: JSON.stringify(input),
+  });
+}
+
+export function updateModel(
+  gatewayId: string,
+  modelId: string,
+  input: ModelConfigInput,
+): Promise<{ model: ModelCatalogEntry }> {
+  return apiFetch(`/admin/ai-gateways/${gatewayId}/models/${modelId}`, {
+    method: "PUT", body: JSON.stringify(input),
+  });
+}
+
+export function deleteModel(
+  gatewayId: string,
+  modelId: string,
+): Promise<{ removed: boolean }> {
+  return apiFetch(`/admin/ai-gateways/${gatewayId}/models/${modelId}`, {
+    method: "DELETE",
   });
 }
 
