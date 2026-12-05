@@ -131,6 +131,17 @@ export async function streamChatMessage(
   });
 
   if (!res.ok || !res.body) {
+    if (res.status === 402) {
+      let detail = "Monthly AI credits exhausted";
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {}
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("dociq:credits-exhausted"));
+      }
+      throw new Error(detail);
+    }
     if (res.status === 429) {
       const retryAfter = parseRetryAfter(res);
       let detail = "Too many requests";

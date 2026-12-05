@@ -95,6 +95,13 @@ SUITES: dict[str, dict] = {
         "needs_docs": True,
         "default_mode": "live",
     },
+    "ai_governance": {
+        "description": "Platform AI governance: guardrail refusals, credit enforcement, limits",
+        "scorers": [det.refusal_protocol, det.flow_outcome],
+        "required": ["refusal_protocol"],
+        "needs_docs": False,
+        "default_mode": "live",
+    },
     "streaming_contract": {
         "description": "SSE event invariants + same-execution payload parity",
         "scorers": [det.sse_event_invariants, det.sse_parity_same_execution],

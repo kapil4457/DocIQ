@@ -1,36 +1,64 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# DocIQ Frontend
 
-## Getting Started
+Next.js 16 (App Router) client for DocIQ: chat with your organization's documents,
+manage workspaces and members, and administer AI credit budgets.
 
-First, run the development server:
+> **Architecture overview with diagrams** (system components, RAG pipeline, model
+> gateway, credits, guardrails): see the [root README](../README.md).
+> **Backend API reference**: [`../backend/README.md`](../backend/README.md).
+
+> ⚠️ This Next version has breaking changes vs training data — see `AGENTS.md`
+> (the block is re-added by `next dev`; keep it committed).
+
+## Getting started
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+npm run dev     # development server
+npm run build && npm run lint
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+`NEXT_PUBLIC_API_URL` points at the backend (default `http://localhost:8000`).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Structure
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```
+frontend/
+├── app/                     # App Router pages
+│   ├── chat/                # conversation UI (SSE streaming, step timeline)
+│   ├── workspaces/          # workspace list + management
+│   ├── global-documents/    # org-wide documents
+│   ├── my-organization/     # member management + AI credits admin
+│   │   └── ai-credits/      # org super admin: allocations + spend by category
+│   ├── settings/            # personal MCP config + AI credit balance card
+│   └── login/               # authentication
+├── components/
+│   ├── ui/                  # design-system primitives (buttons, dialogs, toasts,
+│   │                        #   rate-limit + credits-exhausted banners)
+│   ├── stats/               # consumption + AI-spend charts (SVG, validated palettes)
+│   ├── chat/                # chat surface components
+│   └── documents/           # upload + review flows
+└── lib/                     # api client (auth refresh, 429/402 handling),
+                             #   chat SSE parser, ai-credits client, rate-limit events
+```
 
-## Learn More
+## Resilient UX contract
 
-To learn more about Next.js, take a look at the following resources:
+The frontend surfaces backend policies rather than hiding them:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- **429 rate limits** → a global countdown banner derived from the backend's
+  `Retry-After` header (both `apiFetch` and the SSE stream path detect it).
+- **402 credit exhaustion** → a persistent banner pointing the member at their
+  org admin; the org admin page shows who's over budget and what each category
+  (ingestion vs response) cost.
+- **401** → silent token refresh, then logout if refresh fails.
+- All errors carry the backend's structured `{error, detail}` shape.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## AI credits UI
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- **Member** (Settings): budget, spent (split ingestion/response), remaining —
+  with a monthly stacked spend chart.
+- **Org super admin** (My Organization → AI credits): per-member monthly budgets
+  in dollars, per-member usage by category for the period, org monthly spend
+  stacked by member, and the per-member allocation audit trail
+  (who changed what, when, and from what value).

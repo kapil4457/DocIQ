@@ -1,0 +1,35 @@
+"""Per-request AI context: who is making the model call.
+
+The policy gateway is a process-singleton; tenant attribution (org + user
+for credit enforcement/ledger) arrives via a contextvar set by the
+orchestrator at turn start. Calls outside a user context (cron, worker,
+evaluation probes) skip credit enforcement — by design.
+"""
+
+from __future__ import annotations
+
+import uuid
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class AiRequestContext:
+    organization_id: uuid.UUID
+    user_id: uuid.UUID
+    conversation_id: uuid.UUID | None = None
+
+
+_ctx: ContextVar[AiRequestContext | None] = ContextVar("ai_request_context", default=None)
+
+
+def set_ai_request_context(ctx: AiRequestContext | None) -> None:
+    _ctx.set(ctx)
+
+
+def get_ai_request_context() -> AiRequestContext | None:
+    return _ctx.get()
+
+
+def clear_ai_request_context() -> None:
+    _ctx.set(None)

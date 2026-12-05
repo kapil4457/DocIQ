@@ -1,6 +1,16 @@
 import { getUser, setUser } from "./auth";
 import { notifyRateLimit, parseRetryAfter, RateLimitError } from "./rate-limit";
 
+/** Dispatched when the backend refuses a call because the user's monthly AI
+ * credits are exhausted (402). The credits banner listens for this. */
+export const CREDITS_EXHAUSTED_EVENT = "dociq:credits-exhausted";
+
+function notifyCreditsExhausted() {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(CREDITS_EXHAUSTED_EVENT));
+  }
+}
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 let refreshPromise: Promise<boolean> | null = null;
@@ -55,6 +65,15 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   if (!res.ok) {
     if (res.status === 401) {
       setUser(null);
+    }
+    if (res.status === 402) {
+      let detail = "Monthly AI credits exhausted";
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {}
+      notifyCreditsExhausted();
+      throw new Error(detail);
     }
     if (res.status === 429) {
       const retryAfter = parseRetryAfter(res);

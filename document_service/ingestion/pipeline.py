@@ -345,6 +345,19 @@ class IngestionPipeline:
                 **embedding_metrics,
             })
             extraction_metrics["totals"].setdefault("embedding_prompt_tokens", 0)
+            # AI credits: this document's embedding spend belongs to the
+            # uploader's balance — ledgered here so org billing sees ingestion
+            # cost alongside response-generation cost (see document_service/
+            # credits.py; raw SQL, the shared schema is the contract).
+            from document_service.credits import record_ingestion_usage
+            record_ingestion_usage(
+                organization_id=uuid.UUID(str(organization_id)),
+                workspace_id=uuid.UUID(str(workspace_id)) if workspace_id else None,
+                version_id=uuid.UUID(version_text) if version_text else uuid.UUID(document_text),
+                provider=getattr(provider, "provider_name", None) or "unknown",
+                model=getattr(provider, "model", None) or "unknown",
+                prompt_tokens=delta.get("embedding_prompt_tokens", 0),
+            )
 
         # Zero-chunk guard: an image-only document with no VLM fallback
         # configured produces no searchable content at all. Do not fail the

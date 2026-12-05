@@ -207,4 +207,8 @@ def build_remote_embedding_provider() -> BaseEmbeddingProvider | None:
             f"Unknown EMBEDDING_PROVIDER {provider_name!r} "
             f"(available: {', '.join(sorted(PROVIDER_REGISTRY))})"
         )
-    return factory()
+    provider = factory()
+    # Pricing/ledger identity: which vendor serves this model — the same
+    # model name can be priced differently per provider.
+    provider.provider_name = provider_name
+    return provider

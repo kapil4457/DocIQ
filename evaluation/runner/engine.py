@@ -469,10 +469,12 @@ def _mock_script_for(case: dict) -> list[dict] | None:
     if "mock_mcp" in (case.get("requires") or []):
         return None
 
-    # Pure conversational (greetings/capability, no docs): reply_conversationally.
+    # Pure conversational (greetings/capability, no docs): text-only entries.
+    # The chit-chat path (_answer_chit_chat) passes NO tools to the gateway and
+    # reads result.text — a tool-call entry there yields an empty answer. The
+    # reply_conversationally tool is the agentic loop's idiom, not this path's.
     if expected.get("expect_no_document_tools") or not flow.get("documents"):
-        return [{"tool_calls": [{"name": "reply_conversationally", "arguments": {"message": answer}}]}
-                for _ in inputs]
+        return [{"text": answer} for _ in inputs]
 
     # Pick the tool the scenario expects, not a hardcoded search:
     tool = None

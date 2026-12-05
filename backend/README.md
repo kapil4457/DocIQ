@@ -1,85 +1,112 @@
 # DocIQ Backend
 
-FastAPI backend for DocIQ: document registration, tenancy (organizations / workspaces / users), and the AI chat layer (RAG) over ingested documents.
+FastAPI backend for DocIQ: tenancy (organizations / workspaces / users), document
+registration, and the AI chat layer (RAG) over ingested documents — with an explicit
+layered architecture, a policy gateway for every model call, real-dollar AI credit
+budgeting, and request-level protections.
 
-> The document ingestion pipeline (Docling parsing → chunking → embeddings → pgvector) lives in [`../document_service`](../document_service) — see its [PIPELINE_FLOW.md](../document_service/PIPELINE_FLOW.md) for the full flow reference.
+> **Architecture overview with diagrams** (system components, RAG pipeline, model
+> gateway, credits, guardrails): see the [root README](../README.md).
+> **Document ingestion pipeline** lives in [`../document_service`](../document_service) —
+> see its [PIPELINE_FLOW.md](../document_service/PIPELINE_FLOW.md) for the full flow reference.
 
-## Structure
+## Layered structure
 
 ```
 backend/
-├── main.py                     # FastAPI app + router registration
-├── config.py                   # DB URL etc. (env-based)
-├── controllers/                # HTTP routers (document, workspace, user, chat, ...)
-├── dto/                        # request/response Pydantic models
-├── services/                   # business logic handlers
-│   ├── chat_service.py         # conversation CRUD + RAG turn orchestration
-│   └── ai/                     # AI layer (see below)
-│       ├── config.py           # all RAG/AI env settings
-│       ├── tokens.py           # token estimation + prompt budget
-│       ├── gateways/           # BaseGateway ABC + Nebius adapter + registry
-│       ├── classifiers/        # intent classification: Jev (primary), LLM fallback
-│       └── rag/                # retrieval, history, answer, decomposition, orchestrator
-├── database/models/            # SQLAlchemy models (documents, versions, chunks, chat)
-└── utils/                      # auth (JWT), R2 storage, exceptions, logging
+├── main.py                  # FastAPI app, router registration, middleware wiring
+├── api/                     # INTERFACE layer — thin HTTP routers (chat, documents,
+│   │                        #   workspaces, users, orgs, MCP, consumption, ai-credits)
+│   └── ...
+├── dto/                     # CONTRACTS — Pydantic request/response models
+├── services/                # BUSINESS layer — handlers with ownership/scope guards
+│   ├── chat_service.py      # conversation CRUD + RAG turn orchestration
+│   ├── mcp_service.py       # MCP config validation + SSRF-guarded connections
+│   └── ai/                  # AI domain
+│       ├── gateway/         # MODEL GATEWAY: task-based selection, retries +
+│       │                    #   fallback chains, credit enforcement (policy.py)
+│       ├── gateways/        # provider seam: BaseGateway ABC + Nebius + mock adapters
+│       ├── rag/             # orchestrator, agentic loop, retrieval, history,
+│       │                    #   guards, semantic cache, answer synthesis
+│       ├── guardrails/      # input injection screen + output PII egress filter
+│       ├── credits/         # allocation, ledger, pricing, enforcement, rollups
+│       ├── classifiers/     # intent classification (Jev primary, LLM fallback)
+│       └── config.py        # all RAG/AI env settings (load_dotenv runs at import)
+├── core/                    # CROSS-CUTTING: auth deps, JWT, security, error mapping
+├── middlewares/             # rate limiting (slowapi) + SSE concurrency cap
+├── database/                # PERSISTENCE — SQLAlchemy models + engine (+ migrations)
+├── scripts/                 # bootstrap utilities (seed_super_admin for CI/eval)
+└── utils/                   # logger, object storage (R2/S3-compatible client)
 ```
+
+**Layer rule:** `api/` → `services/` → `database/`; `core/` and `middlewares/` are
+cross-cutting; `dto/` is referenced by both interface and business layers.
 
 ## AI chat (RAG)
 
-One loop per user message:
+One loop per user message — full flow diagram in the [root README](../README.md):
 
 ```
-persist user message (category="query")
-  → rewrite to standalone question (resolves pronouns via history)
-  → classify intent (Jev System-One; LLM failover; fail-open to document_qa)
-  → if compound (Jev Bool): decompose into ≤N sub-queries (fixed intents, depth-1 fan-out)
-  → embed standalone question (same model/dimension as ingestion)
-  → retrieve: ONLY the latest 'available' version per document, org+workspace scoped
-  → empty retrieval → graceful "not found in documents" answer, zero citations
-  → generate answer with [n] citation markers (Nebius gateway)
-  → parse markers → citations (fallback: all sources, status="degraded")
-  → persist answer (category="answer", citations + usage JSONB) and retrieval records
+persist query → INPUT guardrail (injection screen) → deterministic short-circuits
+  → history (verbatim + cached summary) → semantic cache probe
+  → routing (RAG_MODE):
+      agentic  — the agent loop IS the router (tool calls; grounding gate;
+                 guards safety net)
+      pipeline — unified router call → compound gate → embed → retrieve → generate
+  → OUTPUT guardrail (PII egress) → citation validation (in code)
+  → persist RETRIEVAL + TOOL_CALL/TOOL_RESULT + ANSWER audit rows → SSE stream
 ```
 
-Compound queries (multiple intents in one message) fan out once — each
-sub-query runs its own retrieval + draft answer, then one synthesis call
-merges drafts against a renumbered combined source list. Sub-queries never
-re-classify (termination guard for the future agent loop).
+Key invariants (details in the root README): tenant scoping lives in retrieval SQL;
+citations are validated in code; the guardrail screens only refuse/mask, never route;
+a required-but-skipped metric in evaluation is `incomplete`, never a pass.
 
-### Endpoints
+## Model gateway & AI credits
+
+- Every model call goes through `PolicyGateway`: task-based model selection
+  (`generation` / `routing` / `light` / `embedding`), per-candidate retries with
+  backoff, and cross-provider fallback chains (`RAG_MODEL_<TASK>`, `RAG_FALLBACK_<TASK>`).
+- **1 credit = 1 US cent**, priced per `provider:model` from `RAG_MODEL_PRICES` and
+  locked into `ai_credit_usage` at call time. Ingestion embedding spend is ledgered by
+  the worker (attributed to the uploader). Budgets are per-member (org super admin
+  sets them); exhaustion refuses the call with **402**.
+- The **semantic cache** (pgvector, watermark-staled) replays grounded answers;
+  `RAG_CACHE_BYPASS=true` keeps evaluation honest.
+
+## Request protections
+
+- **Rate limiting** (slowapi): per-user window on `/chat/*`, per-IP on auth endpoints,
+  per-user SSE concurrency cap — 429 with `Retry-After`; the UI shows a countdown banner.
+- **Guardrails**: prompt-injection screen on user input; PII egress filter on answers.
+  Both deterministic and config-gated (`RAG_GUARDRAILS_*`).
+
+## Endpoints (selected)
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/chat/conversations` | create a conversation (workspace scope optional) |
-| GET | `/chat/conversations` | list the calling user's conversations |
-| GET | `/chat/conversations/{id}/messages` | full message history |
-| POST | `/chat/conversations/{id}/messages` | ask a question → RAG answer + citations |
+| POST | `/chat/conversations/{id}/messages/stream` | SSE RAG turn (rate-limited, concurrency-capped) |
+| PUT | `/organization/{org}/ai-credits/{user}` | set a member's monthly AI budget (org super admin) |
+| GET | `/organization/{org}/ai-credits/timeseries` | org monthly spend by category (org super admin) |
+| GET | `/ai-credits/me` | own balance + spend history |
+| GET | `/health` | liveness + dependency checks |
 
-Answer responses include `citations[]` (document, version, pages, chunk ids,
-sub-query attribution) and `retrieved[]` (what was searched and at what
-distance) for UI transparency.
-
-### Configuration
+## Configuration
 
 See [.env.example](.env.example). Key invariants:
 
 - `RAG_EMBEDDING_DIMENSIONS` must equal the `document_chunks.embedding` column
   dimension and the ingestion-side model — mismatch fails fast at startup.
-- `INTENT_CLASSIFIER=jev` uses TypeSafe Jev (`JEV_AI_API_KEY`); the LLM
-  fallback (`INTENT_CLASSIFIER=llm`) routes through the Nebius gateway.
+- `RAG_MODE=agentic` is the default router; `RAG_ROUTER=unified|legacy` applies to
+  pipeline mode only.
 - Intent misses fail open to `document_qa` — wrong routing is always the safe
-  kind of wrong (old document versions are never mixed into normal answers).
+  kind of wrong.
 
 ## Running
 
 ```bash
-pip install -r requirements.txt
-uvicorn main:app --reload
+uv sync
+uv run uvicorn main:app --reload        # or: uv run fastapi dev main.py
+uv run python -m unittest discover -s tests -v          # DB-free unit tests
+RUN_DB_TESTS=1 uv run python -m unittest ...            # + real-Postgres integration tests
 ```
-
-## Verification
-
-- `e2e-style check` for ingestion side: see `../document_service/e2e_flow_test.py`
-- RAG live check (requires `NEBIUS_API_KEY` + `JEV_AI_API_KEY` in `.env`):
-  `python verify_rag.py` — runs one real query end-to-end and prints the
-  answer, citations and usage.

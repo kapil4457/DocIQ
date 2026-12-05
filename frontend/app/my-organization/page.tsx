@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import {
-  Users, UserPlus, Trash2, Loader2, ShieldCheck, KeyRound, ChevronLeft, ChevronRight, Check,
+  Users, UserPlus, Coins, Trash2, Loader2, ShieldCheck, KeyRound, ChevronLeft, ChevronRight, Check,
   ChevronDown, Search, BarChart3,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -184,10 +184,16 @@ export default function MyOrganizationPage() {
             Add members, promote admins, and manage access for your organization.
           </p>
         </div>
-        <Button onClick={() => setAddOpen(true)} className="cursor-pointer">
-          <UserPlus className="size-4" />
-          Add user
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" onClick={() => router.push("/my-organization/ai-credits")} className="cursor-pointer">
+            <Coins className="size-4" />
+            AI credits
+          </Button>
+          <Button onClick={() => setAddOpen(true)} className="cursor-pointer">
+            <UserPlus className="size-4" />
+            Add user
+          </Button>
+        </div>
       </div>
 
       {/* ---- Organization consumption ---- */}

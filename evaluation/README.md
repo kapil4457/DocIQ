@@ -4,6 +4,10 @@ Standalone end-to-end evaluation service. Talks to the backend over HTTP
 (like a real client), reads the shared Postgres **read-only** for audit
 evidence, and scores everything deterministically where possible.
 
+> **Architecture overview with diagrams** (system components, RAG pipeline,
+> model gateway, credits, guardrails): see the [root README](../README.md).
+> Backend reference: [`../backend/README.md`](../backend/README.md).
+
 **Boundary rule:** never imports backend/document_service code; never writes
 to DocIQ tables. Its only writes are its own `reports/`, `goldens/`,
 `datasets/`, and the eval org it creates (named `_eval-*`).

@@ -317,7 +317,8 @@ flowchart TB
     A8 -- no --> A10["dead-letter:<br/>ingestion_dead_lettered_at set"]
   end
 
-  A5 --> DONE1(["version available — searchable"])
+  A5 --> A5c["credit ledger row:<br/>task=ingestion → ai_credit_usage<br/>(raw SQL; attributed to the uploader;<br/>same RAG_MODEL_PRICES env as the backend)"]
+  A5c --> DONE1(["version available — searchable"])
   A2x --> DONE2(["skip completion"])
   A9 --> LOOPQ(("re-claimed when<br/>next_retry_at due"))
   A10 --> DLQ(("dead-lettered —<br/>manual retry only"))

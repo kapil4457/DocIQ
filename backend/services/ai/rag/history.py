@@ -126,7 +126,8 @@ class HistoryService:
                 max_tokens=256,
                 temperature=0.0,
                 timeout=timeout,
-                model=self.config.response_model,
+                model=None,
+                task="routing",
             )
             rewritten = result.text.strip()
             if rewritten:
@@ -206,7 +207,8 @@ class HistoryService:
                 max_tokens=1500,
                 temperature=0.1,
                 timeout=timeout,
-                model=self.config.response_model,
+                model=None,
+                task="light",
             )
             summary = result.text.strip()
             if summary:

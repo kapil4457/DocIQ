@@ -171,6 +171,12 @@ class RagOrchestrator:
         started = time.perf_counter()
         retrieval_metadata: dict = {}
         intent_label = INTENT_DOCUMENT_QA
+        from services.ai.gateway import context as ai_context
+        ai_context.set_ai_request_context(ai_context.AiRequestContext(
+            organization_id=conversation.organization_id,
+            user_id=conversation.user_id,
+            conversation_id=conversation.id,
+        ))
         try:
             # 2. INPUT guardrail: prompt-injection screening of the user's own
             # message (documents are screened at ingestion; this is the
@@ -551,6 +557,11 @@ class RagOrchestrator:
             db.add(assistant)
             db.commit()
             raise
+        finally:
+            # The request context is thread-local-ish (contextvar): clear it so
+            # pooled workers never attribute the next request's usage to this
+            # user.
+            ai_context.clear_ai_request_context()
 
     # -- semantic cache ----------------------------------------------------------
 
@@ -935,7 +946,8 @@ class RagOrchestrator:
             max_tokens=min(256, config.max_output_tokens),
             temperature=0.5,
             timeout=config.generation_timeout,
-            model=config.response_model,
+            model=None,
+            task="light",
         )
 
         # OUTPUT guardrail applies to conversational replies too.

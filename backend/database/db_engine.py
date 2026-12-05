@@ -40,6 +40,11 @@ def _apply_column_migrations(conn) -> None:
          "GENERATED ALWAYS AS (to_tsvector('english', content)) STORED"),
         ("document_chunks", None,
          'CREATE INDEX IF NOT EXISTS ix_chunks_search_tsv ON document_chunks USING GIN (search_tsv)'),
+        # AI credits: price-locked cost column added after the ledger first
+        # shipped (token-only rows). Backfilled lazily at read time by the
+        # credits service (legacy rows fall back to token-based pricing).
+        ("ai_credit_usage", "cost_cents",
+         'ALTER TABLE ai_credit_usage ADD COLUMN IF NOT EXISTS cost_cents INTEGER NOT NULL DEFAULT 0'),
     ]
     for table, column, ddl in migrations:
         if column is None:

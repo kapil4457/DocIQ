@@ -2,6 +2,10 @@
 
 Independent background worker for document processing. Runs separately from the main backend API.
 
+> **Architecture overview with diagrams** (system components, ingestion pipeline,
+> credits flow): see the [root README](../README.md). Backend API reference:
+> [`../backend/README.md`](../backend/README.md).
+
 Two-stage pipeline in one loop:
 1. **Security stage** — validates + antivirus-scans each uploaded version
 2. **Ingestion stage** — extracts, chunks, embeds and indexes it for retrieval
@@ -31,6 +35,8 @@ document_service/
 ├── chunking/              # structural + tabular chunkers
 ├── embeddings/            # remote (Nebius) + local (SentenceTransformers) providers
 ├── vector_store/          # pgvector repository (tenant-scoped)
+├── credits.py             # ingestion AI-credit ledger writes (raw SQL — the
+│                          #   shared `ai_credit_usage` schema is the contract)
 └── utils/                 # R2 object storage helpers
 ```
 
@@ -65,7 +71,11 @@ uploaded → security_running → ingesting → available
   fallbacks → PII/secret redaction → chunking → embedding → pgvector upsert.
   Lease-based jobs with exponential-backoff retries and dead-lettering.
   Completion writes `extraction_metrics` (engines used, VLM tokens per call,
-  embedding tokens) to `document_versions.extraction_metrics` JSONB.
+  embedding tokens) to `document_versions.extraction_metrics` JSONB — and the
+  embedding spend is ledgered to `ai_credit_usage` (task=`ingestion`,
+  attributed to the uploader) so org billing sees ingestion cost alongside
+  response-generation cost. Prices come from the shared `RAG_MODEL_PRICES`
+  env (provider:model key); see the root README's credits section.
 
 ## Configuration (via `.env`)
 

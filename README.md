@@ -2,8 +2,8 @@
 
 DocIQ is a **tenant-isolated document intelligence platform**: organizations upload
 documents, an independent worker secures and ingests them into a vector index, and an
-AI chat layer answers questions **grounded strictly in those documents** — with
-citation validation, guardrails, and an evaluation harness that keeps all of it honest.
+AI chat layer answers questions **grounded strictly in those documents** — with citation
+validation, guardrails, and an evaluation harness that keeps all of it honest.
 
 Three independently runnable services share one PostgreSQL database (with pgvector)
 and one S3-compatible object store:
@@ -25,6 +25,7 @@ and one S3-compatible object store:
 ### Backend layering
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","secondaryColor":"#e2e8f0","tertiaryColor":"#ffffff","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
 flowchart TB
     subgraph interface["Interface layer"]
         API["api/ — thin HTTP routers (FastAPI)"]
@@ -32,62 +33,61 @@ flowchart TB
     end
     subgraph business["Business layer"]
         SVC["services/ — handlers with ownership/scope guards"]
-        AI["services/ai/ — RAG orchestration<br/>gateways/ · rag/ · guardrails/ · classifiers/"]
+        AI["services/ai/ — RAG orchestration<br/>gateway/ · rag/ · guardrails/ · credits/"]
     end
     subgraph crosscutting["Cross-cutting layers"]
         CORE["core/ — auth, JWT, security, error mapping"]
-        MW["middlewares/ — rate limiting (slowapi),<br/>SSE concurrency cap"]
+        MW["middlewares/ — rate limiting, SSE concurrency cap"]
     end
     subgraph persistence["Persistence layer"]
-        DB["database/ — SQLAlchemy models + engine<br/>pgvector · semantic_cache"]
+        DB[("database/ — SQLAlchemy models + engine<br/>pgvector · semantic_cache · credit ledger")]
     end
     API --> SVC
     SVC --> AI
     SVC --> DB
     AI --> DB
-    MW -.-> API
-    CORE -.-> API
+    API --> DTO
+    SVC --> DTO
+    MW -.->|"wraps every request"| API
+    CORE -.->|"used by"| API
     CORE -.-> SVC
 ```
 
 ### System components
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","secondaryColor":"#e2e8f0","tertiaryColor":"#ffffff","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
 flowchart LR
     subgraph clients["Clients"]
         UI["Frontend<br/>Next.js 16"]
         EVAL["Evaluation harness<br/>acts as a real client"]
     end
-
     subgraph api["Backend (FastAPI)"]
-        API["REST + SSE<br/>controllers → services"]
+        API["REST + SSE<br/>api/ → services/"]
         RAG["RAG orchestrator<br/>agentic loop / pipeline"]
         MCPGW["MCP gateway<br/>user-connected tools"]
     end
-
     subgraph worker["Document service (worker)"]
         SEC["Security orchestrator<br/>ClamAV + type validators"]
         ING["Ingestion pipeline<br/>Docling → chunk → embed"]
     end
-
     subgraph infra["Shared infrastructure"]
-        PG[("PostgreSQL + pgvector<br/>tenancy · documents · chunks<br/>audit trail")]
+        PG[("PostgreSQL + pgvector<br/>tenancy · documents · chunks<br/>audit trail · credit ledger")]
         OBJ[("S3-compatible storage<br/>(R2 / MinIO)")]
         MCP["User's MCP servers<br/>HTTP/SSE only"]
-        LLM["LLM provider<br/>(Nebius, OpenAI-compatible)"]
+        LLM["LLM providers<br/>(Nebius · OpenAI-compatible)"]
     end
-
     UI -- "HTTPS + SSE" --> API
     EVAL -- "HTTP (like a real client)" --> API
+    API --> RAG
+    RAG -- "task-selected, retried, fallback-chained" --> LLM
     API --> PG
     API -- "presigned PUT/GET" --> OBJ
-    API -- "OpenAI-format chat" --> LLM
-    API -- "SSRF-guarded" --> MCP
+    API -- "SSRF-guarded" --> MCPGW
     MCPGW --> MCP
-
-    worker -- "claims leases (SQL)" --> PG
+    SEC -- "claims leases (SQL)" --> PG
     SEC -- "downloads / uploads objects" --> OBJ
-    ING -- "writes chunks + embeddings" --> PG
+    ING -- "writes chunks + embeddings<br/>+ ingestion credit rows" --> PG
     ING -- "embedding API" --> LLM
 ```
 
@@ -108,16 +108,19 @@ Every document version moves through an explicit state machine. States are colum
 `document_versions`; the worker and the API both read/write them under leases.
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","fontSize":"13px"}}}%%
 stateDiagram-v2
+    direction TB
     [*] --> pending: upload completes
     pending --> security: worker claims security lease
     security --> security_running: ClamAV scan + validators
-    security_running --> available: safe, ingestion done
+    security_running --> available: safe + chunks indexed (pgvector)
     security_running --> ingesting: safe, embeddings not ready yet
-    ingesting --> available: chunks indexed (pgvector)
+    ingesting --> available: chunks indexed
     security_running --> quarantined: threat found / validator failed
-    security_running --> security_failed: scan errored (retry w/ lease)
-    ingesting --> processing_failed: extraction/embedding error (retry)
+    security_running --> security_failed: scan errored
+    security_failed --> security: lease retry
+    ingesting --> processing_failed: extraction/embedding error
     processing_failed --> ingesting: lease retry
     quarantined --> [*]
     available --> [*]
@@ -139,31 +142,50 @@ Per user message, `RagOrchestrator.answer_query` (`backend/services/ai/rag/orche
 runs a fixed sequence. Routing judgment lives in the **model**; safety lives in **code**.
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","secondaryColor":"#e2e8f0","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
 flowchart TB
+    classDef decision fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef failure fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#7f1d1d;
+    classDef store fill:#faf5ff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95;
+    classDef done fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
+
     MSG["user message"] --> PERSIST1["persist user message<br/>(crash-safe audit first)"]
-    PERSIST1 --> SHORT{"deterministic short-circuit?<br/>(greeting, capability question)"}
-    SHORT -- yes --> CONV["conversational reply<br/>(no provider call)"]
+    PERSIST1 --> INGUARD{"input guardrail:<br/>prompt-injection screen<br/>(deterministic, zero-cost)"}
+    INGUARD -- "injection detected" --> REFUSE["canned refusal<br/>+ violations in audit metadata"]
+    INGUARD -- clean --> SHORT{"deterministic short-circuit?<br/>(greeting, capability)"}
+    SHORT -- yes --> CONV["conversational reply<br/>(no provider call)<br/>output guardrail applied"]
     SHORT -- no --> HIST["history: verbatim recent turns<br/>+ cached older-turn summary"]
-
-    HIST --> MODE{"RAG_MODE"}
-    MODE -- "agentic" --> AGENT["agent loop IS the router:<br/>model picks per turn<br/>search_documents / query_data /<br/>list_documents / compare_document_versions /<br/>reply_conversationally / ask_user / submit_answer"]
-    MODE -- "pipeline" --> ROUTER["one unified router call:<br/>standalone question + intent + compound flag<br/>(fails open to document_qa)"]
-
-    AGENT --> GATE{"grounding gate"}
-    GATE -- "zero-source plain-text answer" --> FORCE["refused → forced search"]
-    GATE -- ok --> CITES
-
+    HIST --> CACHE{"semantic cache probe<br/>exact match → cosine hit;<br/>watermark-staled"}
+    CACHE -- hit --> REPLAY["replay cached answer<br/>+ stored citations/sources<br/>(flagged cache_hit)"]
+    CACHE -- miss --> MODE{"RAG_MODE"}
+    MODE -- agentic --> AGENT["agent loop IS the router:<br/>search_documents · query_data ·<br/>list_documents · compare_versions ·<br/>reply_conversationally · ask_user · submit_answer"]
+    MODE -- pipeline --> ROUTER["unified router call:<br/>standalone question + intent +<br/>compound flag (fails open)"]
     ROUTER --> COMPOUND{"compound question?"}
     COMPOUND -- yes --> DECOMP["decompose → answer parts → synthesize"]
-    COMPOUND -- no --> RETR["embed (RAG_EMBEDDING_MODEL)<br/>→ retrieve (tenant-scoped SQL)<br/>→ generate"]
-
-    DECOMP --> CITES["parse [n] citations"]
-    RETR --> CITES
-
-    CITES --> VALIDATE["validate citations in code:<br/>model cannot cite what it never saw"]
-    VALIDATE --> REPLACE["replace ungrounded not-found statements<br/>with the canned reply"]
-    REPLACE --> PERSIST2["persist: RETRIEVAL + TOOL_CALL/TOOL_RESULT<br/>(agentic) + ANSWER audit rows"]
+    COMPOUND -- no --> RETR["embed → retrieve (tenant-scoped)<br/>→ generate"]
+    AGENT --> GATE{"grounding gate"}
+    GATE -- "zero-source plain-text" --> FORCE["refused: forced search<br/>(re-prompted with search requirement)"]
+    FORCE --> AGENT
+    GATE -- grounded --> OUTGUARD["output guardrail:<br/>PII egress filter (mask/flag)<br/>+ leak detection"]
+    DECOMP --> OUTGUARD
+    RETR --> OUTGUARD
+    OUTGUARD --> CITES["parse [n] citations"]
+    CITES --> VALIDATE{"citations valid?<br/>(validated in code)"}
+    VALIDATE -- "invalid / ungrounded" --> REPLACE["strip markers, replace not-found<br/>statements with the canned reply"]
+    VALIDATE -- ok --> STORE
+    REPLACE --> STORE{"cache a grounded answer?"}
+    STORE -- yes --> STORED["store payload + sources<br/>stamped with the workspace watermark"]
+    STORE -- no --> PERSIST2
+    STORED --> PERSIST2
+    REPLAY --> PERSIST2
+    PERSIST2["persist audit rows:<br/>RETRIEVAL + TOOL_CALL/TOOL_RESULT (agentic)<br/>+ ANSWER + credit ledger rows"]
+    CONV --> PERSIST2
+    REFUSE --> PERSIST2
     PERSIST2 --> SSE["SSE stream to the client"]
+    class INGUARD,CACHE,MODE,COMPOUND,GATE,VALIDATE,STORE,SHORT decision
+    class REFUSE failure
+    class PERSIST2 store
+    class SSE done
 ```
 
 **Invariants enforced in code, never in the model:**
@@ -172,30 +194,127 @@ flowchart TB
 |---|---|
 | Tenant scoping in retrieval SQL (`organization_id` filter + latest `available` version per document) | `retrieval.py` — model-supplied `document_ids` can only *narrow* within the org |
 | Citation validation (`_extract_citations`, `_strip_and_validate`) | `agent.py` / `orchestrator.py` |
-| Guard regexes only pull messages **toward** retrieval, never toward a conversational answer | `guards.py` |
+| Guard regexes only pull messages **toward** retrieval, never toward a conversational answer | `guards.py` — and the guardrail screens only REFUSE (input) or MASK/FLAG (output), never route |
 | Only `GatewayError` is caught; every turn persists user message + failed answer row | orchestrator error path |
 | History fetch reads only `QUERY`/`ANSWER` rows — tool/retrieval rows never pollute future context | `history.py` |
+| The semantic cache is tenant-scoped unconditionally and staled by a document watermark — an answer can't outlive its evidence | `semantic_cache.py` |
+
+---
+
+## 3b. Model gateway — task selection, resilience, credits
+
+Every model call goes through one seam: `PolicyGateway` (`services/ai/gateway/policy.py`),
+which wraps the provider adapters behind the same `BaseGateway` interface.
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
+flowchart TB
+    classDef decision fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef failure fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#7f1d1d;
+    classDef done fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
+    classDef store fill:#faf5ff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95;
+
+    CALL["model call<br/>task = generation | routing | light | embedding"] --> CTX{"AI request context set?<br/>(orchestrator sets org + user<br/>per turn via contextvar)"}
+    CTX -- "yes" --> EST{"estimate-gate:<br/>prompt estimate + output cap<br/>fits the member's monthly budget?"}
+    CTX -- "no (cron / worker / probe)" --> CHAIN
+    EST -- "no" --> D402["402 AiCreditsExhausted<br/>(UI shows the credits banner)"]
+    EST -- "yes" --> CHAIN["candidate chain:<br/>RAG_MODEL_TASK (primary)<br/>→ RAG_FALLBACK_TASK (provider:model, ...)"]
+    CHAIN --> TRY{"call attempt"}
+    TRY -- "transient failure<br/>(429 / timeout / 5xx)" --> BACKOFF["exponential backoff<br/>RAG_GATEWAY_MAX_RETRIES per candidate"]
+    BACKOFF --> TRY
+    TRY -- "candidate exhausted" --> NEXT{"more candidates<br/>in the chain?"}
+    NEXT -- yes --> TRY
+    NEXT -- "no — all failed" --> GERR["GatewayError with every<br/>attempt's reason<br/>(orchestrator degrades per its paths)"]
+    TRY -- success --> LEDGER["ledger write:<br/>task · provider · model · tokens ·<br/>cost_cents (price locked at call time)"]
+    LEDGER --> RESULT["result back to the caller"]
+    class CTX,EST,TRY,NEXT decision
+    class D402,GERR failure
+    class LEDGER store
+    class RESULT done
+```
+
+**Task → model mapping** (env-driven, all falling back to `RAG_RESPONSE_MODEL`):
+
+| Task | Serves | Env |
+|---|---|---|
+| `generation` | agentic loop, answer synthesis | `RAG_MODEL_GENERATION` |
+| `routing` | pipeline router / query rewrite | `RAG_MODEL_ROUTING` |
+| `light` | chit-chat replies, history summaries (cheap, **non-reasoning**) | `RAG_MODEL_LIGHT` |
+| `embedding` | query embedding (dimension is an ingestion-compatibility invariant, not a preference) | `RAG_EMBEDDING_MODEL` |
+
+---
+
+## 3c. AI credits — real-dollar budgeting with two spend categories
+
+**Unit: 1 credit = 1 US cent.** Prices are USD per 1M tokens, keyed
+`provider:model` (the same model can cost differently per vendor; fallback
+calls bill the provider that actually served the call). Cost is locked into
+the ledger at call time — later price changes never rewrite history.
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
+flowchart TB
+    classDef decision fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef failure fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#7f1d1d;
+    classDef store fill:#faf5ff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95;
+    classDef done fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
+
+    subgraph spend["Where spend comes from"]
+        W["Ingestion (worker)<br/>embedding pass per document"]
+        P["Response (backend)<br/>every gateway call"]
+    end
+    LEDGER[("ai_credit_usage<br/>append-only · period YYYY-MM ·<br/>cost_cents locked at call time")]
+    W -->|"task=ingestion<br/>attributed to the uploader"| LEDGER
+    P -->|"task=generation · routing · light · embedding<br/>attributed to the conversation owner"| LEDGER
+    LEDGER --> ALLOC[("ai_credit_allocations<br/>monthly budget in cents<br/>per member (org admin sets)")]
+    ALLOC --> BAL{"balance = allocation −<br/>current-period usage<br/>(resets on the 1st — no cron)"}
+    BAL -- "remaining > estimate" --> CALL["next model call proceeds<br/>(actuals recorded after)"]
+    CALL --> LEDGER
+    BAL -- "remaining ≤ 0 or < estimate" --> BLOCK["402 refused<br/>UI shows the credits banner"]
+    LEDGER --> AUDIT[("ai_credit_allocation_history<br/>every budget change: who · when ·<br/>new value · previous value")]
+    LEDGER --> STATS["stats in two categories<br/>ingestion | response<br/>member level + org level<br/>(charging basis: seats × per-member usage)"]
+    class BAL decision
+    class LEDGER,AUDIT,ALLOC store
+    class BLOCK failure
+    class CALL,STATS done
+```
+
+- **Monthly reset on the 1st**: the balance is computed from the current UTC
+  period, so no cron is needed and past months stay intact for billing.
+- **Over-budget**: an admin lowering a budget below spent usage clamps
+  enforcement to 0 but the ledger keeps the overage — displayed as
+  "over by $X".
+- **Audit trail**: `ai_credit_allocation_history` records every budget
+  change (who, when, new value, previous value) in the same transaction as
+  the change itself; `ai_credit_usage` is the consumption ledger.
+- **Where you see it**: member → Settings (budget/spent/remaining by
+  category + stacked monthly chart); org super admin → My Organization →
+  AI credits (per-member allocations + usage table by category + org spend
+  chart, the charging basis: seats × per-member usage).
 
 ---
 
 ## 4. Agentic loop (the model is the router)
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","fontSize":"13px"}}}%%
 sequenceDiagram
+    autonumber
     participant U as User (SSE)
     participant O as Orchestrator
     participant A as Agent loop
-    participant G as Gateway (provider seam)
-    participant DB as Postgres (audit)
+    participant G as PolicyGateway
+    participant DB as Postgres (audit + ledger)
 
     U->>O: message (stream)
     O->>DB: persist QUERY row
     O->>A: run_turn(history, tools)
     loop bounded tool loop (hard iteration cap)
-        A->>G: complete(messages, tools)
+        A->>G: complete(task=generation)
+        G->>G: credit estimate-gate + ledger
         G-->>A: tool_calls or text
         alt tool call
-            A->>A: dispatch (search_documents, query_data, ...)
+            A->>A: dispatch (search_documents, query_data, …)
             A->>DB: TOOL_CALL + TOOL_RESULT rows
         else submit_answer
             A->>A: strip [n] markers, validate against retrieved pool
@@ -219,24 +338,37 @@ decision-point-by-decision-point map lives in
 [`document_service/PIPELINE_FLOW.md`](document_service/PIPELINE_FLOW.md); the condensed version:
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
 flowchart LR
+    classDef decision fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef failure fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#7f1d1d;
+    classDef done fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
+    classDef store fill:#faf5ff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95;
+
     subgraph stage1["Stage 1 — Security"]
-        CLAIM1["claim lease"] --> SCAN["ClamAV scan<br/>+ per-type validators<br/>(pdf/docx/xlsx/csv/md/html/img)"]
+        CLAIM1["claim lease"] --> SCAN["ClamAV scan<br/>+ per-type validators"]
         SCAN -- clean --> MARK1["security_passed"]
         SCAN -- dirty --> Q["quarantined"]
     end
-
     subgraph stage2["Stage 2 — Ingestion"]
-        CLAIM2["claim lease"] --> CLASS["classify pages<br/>(visual/manual/digital)"]
+        CLAIM2["claim lease"] --> CLASS["classify pages<br/>(visual / manual / digital)"]
         CLASS --> EXTRACT["Docling primary parse<br/>(vision/OCR fallback where needed)"]
         EXTRACT --> CANON["CanonicalDocument<br/>(elements, tables, provenance)"]
         CANON --> CHUNK["Structural chunker<br/>tables chunked INLINE in reading order<br/>small tables carry heading + lead-in context"]
-        CHUNK --> MINCHUNK{"len >= MIN_CHUNK_CHARS?"}
+        CHUNK --> MINCHUNK{"len ≥ MIN_CHUNK_CHARS?"}
         MINCHUNK -- no --> DROP["dropped (noise floor,<br/>counted in metrics)"]
         MINCHUNK -- yes --> PII["PII redaction + secrets scan"]
         PII --> EMBED["embed (Qwen / local model)"]
         EMBED --> INDEX["write document_chunks<br/>(embedding + tenant scoping)"]
+        INDEX --> LEDGER["credit ledger row:<br/>task=ingestion, cost from the<br/>provider:model price table,<br/>attributed to the uploader"]
     end
+    MARK1 --> CLAIM2
+    Q --> DONE1["version blocked from retrieval"]
+    DROP --> INDEX
+    class MINCHUNK decision
+    class Q,DROP failure
+    class MARK1,INDEX,LEDGER store
+    class DONE1 done
 ```
 
 **Known-good behaviors pinned by tests:** table chunks appear inline in reading order
@@ -244,24 +376,72 @@ flowchart LR
 lead-in paragraph directly before a table merges into the table chunk instead of being
 dropped by the noise floor.
 
+**Boundary note:** the ingestion ledger write goes through raw SQL against the shared
+`ai_credit_usage` table — the worker never imports backend code; the schema is the
+contract.
+
+---
+
+## 5b. Request protections — rate limiting & guardrails
+
+Two cross-cutting layers protect every request before it reaches the RAG
+pipeline (and the answer before it leaves):
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
+flowchart LR
+    classDef decision fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef failure fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#7f1d1d;
+    classDef done fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
+
+    REQ["request"] --> RL{"slowapi limits<br/>per-USER window on /chat/*<br/>(JWT-resolved; invalid tokens → IP)<br/>per-IP window on auth endpoints"}
+    RL -- "over limit" --> R429["429 + Retry-After<br/>(UI shows the rate-limit banner)"]
+    RL -- ok --> CONC{"SSE stream?"}
+    CONC -- yes --> CAP{"per-user concurrency cap<br/>(threading semaphore;<br/>slot released in the generator's<br/>finally — never leaked)"}
+    CONC -- no --> ROUTE["api/ → services/"]
+    CAP -- "cap exceeded" --> R429
+    CAP -- "slot acquired" --> ROUTE
+    ROUTE --> ING{"input guardrail:<br/>prompt-injection screen"}
+    ING -- "injection" --> REFUSE["canned refusal<br/>(audited with violation names)"]
+    ING -- clean --> RAG["RAG pipeline"]
+    RAG --> OUT["output guardrail:<br/>PII egress filter (mask | flag | off)<br/>+ leak detection"]
+    OUT --> RES["response + SSE"]
+    class RL,CONC,CAP,ING,OUT decision
+    class R429,REFUSE failure
+    class RES done
+```
+
+- **slowapi** (the standard FastAPI rate-limiting library) enforces
+  per-route limits; `RATE_LIMIT_STORAGE_URI=redis://...` makes the same
+  limits multi-instance with zero code change.
+- **Guardrails invariant**: the deterministic screens never make routing
+  judgments — input screens may only REFUSE (canned reply, persisted and
+  audited with violation names), output screens may only MASK or FLAG.
+
 ---
 
 ## 6. Tenancy & authorization model
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
 flowchart TB
+    classDef decision fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef store fill:#faf5ff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95;
+
     ORG["Organization"] --> WS1["Workspace A"]
     ORG --> WS2["Workspace B"]
     ORG --> USERS["Users (roles)"]
-    USERS -- "membership" --> WS1
-    USERS -- "membership" --> WS2
+    USERS -- membership --> WS1
+    USERS -- membership --> WS2
     WS1 --> DOCS1["Documents (scoped)"]
     WS2 --> DOCS2["Documents (scoped)"]
-    DOCS1 --> CH1["document_chunks<br/>workspace_id + organization_id"]
-    DOCS2 --> CH2["document_chunks<br/>workspace_id + organization_id"]
-    CONV["Conversations<br/>per-user, owner-checked"] --> SCOPE["retrieval scope =<br/>conversation's org + workspace"]
+    DOCS1 --> CH1[("document_chunks<br/>workspace_id + organization_id")]
+    DOCS2 --> CH2[("document_chunks<br/>workspace_id + organization_id")]
+    CONV["Conversations<br/>per-user, owner-checked"] --> SCOPE{"retrieval scope =<br/>conversation's org + workspace"}
     SCOPE --> CH1
     SCOPE --> CH2
+    class SCOPE decision
+    class CH1,CH2 store
 ```
 
 - Requests flow `api/` (thin routers) → `services/` (ownership/scope guards) →
@@ -279,27 +459,36 @@ the shared database **read-only** for audit evidence. See
 [`evaluation/README.md`](evaluation/README.md) for the full guide.
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
 flowchart TB
+    classDef decision fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef failure fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#7f1d1d;
+    classDef done fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
+
     subgraph modes["Run modes"]
         LIVE["live<br/>real model, real retrieval"]
         MOCK["mock<br/>scripted gateway, $0"]
         SHADOW["shadow<br/>score production audit rows"]
     end
-
     subgraph flow["Suite execution (live)"]
         BOOT["bootstrap eval org"] --> GROUP["group cases by doc-set"]
         GROUP --> WS["one workspace per group<br/>(isolation between doc sets)"]
         WS --> PRE["upload goldens<br/>→ wait available (preflight)"]
         PRE --> CASES["sequential cases:<br/>conversation → SSE turn → trace read"]
-        CASES --> SCORE["scorers:<br/>deterministic (fast) + ragas/G-Eval (judge)"]
-        SCORE --> REPORT["report: results.json / summary.json / report.html"]
-        REPORT --> GATE{"--gate<br/>vs pinned baseline (same mode,<br/>same dataset version)"}
+        CASES --> SCORE["scorers: deterministic (fast)<br/>+ ragas / G-Eval (judge, disabled in mock)"]
+        SCORE --> REPORT["report: results.json · summary.json · report.html<br/>+ required-metric completeness<br/>(skipped required metric → incomplete)"]
+        REPORT --> GATE{"--gate vs pinned baseline<br/>(same mode · same dataset version)"}
+        GATE -- "pass" --> PASS["gate green"]
+        GATE -- "regression or incomplete cases" --> VIOL["violations listed<br/>(non-zero exit)"]
     end
-
-    LIVE --> flow
+    LIVE --> BOOT
     MOCK --> SEED["same seeding as live<br/>+ scripted gateway responses<br/>judge-backed scorers disabled (zero-cost)"]
     SEED --> SCORE
     SHADOW --> AUDIT["pair each QUERY with its ANSWER,<br/>faithfulness on real chunk text"]
+    AUDIT --> REPORT
+    class GATE decision
+    class VIOL failure
+    class PASS done
 ```
 
 **What each mode proves (and doesn't):**
@@ -324,11 +513,16 @@ Everything is env-driven; each service loads its own `.env` (copy the `.env.exam
 | Area | Backend | Document service | Evaluation |
 |---|---|---|---|
 | LLM provider | `AI_GATEWAY_PROVIDER` (+ key/base URL) | — | `EVAL_JUDGE_*` (separate judge model) |
+| Model gateway | `RAG_MODEL_<TASK>`, `RAG_FALLBACK_<TASK>`, `RAG_GATEWAY_MAX_RETRIES` | — | recorded in `run_meta` |
+| AI credits | `RAG_MODEL_PRICES` (`provider:model` price table) | shares the same env | — |
 | Embeddings | `RAG_EMBEDDING_MODEL`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `VECTOR_DIMENSION` | — |
 | Routing | `RAG_MODE` (agentic/pipeline), `RAG_ROUTER` | — | recorded in `run_meta` |
 | Storage | `R2_*` (or `R2_ENDPOINT_URL` for any S3-compatible store) | shares the same store | — |
 | MCP | `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |
 | Noise floor | `RAG_MIN_CHUNK_CHARS` | `MIN_CHUNK_CHARS` (keep in sync) | — |
+| Rate limiting | `RATE_LIMIT_*` (slowapi; `RATE_LIMIT_STORAGE_URI=redis://...` for multi-instance) | — | — |
+| Guardrails | `RAG_GUARDRAILS_*` (input injection, output PII mask/flag) | — | — |
+| Semantic cache | `RAG_SEMANTIC_CACHE_*`, `RAG_CACHE_BYPASS` (eval honesty) | — | — |
 | Eval budget | — | — | `EVAL_MAX_COST_USD` |
 
 ⚠️ **The embedding model + dimension MUST match between ingestion and query.** A

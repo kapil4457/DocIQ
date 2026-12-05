@@ -32,8 +32,28 @@ _BUILDERS["mock"] = _register_mock_scripted
 
 
 def build_generation_gateway() -> BaseGateway:
-    """Build the configured generation gateway (cached per process)."""
+    """Build the configured generation gateway (cached per process).
+
+    Returns a PolicyGateway wrapping the provider adapter: task-based model
+    selection, retries + provider/model fallbacks, and AI-credit
+    enforcement/ledger (via the per-request AI context)."""
     return _build_gateway()
+
+
+def build_for_provider(provider: str) -> BaseGateway:
+    """Build (and cache) a gateway for a SPECIFIC provider — used by the
+    policy gateway to route fallback candidates to other providers."""
+    return _build_for_provider_cached(provider)
+
+
+@lru_cache
+def _build_for_provider_cached(provider: str) -> BaseGateway:
+    factory = _BUILDERS.get(provider)
+    if factory is None:
+        raise GatewayError(
+            f"Unknown AI provider {provider!r} (available: {', '.join(sorted(_BUILDERS))})"
+        )
+    return factory()
 
 
 @lru_cache
@@ -45,4 +65,7 @@ def _build_gateway() -> BaseGateway:
             f"Unknown AI_GATEWAY_PROVIDER {config.gateway_provider!r} "
             f"(available: {', '.join(sorted(_BUILDERS))})"
         )
-    return factory()
+    inner = factory()
+    from database.db_engine import SessionLocal
+    from services.ai.gateway.policy import PolicyGateway
+    return PolicyGateway(inner, build_for_provider, SessionLocal)
