@@ -1,16 +1,16 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from controllers.base_controller import router as health_router
-from controllers.organization_controller import router as organization_router
-from controllers.user_controller import router as user_router
-from controllers.workspace_controller import router as workspace_router
-from controllers.document_controller import router as document_router
-from controllers.chat_controller import router as chat_router
-from controllers.consumption_controller import router as consumption_router
-from controllers.mcp_controller import router as mcp_router
+from api.base_controller import router as health_router
+from api.organization_controller import router as organization_router
+from api.user_controller import router as user_router
+from api.workspace_controller import router as workspace_router
+from api.document_controller import router as document_router
+from api.chat_controller import router as chat_router
+from api.consumption_controller import router as consumption_router
+from api.mcp_controller import router as mcp_router
 from utils.logger import setup_logging
-from utils.exception_handler import global_exception_handler, AppError
+from core.exception_handler import global_exception_handler, AppError
 from utils.object_storage import ensure_bucket
 from database.db_engine import init_db
 import logging
@@ -51,7 +51,7 @@ app = FastAPI(lifespan=lifespan)
 from slowapi import _rate_limit_exceeded_handler  # noqa: F401
 from slowapi.errors import RateLimitExceeded  # noqa: E402
 from slowapi.middleware import SlowAPIMiddleware  # noqa: E402
-from utils.rate_limiting import limiter, rate_limit_exceeded_handler  # noqa: E402
+from middlewares.rate_limiting import limiter, rate_limit_exceeded_handler  # noqa: E402
 
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)

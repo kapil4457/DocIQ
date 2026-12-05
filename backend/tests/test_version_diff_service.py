@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from services.version_diff.service import resolve_document, resolve_versions
-from utils.exception_handler import NotFoundError
+from core.exception_handler import NotFoundError
 
 ORG = "org-1"
 WS = "ws-1"

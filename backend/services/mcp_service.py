@@ -33,7 +33,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from database.models.user import User
-from utils.exception_handler import BadRequestError, NotFoundError
+from core.exception_handler import BadRequestError, NotFoundError
 
 logger = logging.getLogger("app.services.mcp")
 
@@ -52,7 +52,7 @@ _ENC_PREFIX = "enc:v1:"
 
 
 def _fernet():
-    from utils.jwt_handler import JWT_SECRET_KEY
+    from core.jwt_handler import JWT_SECRET_KEY
 
     digest = hashlib.sha256(("dociq-mcp-credentials:" + JWT_SECRET_KEY).encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))

@@ -22,6 +22,36 @@ and one S3-compatible object store:
 
 ## 1. System overview
 
+### Backend layering
+
+```mermaid
+flowchart TB
+    subgraph interface["Interface layer"]
+        API["api/ — thin HTTP routers (FastAPI)"]
+        DTO["dto/ — request/response contracts"]
+    end
+    subgraph business["Business layer"]
+        SVC["services/ — handlers with ownership/scope guards"]
+        AI["services/ai/ — RAG orchestration<br/>gateways/ · rag/ · guardrails/ · classifiers/"]
+    end
+    subgraph crosscutting["Cross-cutting layers"]
+        CORE["core/ — auth, JWT, security, error mapping"]
+        MW["middlewares/ — rate limiting (slowapi),<br/>SSE concurrency cap"]
+    end
+    subgraph persistence["Persistence layer"]
+        DB["database/ — SQLAlchemy models + engine<br/>pgvector · semantic_cache"]
+    end
+    API --> SVC
+    SVC --> AI
+    SVC --> DB
+    AI --> DB
+    MW -.-> API
+    CORE -.-> API
+    CORE -.-> SVC
+```
+
+### System components
+
 ```mermaid
 flowchart LR
     subgraph clients["Clients"]
@@ -234,8 +264,8 @@ flowchart TB
     SCOPE --> CH2
 ```
 
-- Requests flow `controllers/` (thin routers) → `services/` (ownership/scope guards) →
-  `database/models/` + `dto/`. App errors map to HTTP codes in `utils/exception_handler.py`.
+- Requests flow `api/` (thin routers) → `services/` (ownership/scope guards) →
+  `database/models/` + `dto/`. App errors map to HTTP codes in `core/exception_handler.py`.
 - Conversations are per-user and owner-checked; retrieval scope comes from the
   conversation's org/workspace — never from model output.
 - Caching must stay scope-blind: no workspace-authorized data is ever cached across scopes.

@@ -15,7 +15,7 @@ from dto.response.create_document import RegisterDocumentResponse
 from dto.response.complete_upload import CompleteUploadResponse
 from utils.object_storage import start_upload, finish_upload, abort_upload, delete_object, download_url, resume_part_urls, head_object_etag, move_object, build_object_key
 from events import create_event_publisher, DocumentReadyEvent
-from utils.exception_handler import ObjectStorageError, ForbiddenError, NotFoundError
+from core.exception_handler import ObjectStorageError, ForbiddenError, NotFoundError
 from services.shared import (
     log_event,
     forbid,

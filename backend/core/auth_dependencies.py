@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
 from database.models.user import User, UserRole
-from utils.jwt_handler import decode_token
-from utils.exception_handler import UnauthorizedError, ForbiddenError
+from core.jwt_handler import decode_token
+from core.exception_handler import UnauthorizedError, ForbiddenError
 
 bearer_scheme = HTTPBearer(auto_error=False)
 

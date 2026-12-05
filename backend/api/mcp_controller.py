@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
 from services.mcp_service import get_mcp_settings, save_mcp_config, set_mcp_enabled
-from utils.auth_dependencies import CurrentUser
+from core.auth_dependencies import CurrentUser
 
 router = APIRouter(prefix="/user/mcp", tags=["MCP"])
 

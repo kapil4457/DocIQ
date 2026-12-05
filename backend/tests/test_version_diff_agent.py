@@ -94,7 +94,7 @@ class TestCompareVersionsTool(unittest.TestCase):
 
     def test_error_is_recoverable_not_fatal(self):
         import services.version_diff.service as svc
-        from utils.exception_handler import NotFoundError
+        from core.exception_handler import NotFoundError
 
         orig = svc.compare_versions
         svc.compare_versions = lambda *a, **k: (_ for _ in ()).throw(NotFoundError("Document 'X' not found"))

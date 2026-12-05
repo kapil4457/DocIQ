@@ -1026,7 +1026,7 @@ class AgenticRagService:
                     # document, missing versions, no snapshots) are returned
                     # as recoverable tool messages so the agent can ask_user.
                     from services.version_diff.service import compare_versions
-                    from utils.exception_handler import AppError
+                    from core.exception_handler import AppError
 
                     diff_attempted = True
                     _emit(

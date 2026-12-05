@@ -192,6 +192,7 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
         "rag_router": _backend_env("RAG_ROUTER"),
         "embedding_model": _backend_env("RAG_EMBEDDING_MODEL"),
         "embedding_dimensions": _backend_env("RAG_EMBEDDING_DIMENSIONS"),
+        "semantic_cache_bypass": _backend_env("RAG_CACHE_BYPASS"),
         "judge_model": CONF.judge_model,
     }
 

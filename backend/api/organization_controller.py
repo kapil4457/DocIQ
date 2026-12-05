@@ -17,7 +17,7 @@ from services.organization_service import (
     update_organization_handler,
     reset_org_super_admin_credentials_handler,
 )
-from utils.auth_dependencies import SuperAdmin
+from core.auth_dependencies import SuperAdmin
 
 router = APIRouter(prefix="/organization", tags=["Organization"])
 

@@ -16,7 +16,7 @@ import uuid
 
 from database.db_engine import init_db
 from database.models.user import User, UserRole
-from utils.security import hash_password
+from core.security import hash_password
 
 
 def main() -> None:

@@ -69,6 +69,9 @@ report.html).
   ```
 - Judge-based metrics (ragas/G-Eval) need `EVAL_JUDGE_API_KEY`; without it
   they are skipped (never failed).
+- The backend's **semantic cache** must be bypassed for honest benchmarks:
+  run the backend with `RAG_CACHE_BYPASS=true` (the eval records the flag in
+  `run_meta.semantic_cache_bypass` so a cached benchmark can't hide).
 
 ## Cost discipline
 

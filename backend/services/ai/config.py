@@ -32,6 +32,10 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_bool(name: str, default: str = "false") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class AIConfig:
     # --- Generation gateway ---
@@ -91,6 +95,18 @@ class AIConfig:
     # cluster at ~0.49 distance to EVERY query, crowding real content out of
     # the top-k. Real answer-bearing content is never this short.
     min_chunk_chars: int = _env_int("RAG_MIN_CHUNK_CHARS", 80)
+
+    # --- Semantic cache (response-level, pgvector-backed) ---
+    # Repeated questions in the same workspace are served from the cache
+    # (exact text match first, then cosine similarity). Tenant-scoped
+    # unconditionally; watermark-staled by document versioning.
+    semantic_cache_enabled: bool = _env_bool("RAG_SEMANTIC_CACHE_ENABLED", "true")
+    # Force a miss — evaluation harness runs set this so benchmarks measure
+    # the model, not the cache.
+    semantic_cache_bypass: bool = _env_bool("RAG_CACHE_BYPASS", "false")
+    # Max cosine distance for a cache hit (1 - similarity ≤ this).
+    semantic_cache_threshold: float = _env_float("RAG_SEMANTIC_CACHE_THRESHOLD", 0.08)
+    semantic_cache_max_entries: int = _env_int("RAG_SEMANTIC_CACHE_MAX_ENTRIES", 500)
 
     # --- Token budgeting (chars/4 heuristic; see tokens.py) ---
     max_prompt_tokens: int = _env_int("RAG_MAX_PROMPT_TOKENS", 24000)

@@ -21,8 +21,8 @@ from services.user_service import (
     login_handler,
     refresh_token_handler,
 )
-from utils.auth_dependencies import OrgSuperAdminDependency
-from utils.rate_limiting import auth_limit_string, limiter
+from core.auth_dependencies import OrgSuperAdminDependency
+from middlewares.rate_limiting import auth_limit_string, limiter
 
 router = APIRouter(prefix="/user", tags=["User"])
 

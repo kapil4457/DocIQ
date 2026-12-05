@@ -29,7 +29,7 @@ from services.review_action_service import (  # noqa: E402
     list_review_actions_handler,
     update_review_action_handler,
 )
-from utils.exception_handler import NotFoundError, ForbiddenError  # noqa: E402
+from core.exception_handler import NotFoundError, ForbiddenError  # noqa: E402
 
 init_db()
 

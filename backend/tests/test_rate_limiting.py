@@ -23,8 +23,8 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
-from utils.rate_limiting import Limiter, auth_limit_string, chat_limit_string, rate_limit_exceeded_handler, request_key
-from utils import stream_concurrency as sc
+from middlewares.rate_limiting import Limiter, auth_limit_string, chat_limit_string, rate_limit_exceeded_handler, request_key
+from middlewares import stream_concurrency as sc
 
 
 def _authed(token: str = "x.y.z"):
@@ -61,7 +61,7 @@ class TestRequestKey(unittest.TestCase):
     def test_valid_token_keys_by_user(self):
         req = type("R", (), {"headers": {"authorization": "Bearer tok"},
                              "client": None})()
-        with patch("utils.rate_limiting.decode_token", return_value={"sub": "abc"}):
+        with patch("middlewares.rate_limiting.decode_token", return_value={"sub": "abc"}):
             self.assertEqual(request_key(req), "user:abc")
 
     def test_invalid_token_falls_back_to_ip(self):
@@ -100,11 +100,11 @@ class TestRateLimits(unittest.TestCase):
         self.assertEqual(self.client.post("/chat/conversations/c1/messages", headers=_authed("t1")).status_code, 429)
 
     def test_valid_token_keyed_per_user(self):
-        with patch("utils.rate_limiting.decode_token", return_value={"sub": "u1"}):
+        with patch("middlewares.rate_limiting.decode_token", return_value={"sub": "u1"}):
             self.assertEqual(self.client.post("/chat/conversations/c1/messages", headers=_authed("t")).status_code, 200)
             self.assertEqual(self.client.post("/chat/conversations/c1/messages", headers=_authed("t")).status_code, 200)
             self.assertEqual(self.client.post("/chat/conversations/c1/messages", headers=_authed("t")).status_code, 429)
-        with patch("utils.rate_limiting.decode_token", return_value={"sub": "u2"}):
+        with patch("middlewares.rate_limiting.decode_token", return_value={"sub": "u2"}):
             # a different user is unaffected
             self.assertEqual(self.client.post("/chat/conversations/c1/messages", headers=_authed("t")).status_code, 200)
 
@@ -121,7 +121,7 @@ class TestStreamConcurrency(unittest.TestCase):
         return type("R", (), {"headers": {"authorization": f"Bearer {sub}"}})()
 
     def test_acquire_release_cycle(self):
-        with patch("utils.stream_concurrency.request_key", return_value="user:u1"):
+        with patch("middlewares.stream_concurrency.request_key", return_value="user:u1"):
             key = sc.acquire_stream_slot(self._request("t"))
             self.assertEqual(key, "user:u1")
             # cap of 1: second acquire fails
@@ -135,11 +135,11 @@ class TestStreamConcurrency(unittest.TestCase):
 
     def test_zero_limit_disables_cap(self):
         os.environ["RATE_LIMIT_MAX_CONCURRENT_STREAMS"] = "0"
-        with patch("utils.stream_concurrency.request_key", return_value="user:u1"):
+        with patch("middlewares.stream_concurrency.request_key", return_value="user:u1"):
             self.assertEqual(sc.acquire_stream_slot(self._request("t")), "")
 
     def test_release_idempotent(self):
-        with patch("utils.stream_concurrency.request_key", return_value="user:u1"):
+        with patch("middlewares.stream_concurrency.request_key", return_value="user:u1"):
             key = sc.acquire_stream_slot(self._request("t"))
             sc.release_stream_slot(key)
             sc.release_stream_slot(key)  # must not corrupt the semaphore

@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from database.models.user import User, UserRole
-from utils.exception_handler import ConflictError, ForbiddenError, NotFoundError
+from core.exception_handler import ConflictError, ForbiddenError, NotFoundError
 
 logger = logging.getLogger("app.services.shared")
 

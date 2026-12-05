@@ -3,7 +3,7 @@
 import unittest
 
 from services.mcp_service import parse_mcp_config, get_active_mcp_config
-from utils.exception_handler import BadRequestError
+from core.exception_handler import BadRequestError
 
 GOOD = {
     "mcpServers": {

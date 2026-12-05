@@ -19,7 +19,7 @@ from services.consumption_service import (
     get_my_consumption_handler,
     get_org_consumption_handler,
 )
-from utils.auth_dependencies import CurrentUser, _org_super_admin
+from core.auth_dependencies import CurrentUser, _org_super_admin
 
 router = APIRouter(prefix="/consumption", tags=["Consumption"])
 

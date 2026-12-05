@@ -17,7 +17,7 @@ from database.models.document import Document
 from services.ai.config import get_ai_config
 from services.ai.rag.orchestrator import RagOrchestrator
 from services.shared import log_event
-from utils.exception_handler import NotFoundError, ForbiddenError, BadRequestError
+from core.exception_handler import NotFoundError, ForbiddenError, BadRequestError
 
 logger = logging.getLogger("app.services.chat")
 

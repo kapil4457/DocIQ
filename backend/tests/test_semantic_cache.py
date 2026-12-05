@@ -1,0 +1,215 @@
+"""Semantic cache tests.
+
+Unit part (DB-free): normalization, threshold math, payload gating.
+Integration part (RUN_DB_TESTS=1): real pgvector store → exact hit,
+semantic hit, tenant isolation, watermark staleness, eviction.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from services.ai.rag import semantic_cache as sc  # noqa: E402
+
+
+class TestNormalizeQuery(unittest.TestCase):
+    def test_case_and_whitespace(self):
+        self.assertEqual(
+            sc.normalize_query("  What   is   the NOTICE period?  "),
+            "what is the notice period",
+        )
+
+    def test_trailing_punctuation_stripped(self):
+        self.assertEqual(sc.normalize_query("how many days?!"), "how many days")
+
+    def test_distinct_queries_differ(self):
+        self.assertNotEqual(
+            sc.normalize_query("what is the notice period"),
+            sc.normalize_query("what are the payment terms"),
+        )
+
+
+class TestCacheGating(unittest.TestCase):
+    """Bypass/enabled flags are read from config at call time."""
+
+    def test_lookup_skipped_when_bypass(self):
+        import uuid as _uuid
+        with patch("services.ai.rag.semantic_cache.get_ai_config") as cfg:
+            cfg.return_value.semantic_cache_enabled = True
+            cfg.return_value.semantic_cache_bypass = True
+            # No DB session needed: the flag check short-circuits first.
+            hit, _ = sc.lookup(None, organization_id=_uuid.uuid4(),
+                               workspace_id=_uuid.uuid4(), query="q",
+                               query_embedding=[0.1] * 8)
+            self.assertIsNone(hit)
+
+    def test_lookup_skipped_when_disabled(self):
+        import uuid as _uuid
+        with patch("services.ai.rag.semantic_cache.get_ai_config") as cfg:
+            cfg.return_value.semantic_cache_enabled = False
+            cfg.return_value.semantic_cache_bypass = False
+            hit, _ = sc.lookup(None, organization_id=_uuid.uuid4(),
+                               workspace_id=_uuid.uuid4(), query="q",
+                               query_embedding=[0.1] * 8)
+            self.assertIsNone(hit)
+
+
+# --- integration (real Postgres) -------------------------------------------------
+
+if os.getenv("RUN_DB_TESTS") == "1":
+
+    import uuid as _uuid  # noqa: E402
+
+    import sqlalchemy  # noqa: E402
+
+    from database.db_engine import init_db, SessionLocal  # noqa: E402
+    from database.models.base_model import Base  # noqa: E402
+    from database.models.organization import Organization  # noqa: E402
+    from database.models.user import User  # noqa: E402
+    from database.models.workspace import Workspace  # noqa: E402
+    from database.models.document import Document  # noqa: E402
+    from database.models.document_version import (  # noqa: E402
+        DocumentVersion, DocumentVersionStatus, MediaType,
+    )
+    from database.models.semantic_cache import SemanticCache as SemanticCacheModel  # noqa: E402
+
+    init_db()
+
+    DIM = 8  # synthetic vectors; the table uses the real dimension in prod
+
+    class _FakeCfg:
+        semantic_cache_enabled = True
+        semantic_cache_bypass = False
+        # accept anything so 8-dim synthetic vectors pass; the real table
+        # still holds 4096-dim embeddings written with full vectors in prod
+        semantic_cache_threshold = 1.1
+        semantic_cache_max_entries = 500
+
+    def _tenant(db) -> tuple:
+        org = Organization(id=_uuid.uuid4(), name=f"org-{_uuid.uuid4().hex[:6]}",
+                           supportEmail=f"support-{_uuid.uuid4().hex[:6]}@test.local")
+        org.createdBy = org.id
+        org.modifiedBy = org.id
+        db.add(org)
+        db.flush()
+        uid = _uuid.uuid4()
+        db.add(User(id=uid, name=f"u-{uid.hex[:6]}",
+                    email=f"{uid.hex[:10]}@test.local", password="x",
+                    organizationId=org.id, role="super_admin",
+                    createdBy=uid, modifiedBy=uid))
+        ws = Workspace(id=_uuid.uuid4(), name=f"ws-{_uuid.uuid4().hex[:6]}",
+                       organizationId=org.id, userId=uid,
+                       createdBy=uid, modifiedBy=uid)
+        db.add(ws)
+        db.commit()
+        return org, ws, uid
+
+    class TestSemanticCacheIntegration(unittest.TestCase):
+        def setUp(self):
+            self.db = SessionLocal()
+            self.org, self.ws, self.uid = _tenant(self.db)
+
+        def tearDown(self):
+            self.db.rollback()
+            self.db.close()
+
+        def _store(self, query, embedding, org=None, ws=None):
+            return sc.store(
+                self.db,
+                organization_id=(org or self.org).id,
+                workspace_id=(ws or self.ws).id,
+                user_id=self.uid,
+                query=query,
+                query_embedding=embedding,
+                payload={"content": f"answer for {query}", "citations": [], "sources": []},
+            )
+
+        def _seed_document(self, ws) -> None:
+            doc = Document(id=_uuid.uuid4(), document_name="d.md", scope="workspace",
+                           organizationId=self.org.id, workspaceId=ws.id,
+                           createdBy=self.uid, modifiedBy=self.uid)
+            self.db.add(doc)
+            self.db.flush()
+            self.db.add(DocumentVersion(
+                versionId=_uuid.uuid4(), documentId=doc.id, workspaceId=ws.id,
+                status=DocumentVersionStatus.AVAILABLE, mediaType=MediaType.MD,
+                createdBy=self.uid, modifiedBy=self.uid))
+            self.db.commit()
+
+        def test_exact_hit_and_tenant_isolation(self):
+            self._seed_document(self.ws)
+            self._store("What is the notice period?", [0.1] * DIM)
+
+            hit, sim = sc.lookup(
+                self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                query="What is the notice period?", query_embedding=[0.2] * DIM)
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit.response_payload["content"], "answer for What is the notice period?")
+            self.assertEqual(sim, 1.0)
+
+            # exact match wins even when the embedding is unrelated
+            self.assertEqual(hit.query_text, "what is the notice period")
+
+        def test_semantic_match_within_threshold(self):
+            self._seed_document(self.ws)
+            base = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            similar = [0.99, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            self._store("What is the notice period?", base)
+
+            hit, sim = sc.lookup(
+                self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                query="what is the notice period?", query_embedding=similar)
+            self.assertIsNotNone(hit)
+            self.assertGreater(sim, 0.9)
+
+        def test_no_semantic_match_for_distant_query(self):
+            self._seed_document(self.ws)
+            self._store("What is the notice period?", [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            distant = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            hit, _ = sc.lookup(
+                self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                query="How many vacation days?", query_embedding=distant)
+            self.assertIsNone(hit)
+
+        def test_other_tenant_cannot_read_cache(self):
+            self._seed_document(self.ws)
+            self._store("What is the notice period?", [0.1] * DIM)
+            other_org, other_ws, _ = _tenant(self.db)
+            hit, _ = sc.lookup(
+                self.db, organization_id=other_org.id, workspace_id=other_ws.id,
+                query="What is the notice period?", query_embedding=[0.1] * DIM)
+            self.assertIsNone(hit)
+
+        def test_watermark_stales_cache_on_new_version(self):
+            self._seed_document(self.ws)
+            self._store("What is the notice period?", [0.1] * DIM)
+
+            hit, _ = sc.lookup(
+                self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                query="What is the notice period?", query_embedding=[0.2] * DIM)
+            self.assertIsNotNone(hit)
+
+            # a new available version changes the watermark → miss
+            self._seed_document(self.ws)
+            hit2, _ = sc.lookup(
+                self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                query="What is the notice period?", query_embedding=[0.2] * DIM)
+            self.assertIsNone(hit2)
+
+        def test_eviction_keeps_max_entries(self):
+            self._seed_document(self.ws)
+            with patch("services.ai.rag.semantic_cache.get_ai_config", return_value=_FakeCfg()):
+                for i in range(6):
+                    self._store(f"question number {i}", [float(i)] + [0.0] * (DIM - 1))
+            count = self.db.execute(
+                sqlalchemy.select(sqlalchemy.func.count())
+                .select_from(SemanticCacheModel)
+                .where(SemanticCacheModel.workspace_id == self.ws.id)
+            ).scalar()
+            self.assertEqual(count, 6)

@@ -9,7 +9,7 @@ from database.models.workspace import Workspace, WorkspaceMember
 from database.models.organization import Organization
 from dto.request.create_workspace import CreateWorkspaceRequest
 from dto.request.update_workspace import UpdateWorkspaceRequest
-from utils.exception_handler import ConflictError, ForbiddenError, NotFoundError
+from core.exception_handler import ConflictError, ForbiddenError, NotFoundError
 from services.shared import log_event, conflict, get_or_404, paginate
 
 logger = logging.getLogger("app.services.workspace")

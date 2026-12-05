@@ -12,9 +12,9 @@ from dto.request.create_organization_user import CreateOrganizationUserRequest
 from dto.request.update_user_role import UpdateUserRoleRequest
 from dto.request.login_user import LoginUserRequest
 from dto.response.create_user import CreateUserResponse
-from utils.security import hash_password, verify_password
-from utils.jwt_handler import create_access_token, create_refresh_token, decode_token
-from utils.exception_handler import ConflictError, ForbiddenError, NotFoundError, UnauthorizedError
+from core.security import hash_password, verify_password
+from core.jwt_handler import create_access_token, create_refresh_token, decode_token
+from core.exception_handler import ConflictError, ForbiddenError, NotFoundError, UnauthorizedError
 from services.shared import log_event, conflict, get_or_404, paginate
 
 logger = logging.getLogger("app.services.user")

@@ -23,9 +23,9 @@ from dto.response.chat import (
     SendMessageResponse,
 )
 from services import chat_service
-from utils.auth_dependencies import CurrentUser
-from utils.rate_limiting import chat_limit_string, limiter
-from utils.stream_concurrency import acquire_stream_slot, release_stream_slot
+from core.auth_dependencies import CurrentUser
+from middlewares.rate_limiting import chat_limit_string, limiter
+from middlewares.stream_concurrency import acquire_stream_slot, release_stream_slot
 
 logger = logging.getLogger("app.controllers.chat")
 
@@ -224,7 +224,7 @@ def _message_dto(message: ChatMessage) -> dict:
 
 def _raise_mapped(exc: Exception):
     """Map service-layer AppError subclasses to HTTP errors."""
-    from utils.exception_handler import NotFoundError, ForbiddenError, AppError
+    from core.exception_handler import NotFoundError, ForbiddenError, AppError
 
     if isinstance(exc, NotFoundError):
         raise HTTPException(status_code=404, detail=exc.detail)

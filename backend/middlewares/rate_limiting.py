@@ -24,7 +24,7 @@ import os
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
-from utils.jwt_handler import decode_token
+from core.jwt_handler import decode_token
 
 
 def rate_limit_enabled() -> bool:

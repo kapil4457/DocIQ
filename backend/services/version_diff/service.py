@@ -23,7 +23,7 @@ from sqlalchemy import or_
 from database.models.document import Document
 from database.models.document_version import DocumentVersion, DocumentVersionStatus
 from utils.object_storage import get_object_bytes
-from utils.exception_handler import NotFoundError, BadRequestError
+from core.exception_handler import NotFoundError, BadRequestError
 
 logger = logging.getLogger("app.services.version_diff")
 

@@ -24,8 +24,8 @@ from services.document_service import (
     transition_to_available,
     transition_to_quarantined,
 )
-from utils.auth_dependencies import CurrentUser
-from utils.exception_handler import NotFoundError, ForbiddenError, ConflictError, ObjectStorageError
+from core.auth_dependencies import CurrentUser
+from core.exception_handler import NotFoundError, ForbiddenError, ConflictError, ObjectStorageError
 from dto.response.review_actions import (
     ReviewActionsResponse,
     ReviewActionUpdateRequest,

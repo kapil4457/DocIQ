@@ -11,7 +11,7 @@ from database.models.document import Document
 from database.models.review_action import DocumentReviewAction, ReviewActionStatus
 from database.models.user import UserRole
 from database.models.workspace import WorkspaceMember
-from utils.exception_handler import NotFoundError, ForbiddenError, BadRequestError
+from core.exception_handler import NotFoundError, ForbiddenError, BadRequestError
 
 logger = logging.getLogger("app.services.review_action")
 

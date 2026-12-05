@@ -35,7 +35,7 @@ from dto.response.consumption import (
     UserUsage,
     WorkspaceUsage,
 )
-from utils.exception_handler import BadRequestError
+from core.exception_handler import BadRequestError
 
 logger = logging.getLogger("app.services.consumption")
 

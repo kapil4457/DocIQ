@@ -22,7 +22,7 @@ from services.workspace_service import (
     add_workspace_member_handler,
     remove_workspace_member_handler,
 )
-from utils.auth_dependencies import CurrentUser
+from core.auth_dependencies import CurrentUser
 
 router = APIRouter(prefix="/workspace", tags=["Workspace"])
 

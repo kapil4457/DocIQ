@@ -18,7 +18,7 @@ import threading
 
 from fastapi import HTTPException, Request, status
 
-from utils.rate_limiting import request_key
+from middlewares.rate_limiting import request_key
 
 _semaphores: dict[str, threading.Semaphore] = {}
 _registry_lock = threading.Lock()

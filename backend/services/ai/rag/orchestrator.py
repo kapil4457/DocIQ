@@ -39,6 +39,8 @@ from database.models.chat import (
 from services.ai.config import AIConfig
 from services.ai.gateways.base import GatewayError
 from services.ai.rag.retrieval import RetrievalService
+from services.ai.rag import semantic_cache
+from services.ai import guardrails
 from services.ai.rag.history import HistoryService
 from services.ai.rag.answer import AnswerService, synthesize_answers, with_greeting
 from services.ai.rag.history import _FOLLOWUP_REWRITE_NOTE
@@ -170,7 +172,38 @@ class RagOrchestrator:
         retrieval_metadata: dict = {}
         intent_label = INTENT_DOCUMENT_QA
         try:
-            # 2. History fetch. Classification happens AFTER the standalone
+            # 2. INPUT guardrail: prompt-injection screening of the user's own
+            # message (documents are screened at ingestion; this is the
+            # prompt-channel equivalent). Deterministic, zero-cost; a detected
+            # injection attempt is REFUSED with a canned reply — never routed,
+            # never answered parametrically. The refusal is persisted as a
+            # normal ANSWER row so the audit trail records the refusal.
+            input_screen = guardrails.screen_input(query)
+            if not input_screen.allowed:
+                logger.warning(
+                    "Input guardrail refused message in conversation %s: %s",
+                    conversation.id, input_screen.detail,
+                )
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=guardrails.refusal_text(),
+                    intent=intent_label,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=config.response_model,
+                    provider=config.gateway_provider,
+                    status="complete",
+                    metadata_json={"guardrails": {
+                        "input": {"violations": input_screen.violations},
+                    }},
+                )
+                db.add(assistant)
+                db.commit()
+                return assistant
+            retrieval_metadata["guardrails"] = {"input": "clean"}
+
+            # 3. History fetch. Classification happens AFTER the standalone
             # rewrite (below) — the rewrite resolves pronouns/ellipsis
             # ("did they change anything about it?" → "...about clause 4.2
             # of the supplier agreement?"), which is what makes anaphoric
@@ -237,6 +270,21 @@ class RagOrchestrator:
                 gateway_timeout=config.generation_timeout,
             )
             db.commit()  # persist cached history summary if rebuilt
+
+            # 4b. Semantic cache probe (BEFORE routing): a repeated question in
+            # the same workspace is served from the response cache — exact
+            # text match first, then cosine similarity over the query
+            # embedding, tenant-scoped unconditionally and watermark-staled by
+            # document versioning. A hit replays the stored answer with its
+            # original citations + sources (persisted as a normal audit turn,
+            # flagged cache_hit, so downstream consumers see an honest trace).
+            # Conversational-looking messages skip the probe (no embed call).
+            cache_hit = self._cache_probe(
+                db, conversation=conversation, query=query, started=started,
+                retrieval_metadata=retrieval_metadata,
+            )
+            if cache_hit is not None:
+                return cache_hit
 
             # 5. Agentic mode: the LOOP is the router. No rewrite call, no
             # classifier call, no compound gate — the agent decides routing,
@@ -404,6 +452,19 @@ class RagOrchestrator:
                 timeout=config.generation_timeout,
             )
 
+            # 8b. OUTPUT guardrail: PII egress filter + leak detection on the
+            # generated answer before it is persisted or streamed. Masking
+            # rewrites only the offending spans; violations are recorded in
+            # the audit metadata either way.
+            output_screen = guardrails.screen_output(answer_result.answer)
+            if output_screen.text is not None:
+                answer_result.answer = output_screen.text
+            if output_screen.violations:
+                retrieval_metadata["guardrails"] = {
+                    "input": "clean",
+                    "output": {"violations": output_screen.violations},
+                }
+
             # 9. Persist retrieval audit + assistant answer.
             retrieval_row = ChatMessage(
                 conversation_id=conversation.id,
@@ -456,6 +517,21 @@ class RagOrchestrator:
             db.add(retrieval_row)
             db.add(assistant)
             db.commit()
+            self._cache_maybe_store(
+                db, conversation=conversation, user_id=conversation.user_id,
+                query=query, assistant=assistant,
+                sources=[
+                    {
+                        "source_no": i,
+                        "chunk_id": c.chunk_id,
+                        "document_id": c.document_id,
+                        "version_id": c.version_id,
+                        "distance": c.distance,
+                        "pages": c.pages,
+                    }
+                    for i, c in enumerate(retrieval.chunks, start=1)
+                ],
+            )
             return assistant
 
         except GatewayError as exc:
@@ -475,6 +551,131 @@ class RagOrchestrator:
             db.add(assistant)
             db.commit()
             raise
+
+    # -- semantic cache ----------------------------------------------------------
+
+    def _cache_probe(self, db: Session, *, conversation: ChatConversation,
+                     query: str, started: float, retrieval_metadata: dict) -> ChatMessage | None:
+        """Return a replayed cached assistant message, or None. Best-effort:
+        any cache failure falls through to the normal RAG path."""
+        config = self.config
+        if not config.semantic_cache_enabled or config.semantic_cache_bypass:
+            return None
+        if conversation.workspace_id is None:
+            return None
+        # The guards only ever pull toward retrieval; using `is_small_talk` to
+        # skip the embed/lookup (not retrieval itself) keeps conversational
+        # traffic from paying an embedding call.
+        from services.ai.rag.guards import is_small_talk_question
+        if is_small_talk_question(query):
+            return None
+        try:
+            gateway = self._gateway_lazy()
+            embedding = gateway.embed_query(
+                query,
+                model=config.embedding_model,
+                timeout=config.embedding_timeout,
+                dimensions=config.embedding_dimensions,
+            )
+            entry, similarity = semantic_cache.lookup(
+                db,
+                organization_id=conversation.organization_id,
+                workspace_id=conversation.workspace_id,
+                query=query,
+                query_embedding=embedding,
+            )
+        except Exception as exc:  # noqa: BLE001 — cache misses must never break a turn
+            logger.warning("Semantic cache probe failed (non-fatal): %s", exc)
+            return None
+        if entry is None:
+            return None
+
+        payload = entry.response_payload or {}
+        content = payload.get("content") or ""
+        if not content:
+            return None
+        sources = payload.get("sources") or []
+        citations = payload.get("citations") or []
+        retrieval_row = ChatMessage(
+            conversation_id=conversation.id,
+            role=MessageRole.ASSISTANT,
+            category=MessageCategory.RETRIEVAL,
+            content="[retrieval record]",
+            metadata_json={
+                **retrieval_metadata,
+                "cache_hit": True,
+                "cache_id": str(entry.id),
+                "top_k": config.top_k,
+                "chunks_found": len(sources),
+                "sources": sources,
+            },
+            intent=INTENT_DOCUMENT_QA,
+            model=config.embedding_model,
+            provider=config.gateway_provider,
+            status="complete",
+        )
+        assistant = ChatMessage(
+            conversation_id=conversation.id,
+            role=MessageRole.ASSISTANT,
+            category=MessageCategory.ANSWER,
+            content=content,
+            citations={"sources": citations},
+            intent=INTENT_DOCUMENT_QA,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            model=payload.get("model") or config.response_model,
+            provider=payload.get("provider") or config.gateway_provider,
+            status=payload.get("status") or "complete",
+            metadata_json={
+                "cache_hit": True,
+                "cache_similarity": round(similarity, 6) if similarity is not None else None,
+            },
+        )
+        db.add(retrieval_row)
+        db.add(assistant)
+        db.commit()
+        semantic_cache.record_hit(db, entry)
+        logger.info("Semantic cache hit (%.3f) for conversation %s", similarity or 0.0, conversation.id)
+        return assistant
+
+    def _cache_maybe_store(self, db: Session, *, conversation: ChatConversation,
+                           user_id, query: str,
+                           assistant: ChatMessage, sources: list[dict]) -> None:
+        """Cache a grounded answer for future lookups. Best-effort; a failure
+        here must never surface to the user."""
+        config = self.config
+        if not config.semantic_cache_enabled or config.semantic_cache_bypass:
+            return
+        if conversation.workspace_id is None or assistant.status == "failed":
+            return
+        if not (assistant.content or "").strip():
+            return
+        try:
+            gateway = self._gateway_lazy()
+            embedding = gateway.embed_query(
+                query,
+                model=config.embedding_model,
+                timeout=config.embedding_timeout,
+                dimensions=config.embedding_dimensions,
+            )
+            semantic_cache.store(
+                db,
+                organization_id=conversation.organization_id,
+                workspace_id=conversation.workspace_id,
+                user_id=user_id,
+                query=query,
+                query_embedding=embedding,
+                payload={
+                    "content": assistant.content,
+                    "citations": (assistant.citations or {}).get("sources", []),
+                    "sources": sources,
+                    "model": assistant.model,
+                    "provider": assistant.provider,
+                    "status": assistant.status,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — cache writes are best-effort
+            logger.warning("Semantic cache store failed (non-fatal): %s", exc)
+            db.rollback()
 
     # -- agentic path ----------------------------------------------------------
 
@@ -571,6 +772,17 @@ class RagOrchestrator:
                 status="complete",
             ))
 
+        # OUTPUT guardrail (agentic): same egress filter as the pipeline path,
+        # applied before the answer is persisted or streamed.
+        output_screen = guardrails.screen_output(result.answer)
+        if output_screen.text is not None:
+            result.answer = output_screen.text
+        if output_screen.violations:
+            retrieval_metadata["guardrails"] = {
+                "input": "clean",
+                "output": {"violations": output_screen.violations},
+            }
+
         # Persist one RETRIEVAL audit row for the whole agentic turn (pool
         # summary). Without it the API's `retrieved` would fall back to a
         # PREVIOUS turn's retrieval row — stale sources shown for this turn.
@@ -624,6 +836,10 @@ class RagOrchestrator:
         )
         db.add(assistant)
         db.commit()
+        self._cache_maybe_store(
+            db, conversation=conversation, user_id=conversation.user_id,
+            query=query, assistant=assistant, sources=result.turn_sources,
+        )
         return assistant
 
     # -- chit-chat path ---------------------------------------------------------
@@ -722,11 +938,18 @@ class RagOrchestrator:
             model=config.response_model,
         )
 
+        # OUTPUT guardrail applies to conversational replies too.
+        chit_screen = guardrails.screen_output(result.text)
+        chit_content = chit_screen.text if chit_screen.text is not None else result.text
+        chit_meta: dict = {"small_talk": True, **retrieval_metadata}
+        if chit_screen.violations:
+            chit_meta["guardrails"] = {"output": {"violations": chit_screen.violations}}
+
         assistant = ChatMessage(
             conversation_id=conversation.id,
             role=MessageRole.ASSISTANT,
             category=MessageCategory.ANSWER,
-            content=result.text,
+            content=chit_content,
             citations={"sources": []},
             intent=INTENT_CHIT_CHAT,
             prompt_tokens=result.prompt_tokens,
@@ -735,7 +958,7 @@ class RagOrchestrator:
             model=result.model or config.response_model,
             provider=result.provider,
             status="complete",
-            metadata_json={"small_talk": True, **retrieval_metadata},
+            metadata_json=chit_meta,
         )
         db.add(assistant)
         db.commit()
