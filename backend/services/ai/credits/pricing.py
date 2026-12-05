@@ -54,11 +54,8 @@ FALLBACK_OUTPUT_PER_M = 1.50
 
 def price_per_token(provider: str, model: str) -> tuple[float, float]:
     """(input_usd_per_token, output_usd_per_token) for one provider:model.
-    Provider-prefixed keys win; bare model keys are the shared default."""
-    table = {**DEFAULT_PRICES, **_env_prices()}
-    entry = table.get(f"{provider}:{model}") or table.get(model) or {}
-    input_per_m = float(entry.get("input", FALLBACK_INPUT_PER_M))
-    output_per_m = float(entry.get("output", FALLBACK_OUTPUT_PER_M))
+    Uses the same database/default price source as credit ledgering."""
+    input_per_m, output_per_m = _price_per_m(provider, model)
     return input_per_m / 1_000_000, output_per_m / 1_000_000
 
 

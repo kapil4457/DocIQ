@@ -193,4 +193,4 @@ jobs:
             echo "EVAL_SUPER_ADMIN_PASSWORD=ci-eval-password-not-a-secret"
           } >> .env
           uv sync
-          uv run python -m runner.main run small_talk --mode mock --fail-on-errors
+          uv run python -m runner.main run small_talk --mode mock --strict

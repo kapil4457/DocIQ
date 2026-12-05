@@ -51,7 +51,7 @@ def upsert_gateway(request: UpsertGatewayRequest, admin: SuperAdmin,
                              display_name=request.displayName,
                              base_url=request.baseUrl,
                              api_key_plain=request.apiKey,
-                             is_default=request.isDefault)
+                             is_default=request.isDefault, active=request.active)
     return {"gateway": svc._gateway_dict(row), "message": "Gateway saved"}
 
 
@@ -66,7 +66,7 @@ def update_gateway(gateway_id: uuid.UUID, request: UpsertGatewayRequest,
                                  display_name=request.displayName or row.display_name,
                                  base_url=request.baseUrl,
                                  api_key_plain=request.apiKey,
-                                 is_default=request.isDefault)
+                                 is_default=request.isDefault, active=request.active)
     return {"gateway": svc._gateway_dict(updated), "message": "Gateway updated"}
 
 

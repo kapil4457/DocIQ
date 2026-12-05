@@ -16,15 +16,20 @@ from __future__ import annotations
 import logging
 import os
 import time
+import uuid
 from typing import Any, Callable
 
 from services.ai.credits import service as credits
 from services.ai.gateway import context as ai_context
 from services.ai.gateway.resilience import complete_with_resilience
 from services.ai.gateway.selection import ModelChoice, resolve_chain
-from services.ai.gateways.base import BaseGateway, GenerationResult
+from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
 
 logger = logging.getLogger("app.ai.gateway.policy")
+
+
+class AiUsageAccountingError(RuntimeError):
+    """Raised rather than returning an answer whose usage could not be saved."""
 
 
 class PolicyGateway(BaseGateway):
@@ -53,6 +58,7 @@ class PolicyGateway(BaseGateway):
             provider = candidate.get("provider") or ""
             if gateway_name:
                 if gateway_name == self._inner.provider_name:
+                    _ensure_gateway_active(gateway_name)
                     return self._inner
                 return _db_gateway_cached(gateway_name)
             if not provider:
@@ -66,24 +72,32 @@ class PolicyGateway(BaseGateway):
     def _record_usage(self, *, task: str, provider: str, model: str,
                       prompt_tokens: int, completion_tokens: int,
                       failed: bool,
-                      reservation_id=None) -> bool:
+                      reservation_id=None, usage_id: uuid.UUID | None = None,
+                      metadata_json: dict | None = None) -> bool:
         ctx = ai_context.get_ai_request_context()
         if ctx is None:
             return False
-        db = None
-        try:
-            db = self._db_session_factory()
-            return credits.record_usage(
-                db, organization_id=ctx.organization_id, user_id=ctx.user_id,
-                task=task, provider=provider or "unknown", model=model or "unknown",
-                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                failed=failed, reservation_id=reservation_id)
-        except Exception as exc:  # noqa: BLE001 — usage accounting is best-effort
-            logger.error("AI credit ledger write FAILED (usage not recorded!): %s", exc)
-            return False
-        finally:
-            if db is not None:
-                db.close()
+        usage_id = usage_id or uuid.uuid4()
+        for attempt in range(3):
+            db = None
+            try:
+                db = self._db_session_factory()
+                if credits.record_usage(
+                    db, organization_id=ctx.organization_id, user_id=ctx.user_id,
+                    task=task, provider=provider or "unknown", model=model or "unknown",
+                    prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                    failed=failed, reservation_id=reservation_id, usage_id=usage_id,
+                    metadata_json=metadata_json,
+                ):
+                    return True
+            except Exception as exc:  # noqa: BLE001 — retry transient ledger failures
+                logger.error("AI credit ledger write attempt %d failed: %s", attempt + 1, exc)
+            finally:
+                if db is not None:
+                    db.close()
+            if attempt < 2:
+                time.sleep(0.05 * (attempt + 1))
+        return False
 
     def _reserve_budget(self, ctx, estimated_micros: int):
         db = self._db_session_factory()
@@ -174,22 +188,55 @@ class PolicyGateway(BaseGateway):
         # before fallback ever fired.
         retries_override = 0 if task == "light" else None
         call_succeeded = False
+        accounting_failed = False
+
+        def _record_failed_attempt(candidate, candidate_model: str,
+                                   error: GatewayError) -> None:
+            nonlocal accounting_failed
+            if ctx is None:
+                return
+            if isinstance(candidate, dict):
+                provider = candidate.get("gateway") or candidate.get("provider")
+            else:
+                provider = getattr(candidate, "provider", None)
+            recorded = self._record_usage(
+                task=task,
+                provider=provider or self._inner.provider_name,
+                model=candidate_model,
+                prompt_tokens=error.prompt_tokens or 0,
+                completion_tokens=error.completion_tokens or 0,
+                failed=True,
+                metadata_json={
+                    "usage_available": error.usage_available,
+                    "error_type": type(error).__name__,
+                },
+            )
+            if not recorded:
+                accounting_failed = True
+                raise AiUsageAccountingError(
+                    "Failed to persist usage for an unsuccessful provider attempt"
+                ) from error
+
         try:
             result = complete_with_resilience(
                 task=task, build_gateway=self._gateway_for, complete_call=_call,
                 chain=chain, retries_override=retries_override, deadline=deadline,
+                on_attempt_failure=_record_failed_attempt,
                 on_fallback=lambda frm, to: logger.warning(
                     "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
             call_succeeded = True
-            self._record_usage(
-                task=task, provider=result.provider, model=result.model,
-                prompt_tokens=result.prompt_tokens or 0,
-                completion_tokens=result.completion_tokens or 0,
-                failed=False, reservation_id=reservation_id,
-            )
+            if ctx is not None and not self._record_usage(
+                    task=task, provider=result.provider, model=result.model,
+                    prompt_tokens=result.prompt_tokens or 0,
+                    completion_tokens=result.completion_tokens or 0,
+                    failed=False, reservation_id=reservation_id):
+                accounting_failed = True
+                raise AiUsageAccountingError(
+                    "Failed to persist usage for a successful provider response"
+                )
             return result
         finally:
-            if reservation_id is not None and not call_succeeded:
+            if reservation_id is not None and not call_succeeded and not accounting_failed:
                 self._release_budget(reservation_id)
 
     def embed_query(self, text: str, model: str, timeout: float,
@@ -202,19 +249,39 @@ class PolicyGateway(BaseGateway):
                 ctx, pricing.estimate_cost_micros(
                     self._inner.provider_name, model, len(text), 0))
         call_succeeded = False
+        accounting_failed = False
         try:
             result = self._inner.embed_query(text, model=model, timeout=timeout,
                                              dimensions=dimensions)
             call_succeeded = True
             if ctx is not None:
                 from services.ai.tokens import estimate_tokens
-                self._record_usage(
+                if not self._record_usage(
                     task="embedding", provider=self._inner.provider_name, model=model,
                     prompt_tokens=estimate_tokens(text), completion_tokens=0,
-                    failed=False, reservation_id=reservation_id)
+                    failed=False, reservation_id=reservation_id):
+                    accounting_failed = True
+                    raise AiUsageAccountingError(
+                        "Failed to persist usage for a successful embedding response"
+                    )
             return result
+        except GatewayError as exc:
+            if ctx is not None and not self._record_usage(
+                    task="embedding", provider=self._inner.provider_name, model=model,
+                    prompt_tokens=exc.prompt_tokens or 0,
+                    completion_tokens=exc.completion_tokens or 0,
+                    failed=True,
+                    metadata_json={
+                        "usage_available": exc.usage_available,
+                        "error_type": type(exc).__name__,
+                    }):
+                accounting_failed = True
+                raise AiUsageAccountingError(
+                    "Failed to persist usage for an unsuccessful embedding response"
+                ) from exc
+            raise
         finally:
-            if reservation_id is not None and not call_succeeded:
+            if reservation_id is not None and not call_succeeded and not accounting_failed:
                 self._release_budget(reservation_id)
 
 
@@ -224,10 +291,23 @@ from services.ai.gateways.base import GatewayError  # noqa: E402
 _db_gateway_cache: dict[str, BaseGateway] = {}
 
 
+def _ensure_gateway_active(gateway_name: str) -> None:
+    from database.db_engine import SessionLocal
+    from database.models.ai_model_config import AiGatewayRegistry
+
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            __import__("sqlalchemy", fromlist=["select"]).select(AiGatewayRegistry.active)
+            .where(AiGatewayRegistry.name == gateway_name)
+        ).scalar_one_or_none()
+    finally:
+        db.close()
+    if row is not True:
+        raise GatewayError(f"Gateway {gateway_name!r} is missing or inactive")
+
+
 def _db_gateway_cached(gateway_name: str) -> BaseGateway:
-    gw = _db_gateway_cache.get(gateway_name)
-    if gw is not None:
-        return gw
     from database.db_engine import SessionLocal
     from database.models.ai_model_config import AiGatewayRegistry
     db = SessionLocal()
@@ -238,8 +318,12 @@ def _db_gateway_cached(gateway_name: str) -> BaseGateway:
         ).scalar_one_or_none()
     finally:
         db.close()
-    if row is None:
-        raise GatewayError(f"Gateway {gateway_name!r} is not configured")
+    if row is None or not row.active:
+        _db_gateway_cache.pop(gateway_name, None)
+        raise GatewayError(f"Gateway {gateway_name!r} is missing or inactive")
+    gw = _db_gateway_cache.get(gateway_name)
+    if gw is not None:
+        return gw
     if not row.base_url or not row.api_key_encrypted:
         raise GatewayError(f"Gateway {gateway_name!r} has no base_url or api_key stored")
     from services.ai.gateways.openai_compat import OpenAICompatGateway

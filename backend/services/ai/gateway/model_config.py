@@ -66,7 +66,7 @@ def _gateway_dict(r: AiGatewayRegistry) -> dict:
 
 def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name: str,
                    base_url: str | None = None, api_key_plain: str | None = None,
-                   is_default: bool = False) -> AiGatewayRegistry:
+                   is_default: bool = False, active: bool | None = None) -> AiGatewayRegistry:
     """Create or update a gateway. `api_key_plain` is stored Fernet-encrypted
     (same scheme as MCP credentials); omit to keep the stored key."""
     from services.mcp_service import _ENC_PREFIX, _fernet
@@ -75,8 +75,11 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
         raise BadRequestError("Gateway name must be alphanumeric with - or _")
     row = db.execute(select(AiGatewayRegistry).where(AiGatewayRegistry.name == name)).scalar_one_or_none()
     if row is None:
+        if active is False and is_default:
+            raise BadRequestError("An inactive gateway cannot be the default")
         row = AiGatewayRegistry(name=name, display_name=display_name, base_url=base_url,
                                 is_default=is_default,
+                                active=active if active is not None else True,
                                 createdBy=actor_id, modifiedBy=actor_id)
         db.add(row)
         db.flush()
@@ -91,11 +94,16 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
                 if other.id != row.id:
                     other.is_default = False
         row.is_default = is_default or row.is_default
+        if active is not None:
+            row.active = active
+            if not active:
+                row.is_default = False
         row.modifiedBy = actor_id
     # Invalidate the gateway adapter cache in policy.py so the next call
     # rebuilds the adapter with the updated key/URL.
     from services.ai.gateway.policy import _db_gateway_cache
     _db_gateway_cache.pop(name, None)
+    _cache.clear()
     if api_key_plain:
         row.api_key_encrypted = _ENC_PREFIX + _fernet().encrypt(api_key_plain.encode()).decode()
     db.commit()
@@ -327,11 +335,18 @@ def resolve_for_org(organization_id: uuid.UUID | None, task: str) -> list[dict]:
                 return _global_chain(task)
             models = [db.get(AiModelCatalog, mid) for mid in
                       (row.primary_model_id, row.fallback1_model_id, row.fallback2_model_id)]
-            chain = [{"gateway": _gateway_name(db, m.gateway_id),
-                      "provider": _gateway_name(db, m.gateway_id),
-                      "model": m.model}
-                     for m in models
-                     if m is not None and m.active and m.allowed and m.modality == "chat"]
+            chain = []
+            for model in models:
+                if (model is None or not model.active or not model.allowed
+                        or model.modality != "chat"):
+                    continue
+                gateway = db.get(AiGatewayRegistry, model.gateway_id)
+                if gateway is not None and gateway.active:
+                    chain.append({
+                        "gateway": gateway.name,
+                        "provider": gateway.name,
+                        "model": model.model,
+                    })
             result = chain if chain else _global_chain(task)
         finally:
             db.close()

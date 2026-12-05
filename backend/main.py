@@ -52,11 +52,12 @@ app = FastAPI(lifespan=lifespan)
 # and the registered handler turns RateLimitExceeded into 429 + Retry-After.
 from slowapi import _rate_limit_exceeded_handler  # noqa: F401
 from slowapi.errors import RateLimitExceeded  # noqa: E402
-from slowapi.middleware import SlowAPIMiddleware  # noqa: E402
-from middlewares.rate_limiting import limiter, rate_limit_exceeded_handler  # noqa: E402
+from middlewares.rate_limiting import (  # noqa: E402
+    install_rate_limit_middleware, limiter, rate_limit_exceeded_handler,
+)
 
 app.state.limiter = limiter
-app.add_middleware(SlowAPIMiddleware)
+install_rate_limit_middleware(app)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,

@@ -215,13 +215,18 @@ def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
                  task: str, provider: str, model: str,
                  prompt_tokens: int, completion_tokens: int,
                  failed: bool = False,
-                 reservation_id: uuid.UUID | None = None) -> bool:
-    """Post-call ledger write with the price-locked cost. Best-effort: a
-    ledger failure must never fail the user's turn (the audit trail still
-    has the tokens) — but failures are logged at ERROR because they
-    silently under-charge."""
+                 reservation_id: uuid.UUID | None = None,
+                 usage_id: uuid.UUID | None = None,
+                 metadata_json: dict | None = None) -> bool:
+    """Write one idempotent provider-attempt ledger event.
+
+    The caller retries failed writes with the same usage_id. Re-query after a
+    commit error to handle an ambiguous connection failure without double
+    billing.
+    """
     try:
         db.add(AiCreditUsage(
+            id=usage_id or uuid.uuid4(),
             organization_id=organization_id,
             user_id=user_id,
             period=current_period(),
@@ -233,6 +238,7 @@ def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
             cost_micros=cost_micros(provider, model, int(prompt_tokens or 0),
                                     int(completion_tokens or 0)),
             failed=failed,
+            metadata_json=metadata_json,
             # AuditMixin NOT NULL columns: the user attributes their own usage.
             createdBy=user_id,
             modifiedBy=user_id,
@@ -244,8 +250,14 @@ def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
         db.commit()
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.error("AI credit ledger write FAILED (usage not recorded!): %s", exc)
         db.rollback()
+        if usage_id is not None:
+            try:
+                if db.get(AiCreditUsage, usage_id) is not None:
+                    return True
+            except Exception:
+                db.rollback()
+        logger.error("AI credit ledger write FAILED (usage not recorded!): %s", exc)
         return False
 
 

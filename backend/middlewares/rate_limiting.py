@@ -31,6 +31,14 @@ def rate_limit_enabled() -> bool:
     return os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 
 
+def install_rate_limit_middleware(app) -> None:
+    app_limiter = getattr(app.state, "limiter", limiter)
+    app_limiter.enabled = rate_limit_enabled()
+    if app_limiter.enabled:
+        from slowapi.middleware import SlowAPIMiddleware
+        app.add_middleware(SlowAPIMiddleware)
+
+
 def chat_per_minute() -> int:
     try:
         return int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "30"))

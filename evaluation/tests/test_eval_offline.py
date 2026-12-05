@@ -327,6 +327,30 @@ class TestEvaluationErrorExit(unittest.TestCase):
         self.assertIn("  ERROR st-002: request timed out", output)
 
 
+class TestEvaluationStrictExit(unittest.TestCase):
+    def _run(self, summary):
+        report = {"summary": summary, "results": []}
+        with patch.object(sys, "argv", [
+            "evaluation", "run", "small_talk", "--mode", "mock", "--strict",
+        ]), patch("runner.engine.run_suite", return_value=report):
+            eval_main.main()
+
+    def test_strict_requires_every_case_to_pass(self):
+        for summary in (
+            {"cases": 2, "pass": 1, "fail": 1},
+            {"cases": 2, "pass": 1, "incomplete": 1},
+            {"cases": 2, "pass": 1, "skipped": 1},
+            {"cases": 0, "pass": 0},
+        ):
+            with self.subTest(summary=summary), self.assertRaises(SystemExit) as exc:
+                self._run(summary)
+            self.assertEqual(exc.exception.code, 1)
+
+    def test_strict_accepts_only_full_pass(self):
+        self._run({"cases": 2, "pass": 2, "fail": 0, "error": 0,
+                   "incomplete": 0, "skipped": 0})
+
+
 class TestFlowOutcomeAggregate(unittest.TestCase):
     """flow_outcome must emit an aggregate `flow_outcome` verdict alongside
     its granular checks — the required-metric contract checks that name

@@ -9,6 +9,7 @@ class UpsertGatewayRequest(BaseModel):
     baseUrl: str | None = Field(None, max_length=255)
     apiKey: str | None = None     # stored Fernet-encrypted; omit to keep existing
     isDefault: bool | None = False
+    active: bool | None = None
 
 
 class UpsertModelRequest(BaseModel):

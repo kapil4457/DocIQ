@@ -12,7 +12,9 @@ import os
 import sys
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -203,6 +205,111 @@ class TestPolicyGatewayUsage(unittest.TestCase):
         finally:
             ai_context.clear_ai_request_context()
 
+    def test_failed_attempt_is_ledgered_before_fallback(self):
+        from services.ai.gateway.policy import PolicyGateway
+        from services.ai.gateway import context as ai_context
+
+        events = []
+
+        class _Credits:
+            @staticmethod
+            def reserve_budget(db, **kwargs):
+                return None
+
+            @staticmethod
+            def record_usage(db, **kwargs):
+                events.append(kwargs)
+                return True
+
+        class _ProviderUsageFailure(_FakeGateway):
+            def complete(self, **kwargs):
+                self.calls += 1
+                self.models.append(kwargs.get("model"))
+                raise GatewayError(
+                    "provider failed after usage",
+                    prompt_tokens=3,
+                    completion_tokens=2,
+                )
+
+        primary = _ProviderUsageFailure()
+        backup = _FakeGateway()
+        gateway = PolicyGateway(
+            _FakeGateway(),
+            build_for_provider=lambda provider: {
+                "primary": primary, "backup": backup,
+            }[provider],
+            db_session_factory=lambda: type("Session", (), {"close": lambda self: None})(),
+        )
+        import uuid as _uuid
+        ai_context.set_ai_request_context(ai_context.AiRequestContext(
+            organization_id=_uuid.uuid4(), user_id=_uuid.uuid4()))
+        chain = [
+            ModelChoice(provider="primary", model="model-a", task="light"),
+            ModelChoice(provider="backup", model="model-b", task="light"),
+        ]
+        try:
+            with patch("services.ai.gateway.policy.credits", _Credits), \
+                 patch("services.ai.gateway.model_config.resolve_for_org", return_value=chain), \
+                 patch("services.ai.credits.pricing.estimate_cost_micros", return_value=1):
+                result = gateway.complete(
+                    system="s", messages=[], max_tokens=1, temperature=0,
+                    timeout=1, model=None, task="light")
+            self.assertEqual(result.text, "ok")
+            self.assertTrue(any(
+                row["model"] == "model-a" and row["failed"]
+                and row["prompt_tokens"] == 3 and row["completion_tokens"] == 2
+                and row["metadata_json"]["usage_available"] is True
+                for row in events
+            ))
+            self.assertTrue(any(
+                row["model"] == "model-b" and not row["failed"]
+                for row in events
+            ))
+        finally:
+            ai_context.clear_ai_request_context()
+
+    def test_successful_response_is_not_returned_when_usage_cannot_be_saved(self):
+        from services.ai.gateway.policy import AiUsageAccountingError, PolicyGateway
+        from services.ai.gateway import context as ai_context
+
+        import uuid as _uuid
+        reservation_id = _uuid.uuid4()
+        writes = []
+        releases = []
+
+        class _Credits:
+            @staticmethod
+            def reserve_budget(db, **kwargs):
+                return reservation_id
+
+            @staticmethod
+            def record_usage(db, **kwargs):
+                writes.append(kwargs)
+                return False
+
+            @staticmethod
+            def release_reservation(db, value):
+                releases.append(value)
+
+        gateway = PolicyGateway(
+            _FakeGateway(),
+            build_for_provider=lambda provider: _FakeGateway(),
+            db_session_factory=lambda: type("Session", (), {"close": lambda self: None})(),
+        )
+        ai_context.set_ai_request_context(ai_context.AiRequestContext(
+            organization_id=_uuid.uuid4(), user_id=_uuid.uuid4()))
+        try:
+            with patch("services.ai.gateway.policy.credits", _Credits), \
+                 patch("services.ai.credits.pricing.estimate_cost_micros", return_value=1):
+                with self.assertRaises(AiUsageAccountingError):
+                    gateway.complete(
+                        system="s", messages=[], max_tokens=1, temperature=0,
+                        timeout=1, model="model-a", task="light")
+            self.assertEqual(len(writes), 3)
+            self.assertEqual(releases, [])
+        finally:
+            ai_context.clear_ai_request_context()
+
     def test_embedding_is_reserved_before_provider_call(self):
         from services.ai.gateway.policy import PolicyGateway
         from services.ai.gateway import context as ai_context
@@ -243,6 +350,16 @@ class TestPolicyGatewayUsage(unittest.TestCase):
             self.assertEqual(events, ["reserve", "embed", "record"])
         finally:
             ai_context.clear_ai_request_context()
+
+    def test_price_per_token_uses_shared_database_price_lookup(self):
+        from services.ai.credits.pricing import price_per_token
+
+        with patch("services.ai.credits.pricing._price_per_m",
+                   return_value=(0.25, 0.75)):
+            self.assertEqual(
+                price_per_token("gateway", "model"),
+                (0.25 / 1_000_000, 0.75 / 1_000_000),
+            )
 
     def test_exhausted_budget_blocks_embedding_provider_call(self):
         from services.ai.gateway.policy import PolicyGateway
@@ -286,12 +403,29 @@ class TestPolicyGatewayUsage(unittest.TestCase):
             inner, build_for_provider=lambda provider: _FakeGateway(),
             db_session_factory=lambda: None,
         )
-        with patch("services.ai.gateway.policy._db_gateway_cached") as db_gateway:
+        with patch("services.ai.gateway.policy._ensure_gateway_active"), \
+             patch("services.ai.gateway.policy._db_gateway_cached") as db_gateway:
             self.assertIs(
                 gateway._gateway_for({"gateway": "nebius", "provider": "nebius", "model": "m"}),
                 inner,
             )
         db_gateway.assert_not_called()
+
+    def test_disabled_seeded_gateway_is_rejected(self):
+        from services.ai.gateway.policy import PolicyGateway
+        from services.ai.gateways.base import GatewayError
+
+        inner = _FakeGateway()
+        inner.provider_name = "nebius"
+        gateway = PolicyGateway(
+            inner, build_for_provider=lambda provider: _FakeGateway(),
+            db_session_factory=lambda: None,
+        )
+        with patch("services.ai.gateway.policy._ensure_gateway_active",
+                   side_effect=GatewayError("inactive")):
+            with self.assertRaises(GatewayError):
+                gateway._gateway_for(
+                    {"gateway": "nebius", "provider": "nebius", "model": "m"})
 
     def test_org_chain_can_fallback_across_database_gateways(self):
         from services.ai.gateway.policy import PolicyGateway
@@ -513,6 +647,35 @@ if os.getenv("RUN_DB_TESTS") == "1":
             credits.set_allocation(
                 self.db, organization_id=self.org.id, user_id=self.user,
                 monthly_cents=1, actor_id=self.user)
+            barrier = Barrier(2)
+
+            def reserve():
+                db = SessionLocal()
+                try:
+                    barrier.wait(timeout=10)
+                    try:
+                        return credits.reserve_budget(
+                            db, organization_id=self.org.id, user_id=self.user,
+                            estimated_micros=6000)
+                    except credits.AiCreditsExhaustedError:
+                        return None
+                finally:
+                    db.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                reservations = list(pool.map(lambda _: reserve(), range(2)))
+
+            self.assertEqual(sum(r is not None for r in reservations), 1)
+            self.assertEqual(
+                credits.remaining_micros(
+                    self.db, organization_id=self.org.id, user_id=self.user),
+                4000,
+            )
+
+        def test_existing_reservation_reduces_remaining_budget(self):
+            credits.set_allocation(
+                self.db, organization_id=self.org.id, user_id=self.user,
+                monthly_cents=1, actor_id=self.user)
             reservation_id = credits.reserve_budget(
                 self.db, organization_id=self.org.id, user_id=self.user,
                 estimated_micros=6000)
@@ -548,6 +711,25 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 AiCreditUsage.user_id == self.user,
             ).one()
             self.assertIs(usage.failed, True)
+
+        def test_usage_id_makes_ledger_retry_idempotent(self):
+            usage_id = _uuid.uuid4()
+            usage_args = {
+                "organization_id": self.org.id,
+                "user_id": self.user,
+                "task": "generation",
+                "provider": "nebius",
+                "model": "m",
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "usage_id": usage_id,
+            }
+            self.assertTrue(credits.record_usage(self.db, **usage_args))
+            self.assertTrue(credits.record_usage(self.db, **usage_args))
+            rows = self.db.query(AiCreditUsage).filter(
+                AiCreditUsage.id == usage_id,
+            ).all()
+            self.assertEqual(len(rows), 1)
 
         def test_previous_period_spend_does_not_reduce_current_budget(self):
             credits.set_allocation(
@@ -626,6 +808,51 @@ if os.getenv("RUN_DB_TESTS") == "1":
             chain = model_config.resolve_for_org(self.org.id, "generation")
             self.assertEqual(chain[0]["gateway"], gateway_name)
             self.assertEqual(chain[0]["model"], model_name)
+
+        def test_org_model_chain_skips_inactive_gateway(self):
+            disabled_gateway = AiGatewayRegistry(
+                name=f"disabled-{_uuid.uuid4().hex[:8]}",
+                display_name="Disabled",
+                active=False,
+                createdBy=self.user,
+                modifiedBy=self.user,
+            )
+            active_gateway = AiGatewayRegistry(
+                name=f"active-{_uuid.uuid4().hex[:8]}",
+                display_name="Active",
+                active=True,
+                createdBy=self.user,
+                modifiedBy=self.user,
+            )
+            self.db.add_all([disabled_gateway, active_gateway])
+            self.db.flush()
+            disabled_model = AiModelCatalog(
+                gateway_id=disabled_gateway.id, model="disabled-model",
+                display_name="Disabled model", modality="chat", allowed=True,
+                active=True)
+            active_model = AiModelCatalog(
+                gateway_id=active_gateway.id, model="active-model",
+                display_name="Active model", modality="chat", allowed=True,
+                active=True)
+            self.db.add_all([disabled_model, active_model])
+            self.db.flush()
+            self.db.add(AiOrgModelConfig(
+                organization_id=self.org.id,
+                task="generation",
+                primary_model_id=disabled_model.id,
+                fallback1_model_id=active_model.id,
+                fallback2_model_id=None,
+                createdBy=self.user,
+                modifiedBy=self.user,
+            ))
+            self.db.commit()
+            model_config._invalidate(self.org.id)
+
+            chain = model_config.resolve_for_org(self.org.id, "generation")
+            self.assertEqual(
+                [(candidate["gateway"], candidate["model"]) for candidate in chain],
+                [(active_gateway.name, active_model.model)],
+            )
 
 
 if __name__ == '__main__':

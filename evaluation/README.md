@@ -45,9 +45,14 @@ python -m generators.make_golden_sets      # 12 suites / 36 cases (JSONL)
 .venv/Scripts/python -m runner.main run rag_qa_core --mode live   # single suite
 .venv/Scripts/python -m runner.main run all --mode live           # everything
 .venv/Scripts/python -m runner.main run all --gate                # PR gate (mock)
+.venv/Scripts/python -m runner.main run small_talk --mode mock --strict # require every case to pass
 .venv/Scripts/python -m runner.main shadow --hours 24             # production replay
 .venv/Scripts/python -m runner.main pin rag_qa_core               # pin baseline (reviewed runs only!)
 ```
+
+`--strict` is intended for CI: it exits nonzero for an empty suite or any
+failed, errored, skipped, or incomplete case. `--fail-on-errors` only rejects
+case errors and is not a full-suite success gate.
 
 Reports land in `reports/<timestamp>/<suite>/` (results.json, summary.json,
 report.html).

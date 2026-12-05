@@ -120,6 +120,32 @@ class TestResponseCacheEligibility(unittest.TestCase):
         self.assertEqual(store.call_args.kwargs["query_embedding"], embedding)
         self.assertTrue(store.call_args.kwargs["payload"]["grounded"])
 
+    def test_retrieval_reuses_cache_embedding_only_for_identical_query(self):
+        class _Gateway:
+            def __init__(self):
+                self.calls = []
+
+            def embed_query(self, query, **kwargs):
+                self.calls.append(query)
+                return [0.4]
+
+        gateway = _Gateway()
+        cached = [0.2]
+        self.assertIs(
+            self.orchestrator._retrieval_embedding(
+                gateway, query="question", standalone="question",
+                cache_embedding=cached),
+            cached,
+        )
+        self.assertEqual(gateway.calls, [])
+        self.assertEqual(
+            self.orchestrator._retrieval_embedding(
+                gateway, query="question", standalone="rewritten question",
+                cache_embedding=cached),
+            [0.4],
+        )
+        self.assertEqual(gateway.calls, ["rewritten question"])
+
     def test_credit_exhaustion_during_cache_probe_is_not_swallowed(self):
         from services.ai.credits.service import AiCreditsExhaustedError
 

@@ -33,6 +33,8 @@ def main():
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--only", nargs="*", default=None)
     parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--strict", action="store_true",
+                        help="fail unless every case passes with no skips or incomplete metrics")
     parser.add_argument("--fail-on-errors", action="store_true",
                         help="exit nonzero if any case ends with status=error")
     parser.add_argument("--hours", type=float, default=24.0)
@@ -74,6 +76,7 @@ def main():
 
     all_violations = []
     case_errors = 0
+    strict_failures = []
     # One budget for the whole invocation: `run all` shares the ceiling across
     # suites so the limit is a run ceiling, not a per-suite one.
     budget = _RunBudget()
@@ -83,6 +86,15 @@ def main():
                            budget=budget)
         summary = report.get("summary", {})
         case_errors += int(summary.get("error", 0) or 0)
+        if args.strict:
+            cases = int(summary.get("cases", 0) or 0)
+            passed = int(summary.get("pass", 0) or 0)
+            failures = {
+                key: int(summary.get(key, 0) or 0)
+                for key in ("fail", "error", "incomplete", "skipped")
+            }
+            if cases <= 0 or passed != cases or any(failures.values()):
+                strict_failures.append((suite, cases, passed, failures))
         print(f"  cases={summary.get('cases', 0)} pass={summary.get('pass', 0)} "
               f"fail={summary.get('fail', 0)} error={summary.get('error', 0)} "
               f"incomplete={summary.get('incomplete', 0)} "
@@ -108,6 +120,12 @@ def main():
 
     if all_violations:
         print(f"\nGATE FAILED: {len(all_violations)} violation(s)")
+        sys.exit(1)
+    if strict_failures:
+        for suite, cases, passed, failures in strict_failures:
+            print(f"  STRICT FAILURE {suite}: cases={cases}, pass={passed}, "
+                  f"non-pass={failures}")
+        print(f"\nSTRICT RUN FAILED: {len(strict_failures)} suite(s) were not fully passing")
         sys.exit(1)
     if args.fail_on_errors and case_errors:
         print(f"\nRUN FAILED: {case_errors} case(s) ended with errors")

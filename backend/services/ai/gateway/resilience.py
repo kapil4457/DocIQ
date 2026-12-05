@@ -19,7 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Callable
+from collections.abc import Sequence
+from typing import Any, Callable
 
 from services.ai.gateways.base import GatewayError
 from services.ai.gateway.selection import ModelChoice, resolve_chain
@@ -47,7 +48,8 @@ def complete_with_resilience(
     build_gateway: Callable[[object], object],   # candidate (dict|ModelChoice|provider) -> BaseGateway
     complete_call: Callable[[object, str], object],  # (candidate, model) -> GenerationResult
     on_fallback: Callable[[str, str], None] | None = None,  # (from, to) for audit
-    chain: list[ModelChoice] | None = None,   # explicit chain (else resolve_chain(task))
+    on_attempt_failure: Callable[[object, str, GatewayError], None] | None = None,
+    chain: Sequence[ModelChoice | dict[str, Any]] | None = None,
     retries_override: int | None = None,      # per-task retry budget (e.g. light: 0)
     deadline: float | None = None,            # absolute time.monotonic() deadline
 ) -> object:
@@ -87,6 +89,8 @@ def complete_with_resilience(
             try:
                 return complete_call(choice, model)
             except GatewayError as exc:
+                if on_attempt_failure is not None:
+                    on_attempt_failure(choice, model, exc)
                 attempts.append(f"{_label_of(choice)}: {exc}")
                 if attempt < retries:
                     delay = base * (2 ** attempt)

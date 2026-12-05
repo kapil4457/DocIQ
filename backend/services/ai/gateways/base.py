@@ -33,7 +33,21 @@ class GenerationResult:
 
 
 class GatewayError(RuntimeError):
-    """Raised when a gateway cannot complete a generation request."""
+    """Raised when a gateway cannot complete a generation request.
+
+    Providers sometimes return usage alongside an unsuccessful response. Keep
+    those counts attached so the policy layer can ledger billable failures.
+    """
+
+    def __init__(self, message: str, *, prompt_tokens: int | None = None,
+                 completion_tokens: int | None = None) -> None:
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+
+    @property
+    def usage_available(self) -> bool:
+        return self.prompt_tokens is not None or self.completion_tokens is not None
 
 
 class BaseGateway(ABC):

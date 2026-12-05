@@ -408,11 +408,9 @@ class RagOrchestrator:
                     )
 
             # 5. Embed the standalone question (dimension-guarded).
-            query_embedding = gateway.embed_query(
-                standalone,
-                model=config.embedding_model,
-                timeout=config.embedding_timeout,
-                dimensions=config.embedding_dimensions,
+            query_embedding = self._retrieval_embedding(
+                gateway, query=query, standalone=standalone,
+                cache_embedding=cache_embedding,
             )
 
             # 6. Retrieve: latest available versions, tenant-scoped,
@@ -587,6 +585,18 @@ class RagOrchestrator:
             ai_context.clear_ai_request_context()
 
     # -- semantic cache ----------------------------------------------------------
+
+    def _retrieval_embedding(self, gateway, *, query: str, standalone: str,
+                             cache_embedding: list[float] | None) -> list[float]:
+        if cache_embedding is not None and standalone == query:
+            return cache_embedding
+        config = self.config
+        return gateway.embed_query(
+            standalone,
+            model=config.embedding_model,
+            timeout=config.embedding_timeout,
+            dimensions=config.embedding_dimensions,
+        )
 
     def _cache_probe(self, db: Session, *, conversation: ChatConversation,
                      query: str, started: float, retrieval_metadata: dict

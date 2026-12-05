@@ -77,9 +77,9 @@ class NebiusGateway(BaseGateway):
                     else:
                         return self._parse(body, elapsed_ms=int((time.perf_counter() - started) * 1000))
                 if response.status_code in RETRYABLE_STATUS:
-                    last_error = GatewayError(f"HTTP {response.status_code}: {response.text[:300]}")
+                    last_error = _response_error(response)
                 else:
-                    raise GatewayError(f"HTTP {response.status_code}: {response.text[:300]}")
+                    raise _response_error(response)
             except requests.RequestException as exc:
                 last_error = exc
 
@@ -164,12 +164,16 @@ class NebiusGateway(BaseGateway):
                     f"Model {self.provider_name}/{self.model if hasattr(self, 'model') else ''} "
                     f"spent {reasoning_tokens} tokens on reasoning and hit the "
                     f"output cap before answering — raise RAG_MAX_OUTPUT_TOKENS "
-                    f"or switch RAG_RESPONSE_MODEL to a non-reasoning model."
+                    f"or switch RAG_RESPONSE_MODEL to a non-reasoning model.",
+                    prompt_tokens=usage.get("prompt_tokens"),
+                    completion_tokens=usage.get("completion_tokens"),
                 )
             # Empty content + cap reached with NO tool calls: nothing usable.
             raise GatewayError(
                 "Generation hit the output cap before producing content — "
-                "raise RAG_MAX_OUTPUT_TOKENS."
+                "raise RAG_MAX_OUTPUT_TOKENS.",
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
             )
         # NOTE: when tool_calls ARE present but content is empty with
         # finish_reason=length, the tool call (and its arguments) were
@@ -186,3 +190,16 @@ class NebiusGateway(BaseGateway):
             tool_calls=tool_calls,
             raw={"finish_reason": choice.get("finish_reason"), "latency_ms": elapsed_ms},
         )
+
+
+def _response_error(response: requests.Response) -> GatewayError:
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    usage = body.get("usage") or {}
+    return GatewayError(
+        f"HTTP {response.status_code}: {response.text[:300]}",
+        prompt_tokens=usage.get("prompt_tokens"),
+        completion_tokens=usage.get("completion_tokens"),
+    )

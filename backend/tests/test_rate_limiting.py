@@ -21,9 +21,11 @@ from starlette.testclient import TestClient
 
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
 
-from middlewares.rate_limiting import Limiter, auth_limit_string, chat_limit_string, rate_limit_exceeded_handler, request_key
+from middlewares.rate_limiting import (
+    Limiter, auth_limit_string, chat_limit_string, install_rate_limit_middleware,
+    rate_limit_exceeded_handler, request_key,
+)
 from middlewares import stream_concurrency as sc
 
 
@@ -35,7 +37,7 @@ def _test_app() -> FastAPI:
     limiter = Limiter(key_func=request_key, storage_uri="memory://")
     app = FastAPI()
     app.state.limiter = limiter
-    app.add_middleware(SlowAPIMiddleware)
+    install_rate_limit_middleware(app)
     app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
     @app.post("/user/login")
@@ -107,6 +109,15 @@ class TestRateLimits(unittest.TestCase):
         with patch("middlewares.rate_limiting.decode_token", return_value={"sub": "u2"}):
             # a different user is unaffected
             self.assertEqual(self.client.post("/chat/conversations/c1/messages", headers=_authed("t")).status_code, 200)
+
+    def test_disabled_setting_disables_route_limits(self):
+        os.environ["RATE_LIMIT_ENABLED"] = "false"
+        client = TestClient(_test_app())
+        try:
+            responses = [client.post("/user/login") for _ in range(3)]
+            self.assertEqual([res.status_code for res in responses], [200, 200, 200])
+        finally:
+            os.environ.pop("RATE_LIMIT_ENABLED", None)
 
 
 class TestStreamConcurrency(unittest.TestCase):

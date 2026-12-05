@@ -50,10 +50,19 @@ class OpenAICompatGateway(BaseGateway):
             res = self._session.post(f"{self.base_url}/chat/completions", json=body,
                                      timeout=timeout)
         except requests.RequestException as exc:
-            raise GatewayErrorOf(f"{self.provider_name} request failed: {exc}") from exc
+            raise _gateway_error(f"{self.provider_name} request failed: {exc}") from exc
         elapsed = int((time.perf_counter() - started) * 1000)
         if res.status_code != 200:
-            raise GatewayErrorOf(f"{self.provider_name} HTTP {res.status_code}: {res.text[:200]}")
+            try:
+                body = res.json()
+            except ValueError:
+                body = {}
+            usage = body.get("usage") or {}
+            raise _gateway_error(
+                f"{self.provider_name} HTTP {res.status_code}: {res.text[:200]}",
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+            )
         return _parse(res.json(), elapsed_ms=elapsed, provider=self.provider_name)
 
     def embed_query(self, text: str, model: str, timeout: float,
@@ -64,27 +73,33 @@ class OpenAICompatGateway(BaseGateway):
         try:
             res = self._session.post(f"{self.base_url}/embeddings", json=payload, timeout=timeout)
         except requests.RequestException as exc:
-            raise GatewayErrorOf(f"{self.provider_name} embedding failed: {exc}") from exc
+            raise _gateway_error(f"{self.provider_name} embedding failed: {exc}") from exc
         if res.status_code != 200:
-            raise GatewayErrorOf(f"{self.provider_name} embedding HTTP {res.status_code}")
+            raise _gateway_error(f"{self.provider_name} embedding HTTP {res.status_code}")
         data = res.json().get("data", [])
         if not data:
-            raise GatewayErrorOf(f"{self.provider_name} embedding returned no data")
+            raise _gateway_error(f"{self.provider_name} embedding returned no data")
         return data[0]["embedding"]
 
 
-def GatewayErrorOf(message: str):
+def _gateway_error(message: str, *, prompt_tokens: int | None = None,
+                   completion_tokens: int | None = None):
     from services.ai.gateways.base import GatewayError
-    return GatewayError(message)
+    return GatewayError(message, prompt_tokens=prompt_tokens,
+                         completion_tokens=completion_tokens)
 
 
 def _parse(body: dict, *, elapsed_ms: int, provider: str) -> GenerationResult:
     from services.ai.gateways.base import GatewayError
     choices = body.get("choices") or []
-    if not choices:
-        raise GatewayError(f"{provider}: empty response")
-    message = choices[0].get("message") or {}
     usage = body.get("usage") or {}
+    if not choices:
+        raise GatewayError(
+            f"{provider}: empty response",
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+        )
+    message = choices[0].get("message") or {}
     tool_calls = None
     if message.get("tool_calls"):
         tool_calls = [
