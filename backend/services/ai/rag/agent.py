@@ -719,6 +719,7 @@ class AgenticRagService:
         # as evidence for ask_user (an MCP-only question can ground a
         # clarifying question without any document search).
         asked_mcp = False
+        _tool_counts: dict[str, int] = {}  # per-turn tool call counts
         # Whether the version-comparison tool was ATTEMPTED this turn — a
         # failed comparison (ambiguous document/versions) legitimately ends
         # with ask_user for clarification, no search required.
@@ -941,6 +942,20 @@ class AgenticRagService:
                 # must never share a tool_call_id (providers reject duplicates
                 # on the next round-trip).
                 tool_call_id = tc.get("id") or f"tc_{iteration}_{call_idx}_{fn}"
+
+                # Same-tool repetition guard: the model calling the SAME tool
+                # repeatedly (e.g. query_data × 7) wastes iterations and cost.
+                # After 2 calls to the same tool, inject a corrective message.
+                _tool_counts[fn] = _tool_counts.get(fn, 0) + 1
+                if _tool_counts[fn] == 3 and not terminate:
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"You have already called {fn} 3 times this turn. "
+                            "It is not producing useful results. Try a different "
+                            "tool, or answer with what you have (submit_answer)."
+                        ),
+                    })
 
                 if mcp_healthy and mcp_bridge.knows(fn):
                     # MCP tool: execute against the user's server. Server-side

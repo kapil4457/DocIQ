@@ -147,12 +147,12 @@ class PolicyGateway(BaseGateway):
         )
         return result
 
-    def _assert_can_afford(self, ctx, estimated_cents: int) -> None:
+    def _assert_can_afford(self, ctx, estimated_micros: int) -> None:
         db = self._db_session_factory()
         try:
             credits.assert_can_afford(
                 db, organization_id=ctx.organization_id, user_id=ctx.user_id,
-                estimated_cents=estimated_cents)
+                estimated_micros=estimated_micros)
         finally:
             db.close()
 

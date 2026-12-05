@@ -173,7 +173,17 @@ export async function streamChatMessage(
       if (eventType === "step") {
         onStep({ label: parsed.label, detail: parsed.detail });
       } else if (eventType === "done") {
-        done = parsed.payload;
+        // The SSE done payload uses `assistant`; the REST response uses
+        // `answer` — normalize so both match SendMessageResponse.
+        const p = parsed.payload ?? {};
+        done = {
+          conversation_id: p.conversation_id,
+          user_message_id: p.user_message_id,
+          answer: p.assistant,
+          citations: p.citations ?? [],
+          retrieved: p.retrieved ?? [],
+          message: "",
+        };
       } else if (eventType === "error") {
         failure = typeof parsed.detail === "string" ? parsed.detail : "Request failed";
       }

@@ -274,17 +274,18 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         setShowJumpToLatest(true);
       }
     } catch (err) {
-      // The backend persists a failed-answer row for gateway errors; reload
-      // the authoritative history so the user sees the failure state. Other
-      // errors (validation, 404) surface as a banner without losing the thread.
+      // Surface the error to the user immediately — clear the thinking
+      // timeline, show the message, then reload authoritative history.
       const msg = err instanceof Error ? err.message : "Failed to send";
+      setLiveSteps([]);
+      setLiveThinkingOpen(false);
+      toastError("Generation failed", msg);
       try {
         const res = await getMessages(conversationId);
         setMessages(res.messages);
         setLoadError(msg);
       } catch {
         setLoadError(msg);
-        /* keep local state */
       }
     } finally {
       setPending(false);

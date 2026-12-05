@@ -125,7 +125,7 @@ class TestPolicyGatewayUsage(unittest.TestCase):
                 recorded.append(("check", kw["user_id"]))
             @staticmethod
             def assert_can_afford(db, **kw):
-                recorded.append(("afford", kw["user_id"], kw["estimated_cents"]))
+                recorded.append(("afford", kw["user_id"], kw["estimated_micros"]))
             @staticmethod
             def record_usage(db, **kw):
                 recorded.append(("usage", kw["task"], kw["prompt_tokens"], kw["completion_tokens"]))

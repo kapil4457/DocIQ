@@ -119,7 +119,10 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
             }
             return (
               <g key={m.period}
-                 onMouseEnter={(e) => setHover({ period: m.period, x: e.clientX, y: e.clientY })}
+                 onMouseEnter={(e) => {
+                    const rect = (e.currentTarget as SVGElement).ownerSVGElement!.getBoundingClientRect();
+                    setHover({ period: m.period, x: e.clientX - rect.left, y: e.clientY - rect.top });
+                  }}
                  onMouseLeave={() => setHover(null)}>
                 {/* hit target bigger than the mark */}
                 <rect x={x - 6} y={PAD_T} width={barW + 12} height={H - PAD_B - PAD_T} fill="transparent" />
@@ -236,7 +239,10 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
             }).filter((seg) => seg.cents > 0);
             return (
               <g key={m.period}
-                 onMouseEnter={(e) => setHover({ period: m.period, x: e.clientX, y: e.clientY })}
+                 onMouseEnter={(e) => {
+                    const rect = (e.currentTarget as SVGElement).ownerSVGElement!.getBoundingClientRect();
+                    setHover({ period: m.period, x: e.clientX - rect.left, y: e.clientY - rect.top });
+                  }}
                  onMouseLeave={() => setHover(null)}>
                 <rect x={x - 6} y={PAD_T} width={barW + 12} height={H - PAD_B - PAD_T} fill="transparent" />
                 {segs.map((s, si) => (
