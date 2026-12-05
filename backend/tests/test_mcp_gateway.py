@@ -298,6 +298,8 @@ class TestAgentMcpIntegration(unittest.TestCase):
 class _FakeRecordingGateway:
     """Scripted gateway capturing the kwargs of each complete() call."""
 
+    provider_name = "fake"
+
     def __init__(self, responses):
         self.responses = list(responses)
         self.complete_calls: list[dict] = []

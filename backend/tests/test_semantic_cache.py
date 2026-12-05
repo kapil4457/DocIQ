@@ -149,6 +149,8 @@ class TestResponseCacheEligibility(unittest.TestCase):
         from services.ai.credits.service import AiCreditsExhaustedError
 
         class _Gateway:
+            provider_name = "test-provider"
+
             def embed_query(self, text, **kwargs):
                 raise AiCreditsExhaustedError("exhausted")
 

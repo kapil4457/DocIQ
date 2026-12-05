@@ -49,6 +49,8 @@ class FakeGateway:
     """Scripted gateway: complete() pops one canned GenerationResult per call.
     Captures a per-call snapshot of messages (run_turn mutates the list)."""
 
+    provider_name = "fake"
+
     def __init__(self, responses):
         self.responses = list(responses)
         self.complete_calls: list[dict] = []
