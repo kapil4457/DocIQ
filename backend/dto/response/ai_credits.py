@@ -30,6 +30,11 @@ class AiCreditUsageEntry(BaseModel):
     calls: int = 0
 
 
+class AiCreditAllocationEntry(BaseModel):
+    userId: str
+    monthlyCents: int
+
+
 class AiCreditOrgSummaryResponse(BaseModel):
     period: str
     activeUsers: int = 0
@@ -40,6 +45,7 @@ class AiCreditOrgSummaryResponse(BaseModel):
     ingestionCostUsd: float = 0.0
     responseCostCents: int = 0
     responseCostUsd: float = 0.0
+    allocations: list[AiCreditAllocationEntry] = []
     usage: list[AiCreditUsageEntry] = []
 
 

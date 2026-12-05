@@ -181,9 +181,11 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
     init_db()
 
-    # Deterministic pricing: 1 cent per token (prompt or completion).
-    import services.ai.credits.pricing as _pricing
-    _pricing.cost_cents = lambda provider, model, p, c: int(p) + int(c)
+    # Deterministic pricing stub: 1 micro-dollar per token (prompt or completion).
+    # Patch the SERVICE's imported binding, not the pricing module — service.py
+    # binds cost_micros at import time.
+    import services.ai.credits.service as _svc
+    _svc.cost_micros = lambda provider, model, p, c: int(p) + int(c)
 
     class _Org:
         def __init__(self, db):
@@ -218,7 +220,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
             self.db.close()
 
         def test_no_allocation_means_unlimited(self):
-            self.assertIsNone(credits.remaining_cents(
+            self.assertIsNone(credits.remaining_micros(
                 self.db, organization_id=self.org.id, user_id=self.user))
             credits.assert_can_consume(
                 self.db, organization_id=self.org.id, user_id=self.user)  # no raise
@@ -231,20 +233,20 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 self.db, organization_id=self.org.id, user_id=self.user,
                 task="generation", provider="nebius", model="m",
                 prompt_tokens=30, completion_tokens=10)
-            remaining = credits.remaining_cents(
+            remaining = credits.remaining_micros(
                 self.db, organization_id=self.org.id, user_id=self.user)
-            self.assertEqual(remaining, 60)
-            self.assertNotEqual(credits.remaining_cents(
+            self.assertEqual(remaining, 1_000_000 - 40)
+            self.assertNotEqual(credits.remaining_micros(
                 self.db, organization_id=self.org.id, user_id=self.other), 60)
 
         def test_exhausted_user_is_refused(self):
             credits.set_allocation(
                 self.db, organization_id=self.org.id, user_id=self.other,
-                monthly_cents=10, actor_id=self.user)
+                monthly_cents=1, actor_id=self.user)  # 10 000 micros
             credits.record_usage(
                 self.db, organization_id=self.org.id, user_id=self.other,
                 task="generation", provider="nebius", model="m",
-                prompt_tokens=8, completion_tokens=4)
+                prompt_tokens=8000, completion_tokens=4000)  # 12 000 micros
             with self.assertRaises(credits.AiCreditsExhaustedError):
                 credits.assert_can_consume(
                     self.db, organization_id=self.org.id, user_id=self.other)
@@ -262,20 +264,20 @@ if os.getenv("RUN_DB_TESTS") == "1":
             self.assertEqual(summary["seats"], 2)
             self.assertEqual(summary["activeUsers"], 1)
             self.assertEqual(summary["usage"][0]["totalTokens"], 150)
-            self.assertEqual(summary["totalCostCents"], 150)
+            self.assertEqual(summary["totalCostMicros"], 150)
 
         def test_over_budget_shows_negative_remaining(self):
-            # admin sets $5 after $10 was spent → remaining -5.00, new spend blocked
+            # admin sets $0.01 after $0.12 was spent → remaining -11 000 micros
             credits.set_allocation(
                 self.db, organization_id=self.org.id, user_id=self.user,
-                monthly_cents=1000, actor_id=self.user)
+                monthly_cents=1, actor_id=self.user)  # 10 000 micros
             credits.record_usage(
                 self.db, organization_id=self.org.id, user_id=self.user,
                 task="generation", provider="nebius", model="m",
-                prompt_tokens=600, completion_tokens=500)
-            remaining = credits.remaining_cents(
+                prompt_tokens=8000, completion_tokens=4000)  # 12 000 micros
+            remaining = credits.remaining_micros(
                 self.db, organization_id=self.org.id, user_id=self.user)
-            self.assertEqual(remaining, -100)  # $10 spent vs $10... (1100 spent) → -100
+            self.assertEqual(remaining, 10_000 - 12_000)
             from core.exception_handler import AppError
             with self.assertRaises(credits.AiCreditsExhaustedError):
                 credits.assert_can_consume(
@@ -294,20 +296,20 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 self.db, organization_id=self.org.id, user_id=self.user,
                 task="generation", provider="nebius", model="m",
                 prompt_tokens=100, completion_tokens=50)
-            split = credits.used_cents_by_category(
+            split = credits.used_micros_by_category(
                 self.db, user_id=self.user)
             self.assertEqual(split["ingestion"], 400)
             self.assertEqual(split["response"], 150)
             summary = credits.monthly_org_summary(
                 self.db, organization_id=self.org.id)
-            self.assertEqual(summary["ingestionCostCents"], 400)
-            self.assertEqual(summary["responseCostCents"], 150)
-            self.assertEqual(summary["totalCostCents"], 550)
+            self.assertEqual(summary["ingestionCostMicros"], 400)
+            self.assertEqual(summary["responseCostMicros"], 150)
+            self.assertEqual(summary["totalCostMicros"], 550)
             ts = credits.monthly_spend_timeseries(
                 self.db, organization_id=self.org.id, months=6)
             current = [p for p in ts if p["period"] == credits.current_period()][0]
-            self.assertEqual(current["ingestionCents"], 400)
-            self.assertEqual(current["responseCents"], 150)
+            self.assertEqual(current["ingestionMicros"], 400)
+            self.assertEqual(current["responseMicros"], 150)
 
         def test_allocation_history_is_recorded(self):
             # every allocation change appends an audit row: who, when, what, prev
@@ -329,19 +331,19 @@ if os.getenv("RUN_DB_TESTS") == "1":
             self.assertIsNone(oldest["previousCents"])  # first grant
 
         def test_estimate_gate_blocks_expensive_call(self):
-            # $1 budget, $2 already spent → remaining -$1; estimate of a big
-            # call must refuse with the budget message
+            # budget 1 cent (10 000 micros) vs 12 000 micros already spent →
+            # remaining -2 000; even a cheap estimate must refuse
             credits.set_allocation(
                 self.db, organization_id=self.org.id, user_id=self.other,
-                monthly_cents=100, actor_id=self.user)
+                monthly_cents=1, actor_id=self.user)
             credits.record_usage(
                 self.db, organization_id=self.org.id, user_id=self.other,
                 task="generation", provider="nebius", model="m",
-                prompt_tokens=1200, completion_tokens=900)
+                prompt_tokens=8000, completion_tokens=4000)  # 12 000 micros
             with self.assertRaises(credits.AiCreditsExhaustedError):
                 credits.assert_can_afford(
                     self.db, organization_id=self.org.id, user_id=self.other,
-                    estimated_cents=500)
+                    estimated_micros=500)
 
         def test_non_member_cannot_be_allocated(self):
             from core.exception_handler import AppError

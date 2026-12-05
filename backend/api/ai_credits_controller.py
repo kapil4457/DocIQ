@@ -23,6 +23,7 @@ from database.models.ai_credit import current_period
 from database.models.user import User
 from dto.request.ai_credits import SetAiCreditAllocationRequest
 from dto.response.ai_credits import (
+    AiCreditAllocationEntry,
     AiCreditAllocationHistoryEntry,
     AiCreditAllocationHistoryResponse,
     AiCreditBalanceResponse,
@@ -83,6 +84,7 @@ def org_credit_summary(
         ingestionCostUsd=cents_to_dollars(summary["ingestionCostCents"]),
         responseCostCents=summary["responseCostCents"],
         responseCostUsd=cents_to_dollars(summary["responseCostCents"]),
+        allocations=[AiCreditAllocationEntry(**a) for a in summary["allocations"]],
         usage=[AiCreditUsageEntry(**{
             **u,
             "costUsd": cents_to_dollars(u["costCents"]),

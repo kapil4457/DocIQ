@@ -40,11 +40,13 @@ def _apply_column_migrations(conn) -> None:
          "GENERATED ALWAYS AS (to_tsvector('english', content)) STORED"),
         ("document_chunks", None,
          'CREATE INDEX IF NOT EXISTS ix_chunks_search_tsv ON document_chunks USING GIN (search_tsv)'),
-        # AI credits: price-locked cost column added after the ledger first
-        # shipped (token-only rows). Backfilled lazily at read time by the
-        # credits service (legacy rows fall back to token-based pricing).
-        ("ai_credit_usage", "cost_cents",
-         'ALTER TABLE ai_credit_usage ADD COLUMN IF NOT EXISTS cost_cents INTEGER NOT NULL DEFAULT 0'),
+        # AI credits: micro-dollar cost column (replaces the earlier cent-
+        # grained cost_cents). The one-time migration below converts legacy
+        # cent rows (×10 000) and the old column is then dropped.
+        ("ai_credit_usage", "cost_micros",
+         'ALTER TABLE ai_credit_usage ADD COLUMN IF NOT EXISTS cost_micros BIGINT NOT NULL DEFAULT 0'),
+        ("ai_credit_usage", None,
+         'ALTER TABLE ai_credit_usage DROP COLUMN IF EXISTS cost_cents'),
     ]
     for table, column, ddl in migrations:
         if column is None:
@@ -66,6 +68,17 @@ def _apply_column_migrations(conn) -> None:
 # cache on every deploy/restart and clobber entries written by other running
 # instances.
 ONE_TIME_MIGRATIONS: list[tuple[str, str]] = [
+    (
+        "ai_credit_usage_cents_to_micros",
+        # One-time conversion: legacy cent-grained ledger rows become
+        # micro-dollar rows (×10 000). Runs once per database.
+        # The legacy cost_cents column may not exist (fresh DBs) — guard.
+        "DO $$ BEGIN "
+        "IF EXISTS (SELECT 1 FROM information_schema.columns "
+        "WHERE table_name='ai_credit_usage' AND column_name='cost_cents') THEN "
+        "UPDATE ai_credit_usage SET cost_micros = cost_cents * 10000 "
+        "WHERE cost_cents IS NOT NULL AND cost_cents > 0; END IF; END $$;",
+    ),
     (
         "clear_pre_scope_aware_diff_cache",
         # Version-diff rows written before the scope-aware cache fix stored

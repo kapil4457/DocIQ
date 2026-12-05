@@ -9,7 +9,7 @@ authoritative key is "provider:model". Lookup order:
 3. Conservative fallbacks (never silently zero).
 
 Credit unit: 1 credit = 1 cent (US$0.01). Allocations and balances are
-stored in integer cents; the ledger locks `cost_cents` at call time so later
+budgets in integer cents; the ledger locks `cost_micros` at call time so later
 price changes never rewrite history. Tokens stay on every ledger row for
 auditability.
 
@@ -33,10 +33,9 @@ logger = logging.getLogger("app.ai.credits.pricing")
 # prompt_tokens); billing all prompt tokens at the input rate over-charges
 # cached reads slightly — the conservative direction.
 DEFAULT_PRICES: dict[str, dict[str, float]] = {
-    # primary generation model — NOTE: 5-10x the output price of the
-    # fallback tier ($3.00 vs $0.30-0.60 per 1M output tokens)
-    "Qwen/Qwen3.8-27B": {"input": 0.45, "output": 3.00},
-    # fallback tier (live-verified serving, value-for-money pool)
+    # cheap tier (live-verified serving, value-for-money pool) — expensive
+    # models are banned by policy; if one is ever added back, its price must
+    # be confirmed against the console first
     "Qwen/Qwen3-30B-A3B-Instruct-2507": {"input": 0.10, "output": 0.30},
     "openai/gpt-oss-120b": {"input": 0.15, "output": 0.60},
     "zai-org/GLM-5.3-Flash": {"input": 0.15, "output": 0.50},
@@ -81,25 +80,35 @@ def price_per_token(provider: str, model: str) -> tuple[float, float]:
     return input_per_m / 1_000_000, output_per_m / 1_000_000
 
 
-def cost_cents(provider: str, model: str, prompt_tokens: int,
-               completion_tokens: int) -> int:
-    """Exact integer cost in US cents for one call. Integer math end-to-end:
-    tokens × per-token USD → micro-dollars → cents (rounded UP so we never
-    under-charge)."""
-    in_per_tok, out_per_tok = price_per_token(provider or "", model or "")
-    micro_usd = prompt_tokens * in_per_tok * 1_000_000 + completion_tokens * out_per_tok * 1_000_000
-    # round up to the cent: ceil(micro_usd / 10_000)
-    return int(micro_usd // 10_000) + (1 if micro_usd % 10_000 else 0)
+# Ledger unit: MICRO-DOLLARS (1 unit = $0.000001). Exact integer math: for a
+# per-1M-token price, cost in micro-dollars = price_per_1M × tokens directly
+# (0.45 × 6000 tokens = 2700 micro-dollars = $0.0027), no rounding at all —
+# a greeting bills ~600 units ($0.0006), not a rounded-up cent.
+MICROS_PER_DOLLAR = 1_000_000
 
 
-def estimate_cost_cents(provider: str, model: str, prompt_chars: int,
-                        max_tokens: int) -> int:
+def cost_micros(provider: str, model: str, prompt_tokens: int,
+                completion_tokens: int) -> int:
+    """Exact integer cost in MICRO-DOLLARS for one call (no rounding loss)."""
+    in_per_m, out_per_m = _price_per_m(provider or "", model or "")
+    return int(round(in_per_m * (prompt_tokens or 0) + out_per_m * (completion_tokens or 0)))
+
+
+def estimate_cost_micros(provider: str, model: str, prompt_chars: int,
+                         max_tokens: int) -> int:
     """Conservative pre-call estimate for enforcement: prompt tokens estimated
     from chars (the tokens.py heuristic), output taken at the full cap."""
     from services.ai.tokens import estimate_tokens
     prompt_tokens = estimate_tokens("x" * max(0, int(prompt_chars)))
-    return cost_cents(provider, model, prompt_tokens, int(max_tokens or 0))
+    return cost_micros(provider, model, prompt_tokens, int(max_tokens or 0))
 
 
-def cents_to_dollars(cents: int) -> float:
-    return round(cents / 100.0, 2)
+def _price_per_m(provider: str, model: str) -> tuple[float, float]:
+    """(input_usd_per_1M, output_usd_per_1M) for one provider:model."""
+    table = {**DEFAULT_PRICES, **_env_prices()}
+    entry = table.get(f"{provider}:{model}") or table.get(model) or {}
+    return float(entry.get("input", FALLBACK_INPUT_PER_M)), float(entry.get("output", FALLBACK_OUTPUT_PER_M))
+
+
+def micros_to_dollars(micros: int) -> float:
+    return round((micros or 0) / MICROS_PER_DOLLAR, 6)

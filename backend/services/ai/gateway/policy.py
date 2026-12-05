@@ -76,7 +76,7 @@ class PolicyGateway(BaseGateway):
             # overshoot is bounded by one call's estimate error, not the turn.
             from services.ai.credits import pricing
             prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
-            estimated = pricing.estimate_cost_cents(
+            estimated = pricing.estimate_cost_micros(
                 "", model or default_for_task(task),
                 prompt_chars, max_tokens)
             self._assert_can_afford(ctx, estimated)

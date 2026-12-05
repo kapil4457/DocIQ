@@ -9,7 +9,6 @@ import { Button } from "@/components/ui/button";
 import { useAuthState } from "@/lib/auth";
 import { apiFetch } from "@/lib/api";
 import { useToastHelpers } from "@/components/ui/toast";
-import { AiCreditsCard } from "@/components/stats/ai-credits-card";
 
 interface McpSettings {
   config: string | Record<string, unknown> | null;
@@ -156,8 +155,6 @@ export default function SettingsPage() {
       <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
         Personal integrations for your account.
       </p>
-
-      <AiCreditsCard />
 
       <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-900">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-4 dark:border-zinc-800/70">

@@ -21,10 +21,10 @@ export interface AiCreditUsageEntry {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
-  costCents: number;
+  costMicros: number;
   costUsd: number;
-  ingestionCents: number;
-  responseCents: number;
+  ingestionMicros: number;
+  responseMicros: number;
   ingestionUsd: number;
   responseUsd: number;
   calls: number;
@@ -34,12 +34,14 @@ export interface AiCreditOrgSummary {
   period: string;
   activeUsers: number;
   seats: number;
-  totalCostCents: number;
+  totalCostMicros: number;
   totalCostUsd: number;
-  ingestionCostCents: number;
+  ingestionCostMicros: number;
   ingestionCostUsd: number;
-  responseCostCents: number;
+  responseCostMicros: number;
   responseCostUsd: number;
+  /** Every member's persisted monthly budget (cents) — the display source of truth. */
+  allocations: { userId: string; monthlyCents: number }[];
   usage: AiCreditUsageEntry[];
 }
 
@@ -49,7 +51,7 @@ export interface AiCreditHistoryEntry {
   model: string;
   promptTokens: number;
   completionTokens: number;
-  costCents: number;
+  costMicros: number;
   costUsd: number;
   category: SpendCategory;
   failed: boolean;
@@ -64,27 +66,27 @@ export interface AiCreditMe {
 export interface MonthlySpendUser {
   userId: string;
   userName: string;
-  costCents: number;
+  costMicros: number;
   costUsd?: number;
 }
 
 export interface MonthlySpendPoint {
   period: string;              // YYYY-MM
-  totalCostCents: number;
+  totalCostMicros: number;
   totalCostUsd: number;
-  ingestionCents: number;
+  ingestionMicros: number;
   ingestionUsd: number;
-  responseCents: number;
+  responseMicros: number;
   responseUsd: number;
   users: MonthlySpendUser[];
 }
 
 export interface UserSpendPoint {
   period: string;
-  costCents: number;
+  costMicros: number;
   totalCostUsd: number;
-  ingestionCents: number;
-  responseCents: number;
+  ingestionMicros: number;
+  responseMicros: number;
   calls: number;
 }
 

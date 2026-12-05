@@ -11,8 +11,10 @@ without a cron job: any balance query filters usage rows to the current
 period. The ledger IS the billing history: an org is charged monthly by
 (number of active members) × (usage done), computable by grouping this table.
 
-Credit unit: 1 credit = 1 US CENT. Allocations and balances are integer
-cents; the ledger locks `cost_cents` at call time using the per-model price
+Credit unit: 1 credit = 1 US CENT for BUDGETS (allocations); SPEND is ledgered
+in MICRO-DOLLARS (`cost_micros`, 1 unit = $0.000001) — precise enough that
+a single greeting bills its true cost instead of a rounded-up cent. The
+ledger locks `cost_micros` at call time using the per-model price
 table (services/ai/credits/pricing.py) so later price changes never rewrite
 history. Tokens stay on every ledger row for auditability.
 
@@ -25,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import String, ForeignKey, Index, Integer, DateTime
+from sqlalchemy import String, ForeignKey, Index, Integer, BigInteger, DateTime
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -72,9 +74,10 @@ class AiCreditUsage(Base, AuditMixin):
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    # Exact cost in US cents, computed by the pricing table AT CALL TIME
-    # (integer math; price changes never rewrite history).
-    cost_cents: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Exact cost in MICRO-DOLLARS (1 unit = $0.000001), computed by the
+    # pricing table AT CALL TIME (integer math; price changes never rewrite
+    # history). BIGINT: org-wide monthly totals can exceed INT's $2147 cap.
+    cost_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     # True when the call FAILED after consuming tokens (retries included) —
     # failed calls still bill, but are auditable per attempt.
     failed: Mapped[bool] = mapped_column(Integer, nullable=False, default=False)  # type: ignore[assignment]

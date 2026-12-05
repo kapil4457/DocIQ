@@ -2,7 +2,7 @@
 
 Policy:
 - 1 credit = 1 US CENT; cost is computed per call from the model price table
-  (pricing.py) and locked into the ledger (cost_cents) — token counts stay
+  (pricing.py) and locked into the ledger (cost_micros) — token counts stay
   on every row for auditability.
 - An org super admin grants each member a monthly budget in DOLLARS
   (stored as integer cents). Balance resets on the 1st of the month
@@ -39,7 +39,7 @@ from database.models.ai_credit import (
     AiCreditAllocation, AiCreditAllocationHistory, AiCreditUsage, current_period,
 )
 from database.models.user import User, UserRole
-from services.ai.credits import pricing
+from services.ai.credits.pricing import cost_micros, estimate_cost_micros, micros_to_dollars, MICROS_PER_DOLLAR
 
 logger = logging.getLogger("app.ai.credits")
 
@@ -54,14 +54,14 @@ class NotAnOrgMemberError(AppError):
     default_detail = "User is not a member of this organization"
 
 
-def used_cents(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
-               period: str | None = None) -> int:
-    """Sum of cost_cents this user consumed in the period (default: current
-    month). Legacy rows (pre cost_cents) fall back to token-based pricing."""
+def used_micros(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
+                period: str | None = None) -> int:
+    """Sum of cost_micros this user consumed in the period (default: current
+    month). Legacy rows (pre cost_micros) fall back to token-based pricing."""
     period = period or current_period()
     rows = db.execute(
         select(
-            AiCreditUsage.cost_cents,
+            AiCreditUsage.cost_micros,
             AiCreditUsage.prompt_tokens,
             AiCreditUsage.completion_tokens,
             AiCreditUsage.model,
@@ -73,7 +73,7 @@ def used_cents(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
     ).all()
     total = 0
     for r in rows:
-        total += int(r[0] or 0) or pricing.cost_cents(
+        total += int(r[0] or 0) or cost_micros(
             r[4], r[3], int(r[1] or 0), int(r[2] or 0))
     return total
 
@@ -88,13 +88,13 @@ def get_allocation(db: Session, *, organization_id: uuid.UUID,
     ).scalar_one_or_none()
 
 
-def used_cents_by_category(db: Session, *, user_id: uuid.UUID,
-                           period: str | None = None) -> dict[str, int]:
-    """{ingestion: cents, response: cents} for one member's period."""
+def used_micros_by_category(db: Session, *, user_id: uuid.UUID,
+                            period: str | None = None) -> dict[str, int]:
+    """{ingestion: micros, response: micros} for one member's period."""
     period = period or current_period()
     rows = db.execute(
         select(AiCreditUsage.task,
-               func.sum(AiCreditUsage.cost_cents).label("cost_cents"))
+               func.sum(AiCreditUsage.cost_micros).label("cost_micros"))
         .where(AiCreditUsage.user_id == user_id, AiCreditUsage.period == period)
         .group_by(AiCreditUsage.task)
     ).all()
@@ -103,15 +103,20 @@ def used_cents_by_category(db: Session, *, user_id: uuid.UUID,
     return {"ingestion": ingestion, "response": sum(by_task.values()) - ingestion}
 
 
-def remaining_cents(db: Session, *, organization_id: uuid.UUID,
-                    user_id: uuid.UUID) -> int | None:
-    """Credits left this month in cents; None = unlimited (no allocation).
-    Can be NEGATIVE: the admin lowered the budget below already-spent usage —
-    enforcement clamps to 0 but the overage stays visible for billing."""
+# Budgets are stored in cents; spend is micro-dollars — compare in micros.
+CENTS_TO_MICROS = MICROS_PER_DOLLAR // 100
+
+
+def remaining_micros(db: Session, *, organization_id: uuid.UUID,
+                     user_id: uuid.UUID) -> int | None:
+    """Budget left this month in MICRO-DOLLARS; None = unlimited (no
+    allocation). Can be NEGATIVE: the admin lowered the budget below
+    already-spent usage — enforcement clamps to 0 but the overage stays
+    visible for billing."""
     allocation = get_allocation(db, organization_id=organization_id, user_id=user_id)
     if allocation is None:
         return None
-    return allocation.monthly_credits - used_cents(
+    return allocation.monthly_credits * CENTS_TO_MICROS - used_micros(
         db, organization_id=organization_id, user_id=user_id)
 
 
@@ -119,23 +124,23 @@ def assert_can_consume(db: Session, *, organization_id: uuid.UUID,
                        user_id: uuid.UUID) -> None:
     """Pre-call enforcement: raise AiCreditsExhaustedError when the user has
     an allocation and no remaining budget (over-budget = blocked)."""
-    remaining = remaining_cents(db, organization_id=organization_id, user_id=user_id)
+    remaining = remaining_micros(db, organization_id=organization_id, user_id=user_id)
     if remaining is not None and remaining <= 0:
         raise AiCreditsExhaustedError()
 
 
 def assert_can_afford(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
-                      estimated_cents: int) -> None:
+                      estimated_micros: int) -> None:
     """Estimate-based enforcement (bounds overshoot to one call's estimate):
     the estimated cost of THIS call must fit what remains. Unlimited users
     pass; exhausted users refuse with the same error as assert_can_consume."""
-    remaining = remaining_cents(db, organization_id=organization_id, user_id=user_id)
+    remaining = remaining_micros(db, organization_id=organization_id, user_id=user_id)
     if remaining is None:
         return
-    if remaining <= 0 or estimated_cents > remaining:
+    if remaining <= 0 or estimated_micros > remaining:
         raise AiCreditsExhaustedError(
-            f"Monthly AI budget remaining: ${remaining / 100:.2f}. This request "
-            f"needs about ${estimated_cents / 100:.2f}. Ask your admin for more.")
+            f"Monthly AI budget remaining: ${remaining / MICROS_PER_DOLLAR:.2f}. This request "
+            f"needs about ${estimated_micros / MICROS_PER_DOLLAR:.2f}. Ask your admin for more.")
 
 
 def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
@@ -156,8 +161,8 @@ def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
             model=model,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
-            cost_cents=pricing.cost_cents(provider, model, int(prompt_tokens or 0),
-                                          int(completion_tokens or 0)),
+            cost_micros=cost_micros(provider, model, int(prompt_tokens or 0),
+                                    int(completion_tokens or 0)),
             failed=failed,
             # AuditMixin NOT NULL columns: the user attributes their own usage.
             createdBy=user_id,
@@ -259,15 +264,15 @@ def usage_history(db: Session, *, organization_id: uuid.UUID, period: str | None
             User.email.label("user_email"),
             func.sum(AiCreditUsage.prompt_tokens).label("prompt_tokens"),
             func.sum(AiCreditUsage.completion_tokens).label("completion_tokens"),
-            func.sum(AiCreditUsage.cost_cents).label("cost_cents"),
-            func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_cents), else_=0)).label("ingestion_cents"),
+            func.sum(AiCreditUsage.cost_micros).label("cost_micros"),
+            func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_micros), else_=0)).label("ingestion_micros"),
             func.count(AiCreditUsage.id).label("calls"),
         )
         .join(User, User.id == AiCreditUsage.user_id)
         .where(AiCreditUsage.organization_id == organization_id,
                AiCreditUsage.period == period)
         .group_by(AiCreditUsage.user_id, User.name, User.email)
-        .order_by(func.sum(AiCreditUsage.cost_cents).desc())
+        .order_by(func.sum(AiCreditUsage.cost_micros).desc())
         .limit(limit)
     ).all()
     return [
@@ -278,12 +283,25 @@ def usage_history(db: Session, *, organization_id: uuid.UUID, period: str | None
             "promptTokens": int(r.prompt_tokens or 0),
             "completionTokens": int(r.completion_tokens or 0),
             "totalTokens": int((r.prompt_tokens or 0) + (r.completion_tokens or 0)),
-            "costCents": int(r.cost_cents or 0),
-            "ingestionCents": int(r.ingestion_cents or 0),
-            "responseCents": int(r.cost_cents or 0) - int(r.ingestion_cents or 0),
+            "costMicros": int(r.cost_micros or 0),
+            "ingestionMicros": int(r.ingestion_micros or 0),
+            "responseMicros": int(r.cost_micros or 0) - int(r.ingestion_micros or 0),
             "calls": int(r.calls or 0),
         }
         for r in rows
+    ]
+
+
+def list_allocations(db: Session, *, organization_id: uuid.UUID) -> list[dict]:
+    """Every member's current monthly budget (cents) for the org — the source
+    of truth the admin UI renders from (not session-local state)."""
+    rows = db.execute(
+        select(AiCreditAllocation)
+        .where(AiCreditAllocation.organization_id == organization_id)
+    ).scalars().all()
+    return [
+        {"userId": str(a.user_id), "monthlyCents": a.monthly_credits}
+        for a in rows
     ]
 
 
@@ -299,9 +317,10 @@ def monthly_org_summary(db: Session, *, organization_id: uuid.UUID,
         "period": period or current_period(),
         "activeUsers": len(usage),
         "seats": int(seats),
-        "totalCostCents": sum(u["costCents"] for u in usage),
-        "ingestionCostCents": sum(u["ingestionCents"] for u in usage),
-        "responseCostCents": sum(u["responseCents"] for u in usage),
+        "totalCostMicros": sum(u["costMicros"] for u in usage),
+        "ingestionCostMicros": sum(u["ingestionMicros"] for u in usage),
+        "responseCostMicros": sum(u["responseMicros"] for u in usage),
+        "allocations": list_allocations(db, organization_id=organization_id),
         "usage": usage,
     }
 
@@ -317,8 +336,8 @@ def monthly_spend_timeseries(db: Session, *, organization_id: uuid.UUID,
             AiCreditUsage.period,
             AiCreditUsage.user_id,
             User.name.label("user_name"),
-            func.sum(AiCreditUsage.cost_cents).label("cost_cents"),
-            func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_cents), else_=0)).label("ingestion_cents"),
+            func.sum(AiCreditUsage.cost_micros).label("cost_micros"),
+            func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_micros), else_=0)).label("ingestion_micros"),
         )
         .join(User, User.id == AiCreditUsage.user_id)
         .where(AiCreditUsage.organization_id == organization_id,
@@ -328,19 +347,19 @@ def monthly_spend_timeseries(db: Session, *, organization_id: uuid.UUID,
     ).all()
     by_period: dict[str, dict] = {}
     for r in rows:
-        bucket = by_period.setdefault(r.period, {"period": r.period, "totalCents": 0,
-                                                 "ingestionCents": 0, "users": []})
-        cents = int(r.cost_cents or 0)
-        ing = int(r.ingestion_cents or 0)
-        bucket["totalCents"] += cents
-        bucket["ingestionCents"] += ing
+        bucket = by_period.setdefault(r.period, {"period": r.period, "totalMicros": 0,
+                                                 "ingestionMicros": 0, "users": []})
+        micros = int(r.cost_micros or 0)
+        ing = int(r.ingestion_micros or 0)
+        bucket["totalMicros"] += micros
+        bucket["ingestionMicros"] += ing
         bucket["users"].append({"userId": str(r.user_id), "userName": r.user_name,
-                                "costCents": cents})
+                                "costMicros": micros})
     # zero-fill missing months so charts don't gap
     periods = [_shift_period(cutoff, i) for i in range(months)]
     return [
-        {**by_period.get(p, {"period": p, "totalCents": 0, "ingestionCents": 0, "users": []}),
-         "responseCents": by_period[p]["totalCents"] - by_period[p]["ingestionCents"] if p in by_period else 0}
+        {**by_period.get(p, {"period": p, "totalMicros": 0, "ingestionMicros": 0, "users": []}),
+         "responseMicros": by_period[p]["totalMicros"] - by_period[p]["ingestionMicros"] if p in by_period else 0}
         for p in periods
     ]
 
@@ -351,21 +370,21 @@ def user_spend_timeseries(db: Session, *, user_id: uuid.UUID,
     cutoff = _period_months_ago(months)
     rows = db.execute(
         select(AiCreditUsage.period,
-               func.sum(AiCreditUsage.cost_cents).label("cost_cents"),
-               func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_cents), else_=0)).label("ingestion_cents"),
+               func.sum(AiCreditUsage.cost_micros).label("cost_micros"),
+               func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_micros), else_=0)).label("ingestion_micros"),
                func.count(AiCreditUsage.id).label("calls"))
         .where(AiCreditUsage.user_id == user_id, AiCreditUsage.period >= cutoff)
         .group_by(AiCreditUsage.period)
         .order_by(AiCreditUsage.period.asc())
     ).all()
-    by_period = {r.period: (int(r.cost_cents or 0), int(r.ingestion_cents or 0), int(r.calls or 0))
+    by_period = {r.period: (int(r.cost_micros or 0), int(r.ingestion_micros or 0), int(r.calls or 0))
                  for r in rows}
     points = []
     for i in range(months):
         period = _shift_period(cutoff, i)
         total, ing, calls = by_period.get(period, (0, 0, 0))
-        points.append({"period": period, "costCents": total,
-                       "ingestionCents": ing, "responseCents": total - ing,
+        points.append({"period": period, "costMicros": total,
+                       "ingestionMicros": ing, "responseMicros": total - ing,
                        "calls": calls})
     return points
 
@@ -399,7 +418,7 @@ def detailed_history(db: Session, *, user_id: uuid.UUID, period: str | None = No
             "model": r.model,
             "promptTokens": r.prompt_tokens,
             "completionTokens": r.completion_tokens,
-            "costCents": int(r.cost_cents or 0),
+            "costMicros": int(r.cost_micros or 0),
             "failed": bool(r.failed),
             "at": (r.createdAt or datetime.now(timezone.utc)).isoformat(),
         }

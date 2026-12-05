@@ -44,8 +44,7 @@ export default function AiCreditsPage() {
   // pending edits keyed by userId
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
-  // local map of allocations we've set this session (the summary doesn't
-  // include allocation values, so we track what we granted)
+  // server-driven: persisted allocations by userId (null = unlimited)
   const [allocations, setAllocations] = useState<Record<string, number | null>>({});
   const [timeseries, setTimeseries] = useState<MonthlySpendPoint[]>([]);
   // per-member allocation audit trail: userId → entries (fetched on expand)
@@ -129,7 +128,6 @@ export default function AiCreditsPage() {
     setSavingId(userId);
     try {
       await setAiCreditAllocation(orgId!, userId, value);
-      setAllocations((prev) => ({ ...prev, [userId]: value }));
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[userId];

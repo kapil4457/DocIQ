@@ -40,7 +40,7 @@ class EvalConfig:
     db_user: str = os.getenv("EVAL_DB_USER", "postgres")
     db_password: str = os.getenv("EVAL_DB_PASSWORD", "password")
 
-    judge_model: str = os.getenv("EVAL_JUDGE_MODEL", "Qwen/Qwen3.8-27B")
+    judge_model: str = os.getenv("EVAL_JUDGE_MODEL", "zai-org/GLM-5.3-Flash")
     judge_base_url: str = os.getenv("EVAL_JUDGE_BASE_URL", "https://api.studio.nebius.ai/v1")
     judge_api_key: str = os.getenv("EVAL_JUDGE_API_KEY", "")
     judge_embedding_model: str = os.getenv("EVAL_JUDGE_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B")

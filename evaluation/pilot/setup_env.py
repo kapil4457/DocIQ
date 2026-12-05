@@ -54,7 +54,7 @@ else:
     env_path.write_text(
         f"EVAL_API_TOKEN={token}\n"
         f"EVAL_JUDGE_API_KEY={env.get('NEBIUS_API_KEY', '')}\n"
-        "EVAL_JUDGE_MODEL=Qwen/Qwen3.8-27B\n"
+        "EVAL_JUDGE_MODEL=zai-org/GLM-5.3-Flash\n"
         "EVAL_DB_HOST=localhost\nEVAL_DB_PORT=5433\nEVAL_DB_NAME=dociq\n"
         "EVAL_DB_USER=postgres\nEVAL_DB_PASSWORD=password\n"
     )

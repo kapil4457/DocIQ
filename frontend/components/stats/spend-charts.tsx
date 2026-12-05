@@ -23,8 +23,8 @@ import type { MonthlySpendPoint, UserSpendPoint } from "@/lib/ai-credits";
 const LIGHT_SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"];
 const DARK_SERIES = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b"];
 
-const fmtUsd = (cents: number) =>
-  `$${(cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const fmtUsd = (micros: number) =>
+  `$${(micros / 1_000_000).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fmtPeriod = (p: string) => {
   const [y, m] = p.split("-");
   const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -57,7 +57,7 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
     // stable identity order: by total spend desc, capped at 5, rest → Other
     const totals = new Map<string, number>();
     for (const m of months) {
-      for (const u of m.users) totals.set(u.userId, (totals.get(u.userId) ?? 0) + u.costCents);
+      for (const u of m.users) totals.set(u.userId, (totals.get(u.userId) ?? 0) + u.costMicros);
     }
     const ordered = [...totals.entries()].sort((a, b) => b[1] - a[1]);
     const top = ordered.slice(0, 5).map(([id]) => id);
@@ -65,7 +65,7 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
     return { perUser, top, other, totals: ordered };
   }, [months]);
 
-  const maxCents = Math.max(1, ...months.map((m) => m.totalCostCents));
+  const maxCents = Math.max(1, ...months.map((m) => m.totalCostMicros));
   const W = 560, H = 200, PAD_L = 8, PAD_B = 22, PAD_T = 10;
   const barW = Math.min(56, (W - PAD_L) / Math.max(months.length, 1) - 10);
   const scale = (cents: number) => (cents / maxCents) * (H - PAD_B - PAD_T);
@@ -101,20 +101,20 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
           {months.map((m, mi) => {
             const x = PAD_L + mi * ((W - PAD_L) / months.length) + 5;
             let yCursor = H - PAD_B;
-            const segs: { id: string; cents: number; y: number; h: number }[] = [];
+            const segs: { id: string; micros: number; y: number; h: number }[] = [];
             for (const id of data.top) {
               const u = m.users.find((s) => s.userId === id);
-              if (!u?.costCents) continue;
-              const h = scale(u.costCents);
-              segs.push({ id, cents: u.costCents, y: yCursor - h, h });
+              if (!u?.costMicros) continue;
+              const h = scale(u.costMicros);
+              segs.push({ id, micros: u.costMicros, y: yCursor - h, h });
               yCursor -= h;
             }
-            const otherCents = m.users
+            const otherMicros = m.users
               .filter((u) => data.other.includes(u.userId))
-              .reduce((acc, u) => acc + u.costCents, 0);
-            if (otherCents > 0) {
-              const h = scale(otherCents);
-              segs.push({ id: "__other__", cents: otherCents, y: yCursor - h, h });
+              .reduce((acc, u) => acc + u.costMicros, 0);
+            if (otherMicros > 0) {
+              const h = scale(otherMicros);
+              segs.push({ id: "__other__", micros: otherMicros, y: yCursor - h, h });
               yCursor -= h;
             }
             return (
@@ -133,10 +133,10 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
                       className="fill-zinc-500 dark:fill-zinc-400" fontSize={10}>
                   {fmtPeriod(m.period)}
                 </text>
-                {m.totalCostCents > 0 && (
+                {m.totalCostMicros > 0 && (
                   <text x={x + barW / 2} y={PAD_T - 1} textAnchor="middle"
                         className="fill-zinc-700 dark:fill-zinc-300" fontSize={10} fontWeight={600}>
-                    {fmtUsd(m.totalCostCents)}
+                    {fmtUsd(m.totalCostMicros)}
                   </text>
                 )}
               </g>
@@ -149,11 +149,11 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
           return (
             <div className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs shadow-md dark:border-zinc-700 dark:bg-zinc-900"
                  style={{ left: hover.x, top: hover.y - 8 }}>
-              <div className="font-semibold mb-1">{fmtPeriod(m.period)} — {fmtUsd(m.totalCostCents)}</div>
+              <div className="font-semibold mb-1">{fmtPeriod(m.period)} — {fmtUsd(m.totalCostMicros)}</div>
               {m.users.slice(0, 5).map((u) => (
                 <div key={u.userId} className="flex justify-between gap-4 text-zinc-600 dark:text-zinc-400">
                   <span className="truncate">{u.userName}</span>
-                  <span className="tabular-nums">{fmtUsd(u.costCents)}</span>
+                  <span className="tabular-nums">{fmtUsd(u.costMicros)}</span>
                 </div>
               ))}
               {m.users.length > 5 && (
@@ -177,7 +177,7 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
             {months.map((m) => (
               <tr key={m.period} className="border-t border-zinc-100 dark:border-zinc-800">
                 <td className="py-1">{fmtPeriod(m.period)}</td>
-                <td className="py-1 text-right tabular-nums">{fmtUsd(m.totalCostCents)}</td>
+                <td className="py-1 text-right tabular-nums">{fmtUsd(m.totalCostMicros)}</td>
                 <td className="py-1 text-right tabular-nums">{m.users.length}</td>
               </tr>
             ))}
@@ -197,7 +197,7 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
   const palette = useSeriesColors();
   const [hover, setHover] = useState<{ period: string; x: number; y: number } | null>(null);
   const W = 560, H = 180, PAD_B = 22, PAD_T = 10;
-  const maxCents = Math.max(1, ...months.map((m) => m.costCents));
+  const maxCents = Math.max(1, ...months.map((m) => m.costMicros));
   const scale = (cents: number) => (cents / maxCents) * (H - PAD_B - PAD_T);
   const barW = Math.min(48, (W - 12) / Math.max(months.length, 1) - 10);
   if (!months.length) return null;
@@ -228,7 +228,7 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
             const x = 6 + mi * ((W - 12) / months.length) + 4;
             let yCursor = H - PAD_B;
             const segs = CATEGORIES.map((c) => {
-              const cents = c.key === "ingestion" ? m.ingestionCents : m.responseCents;
+              const cents = c.key === "ingestion" ? m.ingestionMicros : m.responseMicros;
               const h = scale(cents);
               const seg = { cents, y: yCursor - h, h, color: c.color, label: c.label };
               yCursor -= h;
@@ -243,10 +243,10 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
                   <rect key={s.label} x={x} y={s.y} width={barW} height={Math.max(s.h - 2, 1)}
                         rx={si === segs.length - 1 ? 4 : 0} fill={s.color} />
                 ))}
-                {m.costCents > 0 && (
+                {m.costMicros > 0 && (
                   <text x={x + barW / 2} y={PAD_T - 1} textAnchor="middle"
                         className="fill-zinc-700 dark:fill-zinc-300" fontSize={10} fontWeight={600}>
-                    {fmtUsd(m.costCents)}
+                    {fmtUsd(m.costMicros)}
                   </text>
                 )}
                 <text x={x + barW / 2} y={H - 8} textAnchor="middle"
@@ -263,14 +263,14 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
           return (
             <div className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs shadow-md dark:border-zinc-700 dark:bg-zinc-900"
                  style={{ left: hover.x, top: hover.y - 8 }}>
-              <div className="font-semibold mb-1">{fmtPeriod(m.period)} — {fmtUsd(m.costCents)}</div>
+              <div className="font-semibold mb-1">{fmtPeriod(m.period)} — {fmtUsd(m.costMicros)}</div>
               <div className="flex justify-between gap-4 text-zinc-600 dark:text-zinc-400">
                 <span>Response generation</span>
-                <span className="tabular-nums">{fmtUsd(m.responseCents)}</span>
+                <span className="tabular-nums">{fmtUsd(m.responseMicros)}</span>
               </div>
               <div className="flex justify-between gap-4 text-zinc-600 dark:text-zinc-400">
                 <span>Ingestion (embedding)</span>
-                <span className="tabular-nums">{fmtUsd(m.ingestionCents)}</span>
+                <span className="tabular-nums">{fmtUsd(m.ingestionMicros)}</span>
               </div>
               <div className="mt-1 text-zinc-500">{m.calls} model calls</div>
             </div>
@@ -289,9 +289,9 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
             {months.map((m) => (
               <tr key={m.period} className="border-t border-zinc-100 dark:border-zinc-800">
                 <td className="py-1">{fmtPeriod(m.period)}</td>
-                <td className="py-1 text-right tabular-nums">{fmtUsd(m.responseCents)}</td>
-                <td className="py-1 text-right tabular-nums">{fmtUsd(m.ingestionCents)}</td>
-                <td className="py-1 text-right tabular-nums font-medium">{fmtUsd(m.costCents)}</td>
+                <td className="py-1 text-right tabular-nums">{fmtUsd(m.responseMicros)}</td>
+                <td className="py-1 text-right tabular-nums">{fmtUsd(m.ingestionMicros)}</td>
+                <td className="py-1 text-right tabular-nums font-medium">{fmtUsd(m.costMicros)}</td>
               </tr>
             ))}
           </tbody>

@@ -53,14 +53,13 @@ def _prices() -> dict[str, dict[str, float]]:
         return {}
 
 
-def cost_cents(provider: str, model: str, prompt_tokens: int, completion_tokens: int) -> int:
-    """Same integer math as the backend's pricing module (kept in sync)."""
+def cost_micros(provider: str, model: str, prompt_tokens: int, completion_tokens: int) -> int:
+    """Same exact integer math as the backend's pricing module (kept in sync):
+    cost in micro-dollars = price_per_1M x tokens directly, no rounding."""
     table = {**_DEFAULT_PRICES, **_prices()}
     entry = table.get(f"{provider}:{model}") or table.get(model) or {}
-    in_per_tok = float(entry.get("input", _FALLBACK_INPUT_PER_M)) / 1_000_000
-    out_per_tok = float(entry.get("output", _FALLBACK_OUTPUT_PER_M)) / 1_000_000
-    micro_usd = prompt_tokens * in_per_tok * 1_000_000 + completion_tokens * out_per_tok * 1_000_000
-    return int(micro_usd // 10_000) + (1 if micro_usd % 10_000 else 0)
+    return int(round(float(entry.get("input", _FALLBACK_INPUT_PER_M)) * (prompt_tokens or 0)
+                     + float(entry.get("output", _FALLBACK_OUTPUT_PER_M)) * (completion_tokens or 0)))
 
 
 def current_period(now: datetime | None = None) -> str:
@@ -95,11 +94,11 @@ def record_ingestion_usage(
             conn.execute(text("""
             INSERT INTO ai_credit_usage
                 (id, organization_id, user_id, period, task, provider, model,
-                 prompt_tokens, completion_tokens, cost_cents, failed,
+                 prompt_tokens, completion_tokens, cost_micros, failed,
                  "createdAt", "createdBy", "modifiedAt", "modifiedBy")
             VALUES
                 (gen_random_uuid(), :org, :user, :period, 'ingestion', :provider, :model,
-                 :prompt_tokens, 0, :cost_cents, FALSE,
+                 :prompt_tokens, 0, :cost_micros, FALSE,
                  NOW(), :user, NOW(), :user)
         """), {
                 "org": str(organization_id),
@@ -108,7 +107,7 @@ def record_ingestion_usage(
                 "provider": provider or "unknown",
                 "model": model or "unknown",
                 "prompt_tokens": int(prompt_tokens),
-                "cost_cents": cost_cents(provider, model, int(prompt_tokens), 0),
+                "cost_micros": cost_micros(provider, model, int(prompt_tokens), 0),
             })
     except Exception as exc:  # noqa: BLE001
         logger.error("Ingestion credit ledger write FAILED: %s", exc)

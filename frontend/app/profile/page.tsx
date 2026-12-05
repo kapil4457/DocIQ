@@ -12,6 +12,7 @@ import {
   startOfCurrentMonth,
 } from "@/lib/consumption";
 import { ConsumptionPanel } from "@/components/stats/consumption-panel";
+import { AiCreditsCard } from "@/components/stats/ai-credits-card";
 import { RangeFilter } from "@/components/stats/range-filter";
 
 export default function ProfilePage() {
@@ -102,6 +103,8 @@ export default function ProfilePage() {
         Your AI consumption · <span className="text-zinc-500 dark:text-zinc-400">{presetLabel}</span>
       </p>
       <ConsumptionPanel data={data} loading={loading} error={error} />
+
+      <AiCreditsCard />
     </main>
   );
 }
