@@ -63,8 +63,14 @@ export function Markdown({ children, className = "" }: { children: string; class
               {children}
             </code>
           ),
+          pre: ({ children }) => (
+            <pre className="my-1.5 overflow-x-auto rounded-lg bg-zinc-900 p-3 text-xs text-zinc-100 dark:bg-zinc-800 first:mt-0 last:mb-0">
+              {children}
+            </pre>
+          ),
           a: ({ children, href }) => (
-            <a href={href} className="underline underline-offset-2">
+            <a href={href} target="_blank" rel="noopener noreferrer"
+               className="text-blue-600 underline underline-offset-2 dark:text-blue-400">
               {children}
             </a>
           ),

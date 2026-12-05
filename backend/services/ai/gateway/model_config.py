@@ -92,6 +92,10 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
                     other.is_default = False
         row.is_default = is_default or row.is_default
         row.modifiedBy = actor_id
+    # Invalidate the gateway adapter cache in policy.py so the next call
+    # rebuilds the adapter with the updated key/URL.
+    from services.ai.gateway.policy import _db_gateway_cache
+    _db_gateway_cache.pop(name, None)
     if api_key_plain:
         row.api_key_encrypted = _ENC_PREFIX + _fernet().encrypt(api_key_plain.encode()).decode()
     db.commit()

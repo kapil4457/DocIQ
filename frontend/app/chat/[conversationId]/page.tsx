@@ -4,6 +4,7 @@ import { Suspense, use, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
+    Plug,
   ArrowDown,
   ChevronDown,
   FileText,
@@ -470,6 +471,17 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
                   }`}
                 >
                   <Markdown>{stripCitationMarkers(m.content)}</Markdown>
+                  {(() => {
+                    const mcpTools = (m.metadata?.mcp_tools as string[] | undefined) ?? [];
+                    return mcpTools.length > 0 ? (
+                      <div className="mt-2 flex items-center gap-2 rounded-lg border border-emerald-200/70 bg-emerald-50/70 px-3 py-1.5 dark:border-emerald-900/60 dark:bg-emerald-950/40">
+                        <Plug className="mt-0.5 size-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                          Generated via MCP: {mcpTools.join(', ')}
+                        </p>
+                      </div>
+                    ) : null;
+                  })()}
                   {m.needs_info && (
                     <div className="mt-2 flex items-start gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/70 px-3 py-2 dark:border-indigo-900/60 dark:bg-indigo-950/40">
                       <Sparkles className="mt-0.5 size-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />

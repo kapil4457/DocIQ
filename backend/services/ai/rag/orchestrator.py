@@ -839,6 +839,9 @@ class RagOrchestrator:
                 # Realtime progress trail — the UI re-shows the thinking
                 # timeline from this after a reload (no extra fetch).
                 **({"agent_steps": result.progress_events} if result.progress_events else {}),
+                # MCP attribution: which external tools contributed to this answer
+                **({"mcp_tools": sorted({step["metadata"].get("tool", "") for step in result.steps if step.get("metadata", {}).get("tool", "").startswith("mcp_")})}
+                   if any(step.get("metadata", {}).get("tool", "").startswith("mcp_") for step in result.steps) else {}),
                 "agentic": {
                     "iterations": len(result.steps),
                     **retrieval_metadata,
