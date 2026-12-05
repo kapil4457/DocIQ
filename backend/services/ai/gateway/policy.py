@@ -99,15 +99,21 @@ class PolicyGateway(BaseGateway):
         else:
             estimated = 0
 
-        # Task-aware timeout: lightweight tasks (chit-chat, summaries) must not
-        # hold the UI for the full generation timeout when a provider HANGS
-        # (observed: gemma serving hangs while the control plane responds).
-        # A shorter wait detects the hang and lets the fallback chain take over.
-        if task == "light":
+        # Task-aware timeout: lightweight tasks (chit-chat, summaries) and
+        # generation must not hold the UI for the full generation timeout when
+        # a provider HANGS or is slow. A shorter wait detects the issue and
+        # lets the fallback chain take over — 177s turns are unacceptable UX.
+        task_timeout_env = {
+            "light": "RAG_LIGHT_TIMEOUT",
+            "generation": "RAG_GENERATION_TIMEOUT_TASK",
+            "routing": "RAG_LIGHT_TIMEOUT",
+        }
+        env_key = task_timeout_env.get(task)
+        if env_key:
             try:
-                timeout = min(float(timeout), float(os.getenv("RAG_LIGHT_TIMEOUT", "30")))
+                timeout = min(float(timeout), float(os.getenv(env_key, "30" if task == "light" else "45")))
             except ValueError:
-                timeout = min(float(timeout), 30.0)
+                timeout = min(float(timeout), 30.0 if task == "light" else 45.0)
 
         def _call(candidate, chosen_model: str) -> GenerationResult:
             gateway = self._gateway_for(candidate)
