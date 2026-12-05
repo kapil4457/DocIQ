@@ -1,7 +1,7 @@
-"""Live RAG end-to-end verification (requires real API keys in backend/.env).
+"""Live RAG end-to-end verification (requires a database-configured AI gateway).
 
 Prerequisites:
-  - NEBIUS_API_KEY set (generation + embeddings)
+  - An active default AI gateway with URL and API key configured in Platform Admin
   - JEV_AI_API_KEY set (Jev intent classification) — or INTENT_CLASSIFIER=llm
   - Database reachable, with at least one ingested document (chunks in
     document_chunks whose version status = 'available')
@@ -29,6 +29,8 @@ from database.models.chat import ChatConversation  # noqa: E402
 from database.models.document import Document  # noqa: E402
 from database.models.user import User  # noqa: E402
 from services.ai.config import get_ai_config  # noqa: E402
+from services.ai.gateways.registry import _resolve_default_gateway  # noqa: E402
+from services.ai.gateways.base import GatewayError  # noqa: E402
 from services.chat_service import send_message_handler, SessionLocal  # noqa: E402
 
 
@@ -66,8 +68,13 @@ def find_user(org_id: uuid.UUID) -> uuid.UUID:
 def main() -> None:
     config = get_ai_config()
     config.validate()
-    if not config.nebius_api_key:
-        raise SystemExit("NEBIUS_API_KEY missing in backend/.env")
+    try:
+        _resolve_default_gateway()
+    except GatewayError as exc:
+        raise SystemExit(
+            "Configure an active default gateway with a URL and API key in "
+            f"Platform Admin > AI Gateways: {exc}"
+        ) from exc
     if config.intent_classifier == "jev" and not config.typesafe_api_key:
         log.warning("JEV_AI_API_KEY missing — Jev will fail over to the LLM classifier")
 

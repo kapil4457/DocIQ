@@ -75,7 +75,7 @@ flowchart LR
         PG[("PostgreSQL + pgvector<br/>tenancy · documents · chunks<br/>audit trail · credit ledger")]
         OBJ[("S3-compatible storage<br/>(R2 / MinIO)")]
         MCP["User's MCP servers<br/>HTTP/SSE only"]
-        LLM["LLM providers<br/>(Nebius · OpenAI-compatible)"]
+        LLM["LLM APIs<br/>(OpenAI-compatible)"]
     end
     UI -- "HTTPS + SSE" --> API
     EVAL -- "HTTP (like a real client)" --> API
@@ -218,7 +218,7 @@ flowchart TB
     CTX -- "yes" --> EST{"estimate-gate:<br/>prompt estimate + output cap<br/>fits the member's monthly budget?"}
     CTX -- "no (cron / worker / probe)" --> CHAIN
     EST -- "no" --> D402["402 AiCreditsExhausted<br/>(UI shows the credits banner)"]
-    EST -- "yes" --> CHAIN["candidate chain:<br/>RAG_MODEL_TASK (primary)<br/>→ RAG_FALLBACK_TASK (provider:model, ...)"]
+    EST -- "yes" --> CHAIN["candidate chain from the database:<br/>organization task chain<br/>→ default gateway catalog"]
     CHAIN --> TRY{"call attempt"}
     TRY -- "transient failure<br/>(429 / timeout / 5xx)" --> BACKOFF["exponential backoff<br/>retry cap + shared gateway deadline"]
     BACKOFF --> TRY
@@ -233,14 +233,19 @@ flowchart TB
     class RESULT done
 ```
 
-**Task → model mapping** (env-driven, all falling back to `RAG_RESPONSE_MODEL`):
+**Task → model mapping** is managed in Platform Admin. Organization task chains
+select chat models from the database catalog; unconfigured tasks use the active
+default gateway's eligible catalog models. The query embedding model is fixed in
+`services/ai/config.py` because changing it changes the vector space.
+Chat calls fail explicitly when the database has no eligible configured model;
+there is no environment- or code-defined chat-model fallback.
 
-| Task | Serves | Env |
+| Task | Serves | Configuration |
 |---|---|---|
-| `generation` | agentic loop, answer synthesis | `RAG_MODEL_GENERATION` |
-| `routing` | pipeline router / query rewrite | `RAG_MODEL_ROUTING` |
-| `light` | chit-chat replies, history summaries (cheap, **non-reasoning**) | `RAG_MODEL_LIGHT` |
-| `embedding` | query embedding (dimension is an ingestion-compatibility invariant, not a preference) | `RAG_EMBEDDING_MODEL` |
+| `generation` | agentic loop, answer synthesis | Organization task chain / default gateway catalog |
+| `routing` | pipeline router / query rewrite | Organization task chain / default gateway catalog |
+| `light` | chit-chat replies, history summaries | Organization task chain / default gateway catalog |
+| `embedding` | query embedding | `services/ai/config.py`; dimension remains `RAG_EMBEDDING_DIMENSIONS` |
 
 ---
 
@@ -327,8 +332,10 @@ sequenceDiagram
     O-->>U: SSE events (step, done)
 ```
 
-The **provider seam** (`services/ai/gateways/`) is a `BaseGateway` ABC with a registry
-keyed by `AI_GATEWAY_PROVIDER` (Nebius, and a scripted `mock` for evaluation).
+The **provider seam** (`services/ai/gateways/`) is a `BaseGateway` ABC backed by a
+generic OpenAI-compatible adapter. Gateway URLs, encrypted API keys, and
+provider names are managed in the Platform Admin UI and stored in the database.
+A scripted `mock` gateway is reserved for evaluation.
 `complete()` accepts OpenAI-format `tools`/`tool_choice` — the agentic loop depends on it.
 
 ---
@@ -510,14 +517,15 @@ instead of pass; mock and live baselines are pinned separately; and a cost budge
 
 ## 8. Configuration matrix
 
-Everything is env-driven; each service loads its own `.env` (copy the `.env.example`):
+Runtime settings are env-driven; AI gateways and model catalogs are managed in
+the database. Each service loads its own `.env` (copy the `.env.example`):
 
 | Area | Backend | Document service | Evaluation |
 |---|---|---|---|
-| LLM provider | `AI_GATEWAY_PROVIDER` (+ key/base URL) | — | `EVAL_JUDGE_*` (separate judge model) |
+| LLM provider | Platform Admin > AI Gateways (DB) | — | `AI_GATEWAY_PROVIDER=mock` for mock mode; `EVAL_JUDGE_*` for judge |
 | Model gateway | `RAG_GATEWAY_MAX_RETRIES`, `RAG_GATEWAY_RETRY_BASE_S`, `RAG_GATEWAY_TOTAL_TIMEOUT` | — | recorded in `run_meta` |
-| AI credits | `RAG_MODEL_PRICES` (`provider:model` price table) | shares the same env | — |
-| Embeddings | `RAG_EMBEDDING_MODEL`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `VECTOR_DIMENSION` | — |
+| AI credits | Model catalog prices (DB) | `RAG_MODEL_PRICES` (worker pricing) | — |
+| Embeddings | `services/ai/config.py`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `VECTOR_DIMENSION` | — |
 | Routing | `RAG_MODE` (agentic/pipeline), `RAG_ROUTER` | — | recorded in `run_meta` |
 | Storage | `R2_*` (or `R2_ENDPOINT_URL` for any S3-compatible store) | shares the same store | — |
 | MCP | `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |

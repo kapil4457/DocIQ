@@ -186,11 +186,10 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
         "mode": mode,
         "suite": suite_name,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        # Reproducibility: record which models/config produced these results.
-        "response_model": _backend_env("RAG_RESPONSE_MODEL"),
+        # RAG model selection is database-managed.
+        "model_config_source": "database",
         "rag_mode": _backend_env("RAG_MODE"),
         "rag_router": _backend_env("RAG_ROUTER"),
-        "embedding_model": _backend_env("RAG_EMBEDDING_MODEL"),
         "embedding_dimensions": _backend_env("RAG_EMBEDDING_DIMENSIONS"),
         "semantic_cache_bypass": _backend_env("RAG_CACHE_BYPASS"),
         "judge_model": CONF.judge_model,

@@ -144,7 +144,6 @@ class RagPostgresIntegration(unittest.TestCase):
             SimpleNamespace(
                 max_output_tokens=100,
                 temperature=0.0,
-                response_model="integration-test-model",
             ),
         ).generate(
             query="What is the notice period?",

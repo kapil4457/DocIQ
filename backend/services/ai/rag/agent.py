@@ -704,8 +704,8 @@ class AgenticRagService:
         messages.append({"role": "user", "content": first_content})
 
         pt_total = ct_total = 0
-        last_model = config.response_model
-        last_provider = config.gateway_provider
+        last_model = ""
+        last_provider = self.gateway.provider_name
         asked_question: str | None = None
         final_answer: str | None = None
         final_nos: set[int] = set()
@@ -1078,7 +1078,7 @@ class AgenticRagService:
                             if vec is None:
                                 vec = self.gateway.embed_query(
                                     t,
-                                    model=config.embedding_model,
+                                    model=None,
                                     timeout=config.embedding_timeout,
                                     dimensions=config.embedding_dimensions,
                                 )
@@ -1643,7 +1643,7 @@ class AgenticRagService:
         try:
             embedding = self.gateway.embed_query(
                 query,
-                model=config.embedding_model,
+                model=None,
                 timeout=config.embedding_timeout,
                 dimensions=config.embedding_dimensions,
             )

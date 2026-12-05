@@ -38,11 +38,9 @@ class AiGatewayRegistry(Base, AuditMixin):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)  # nebius, openrouter, …
     display_name: Mapped[str] = mapped_column(String(64), nullable=False)
-    # OpenAI-compatible endpoint; used by the generic adapter when the
-    # gateway's key is DB-stored (env keys still take precedence for the
-    # provider the backend booted with).
+    # OpenAI-compatible endpoint configured by a platform super admin.
     base_url: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    # Encrypted (Fernet, same scheme as MCP credentials). Null = use env key.
+    # Encrypted (Fernet, same scheme as MCP credentials).
     api_key_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Marks the gateway new orgs are seeded with.
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

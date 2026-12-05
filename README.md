@@ -75,7 +75,7 @@ flowchart LR
         PG[("PostgreSQL + pgvector<br/>tenancy · documents · chunks<br/>audit trail · credit ledger")]
         OBJ[("S3-compatible storage<br/>(R2 / MinIO)")]
         MCP["User's MCP servers<br/>HTTP/SSE only"]
-        LLM["LLM providers<br/>(Nebius · OpenAI-compatible)"]
+        LLM["LLM APIs<br/>(OpenAI-compatible)"]
     end
     UI -- "HTTPS + SSE" --> API
     EVAL -- "HTTP (like a real client)" --> API
@@ -233,19 +233,18 @@ flowchart TB
     class RESULT done
 ```
 
-**Task → model mapping** (env-driven, all falling back to `RAG_RESPONSE_MODEL`):
-
-Every generation task runs the same 3-layer chain of cheap-tier models
-(≤ $0.60/M output; the primary is `RAG_RESPONSE_MODEL`; `RAG_FALLBACK_<TASK>`
-overrides per task, `"none"` opts out; embedding never falls back — the
-vector-space dimension is an invariant):
+**Task → model mapping** is managed in Platform Admin. Organization task
+chains select models from the database catalog; unconfigured tasks use the
+active default gateway's eligible catalog models. The query embedding model
+is fixed in `backend/services/ai/config.py` because changing it changes the
+vector space:
 
 | Task | Serves | Chain |
 |---|---|---|
-| `generation` | agentic loop, answer synthesis | Qwen3-30B-A3B-Instruct → gpt-oss-120b → GLM-5.3-Flash |
-| `routing` | pipeline router / query rewrite | same chain |
-| `light` | chit-chat replies, history summaries | same chain |
-| `embedding` | query embedding | Qwen3-Embedding-8B only |
+| `generation` | agentic loop, answer synthesis | Organization chain / default gateway catalog |
+| `routing` | pipeline router / query rewrite | Organization chain / default gateway catalog |
+| `light` | chit-chat replies, history summaries | Organization chain / default gateway catalog |
+| `embedding` | query embedding | `backend/services/ai/config.py`; dimension is configured separately |
 
 ---
 
@@ -339,8 +338,10 @@ sequenceDiagram
     O-->>U: SSE events (step, done)
 ```
 
-The **provider seam** (`services/ai/gateways/`) is a `BaseGateway` ABC with a registry
-keyed by `AI_GATEWAY_PROVIDER` (Nebius, and a scripted `mock` for evaluation).
+The **provider seam** (`services/ai/gateways/`) is a `BaseGateway` ABC backed by a
+generic OpenAI-compatible adapter. Gateway URLs, encrypted API keys, and
+provider names are managed in the Platform Admin UI and stored in the database.
+A scripted `mock` gateway is reserved for evaluation.
 `complete()` accepts OpenAI-format `tools`/`tool_choice` — the agentic loop depends on it.
 
 ---
@@ -522,14 +523,15 @@ instead of pass; mock and live baselines are pinned separately; and a cost budge
 
 ## 8. Configuration matrix
 
-Everything is env-driven; each service loads its own `.env` (copy the `.env.example`):
+Runtime settings are env-driven; AI gateways and model catalogs are managed in
+the database. Each service loads its own `.env` (copy the `.env.example`):
 
 | Area | Backend | Document service | Evaluation |
 |---|---|---|---|
-| LLM provider | `AI_GATEWAY_PROVIDER` (+ key/base URL) | — | `EVAL_JUDGE_*` (separate judge model) |
-| Model gateway | `RAG_MODEL_<TASK>`, `RAG_FALLBACK_<TASK>` (3-layer chains, all cheap-tier) | — | recorded in `run_meta` |
-| AI credits | `RAG_MODEL_PRICES` (`provider:model` price table) | shares the same env | — |
-| Embeddings | `RAG_EMBEDDING_MODEL`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `VECTOR_DIMENSION` | — |
+| LLM provider | Platform Admin > AI Gateways (DB) | — | `AI_GATEWAY_PROVIDER=mock` for mock mode; `EVAL_JUDGE_*` for judge |
+| Model gateway | Per-organization chains in Platform Admin (DB) | — | recorded in `run_meta` |
+| AI credits | Model catalog prices (DB) | Worker-specific `RAG_MODEL_PRICES` (keep aligned manually) | — |
+| Embeddings | `backend/services/ai/config.py`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `VECTOR_DIMENSION` | — |
 | Routing | `RAG_MODE` (agentic/pipeline), `RAG_ROUTER` | — | recorded in `run_meta` |
 | Storage | `R2_*` (or `R2_ENDPOINT_URL` for any S3-compatible store) | shares the same store | — |
 | MCP | `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |

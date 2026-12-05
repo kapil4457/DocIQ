@@ -32,7 +32,7 @@ _SYSTEM = (
 class LLMIntentClassifier(BaseIntentClassifier):
     name = "llm"
 
-    def __init__(self, gateway, model: str) -> None:
+    def __init__(self, gateway, model: str | None = None) -> None:
         self.gateway = gateway
         self.model = model
 

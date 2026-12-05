@@ -176,6 +176,7 @@ class RagOrchestrator:
         """Full RAG turn. Returns the persisted assistant ChatMessage."""
         config = self.config
         gateway = self._gateway_lazy()
+        gateway_provider = gateway.provider_name
 
         # 1. Persist the user query FIRST (crash-safe audit trail).
         user_message = ChatMessage(
@@ -217,8 +218,8 @@ class RagOrchestrator:
                     content=guardrails.refusal_text(),
                     intent=intent_label,
                     latency_ms=int((time.perf_counter() - started) * 1000),
-                    model=config.response_model,
-                    provider=config.gateway_provider,
+                    model=None,
+                    provider=gateway_provider,
                     status="complete",
                     metadata_json={"guardrails": {
                         "input": {"violations": input_screen.violations},
@@ -445,8 +446,8 @@ class RagOrchestrator:
                         "sources": [],
                     },
                     intent=intent_label,
-                    model=config.embedding_model,
-                    provider=config.gateway_provider,
+                    model=None,
+                    provider=gateway_provider,
                     status="complete",
                 )
                 assistant = ChatMessage(
@@ -459,8 +460,8 @@ class RagOrchestrator:
                     intent=intent_label,
                     latency_ms=int((time.perf_counter() - started) * 1000),
                     status="complete",
-                    model=config.response_model,
-                    provider=config.gateway_provider,
+                    model=None,
+                    provider=gateway_provider,
                 )
                 db.add(retrieval_row)
                 db.add(assistant)
@@ -515,8 +516,8 @@ class RagOrchestrator:
                     ],
                 },
                 intent=intent_label,
-                model=config.embedding_model,
-                provider=config.gateway_provider,
+                model=None,
+                provider=gateway_provider,
                 status="complete",
             )
             assistant = ChatMessage(
@@ -571,8 +572,8 @@ class RagOrchestrator:
                 intent=intent_label,
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 status="failed",
-                model=config.response_model,
-                provider=config.gateway_provider,
+                model=None,
+                provider=gateway_provider,
                 metadata_json={"error": str(exc)[:500]},
             )
             db.add(assistant)
@@ -593,7 +594,7 @@ class RagOrchestrator:
         config = self.config
         return gateway.embed_query(
             standalone,
-            model=config.embedding_model,
+            model=None,
             timeout=config.embedding_timeout,
             dimensions=config.embedding_dimensions,
         )
@@ -620,9 +621,10 @@ class RagOrchestrator:
         embedding = None
         try:
             gateway = self._gateway_lazy()
+            gateway_provider = gateway.provider_name
             embedding = gateway.embed_query(
                 query,
-                model=config.embedding_model,
+                model=None,
                 timeout=config.embedding_timeout,
                 dimensions=config.embedding_dimensions,
             )
@@ -666,8 +668,8 @@ class RagOrchestrator:
                 "sources": sources,
             },
             intent=INTENT_DOCUMENT_QA,
-            model=config.embedding_model,
-            provider=config.gateway_provider,
+            model=None,
+            provider=gateway_provider,
             status="complete",
         )
         assistant = ChatMessage(
@@ -678,8 +680,8 @@ class RagOrchestrator:
             citations={"sources": citations},
             intent=INTENT_DOCUMENT_QA,
             latency_ms=int((time.perf_counter() - started) * 1000),
-            model=payload.get("model") or config.response_model,
-            provider=payload.get("provider") or config.gateway_provider,
+            model=payload.get("model"),
+            provider=payload.get("provider") or gateway_provider,
             status=payload.get("status") or "complete",
             metadata_json={
                 "cache_hit": True,
@@ -825,8 +827,8 @@ class RagOrchestrator:
                     **step["metadata"],
                 },
                 intent="agentic",
-                model=config.response_model,
-                provider=config.gateway_provider,
+                model=result.model,
+                provider=gateway.provider_name,
                 status="complete",
             ))
 
@@ -859,8 +861,8 @@ class RagOrchestrator:
                 "agentic": True,
             },
             intent="agentic",
-            model=config.embedding_model,
-            provider=config.gateway_provider,
+            model=None,
+            provider=gateway.provider_name,
             status="complete",
         ))
 
@@ -1019,7 +1021,7 @@ class RagOrchestrator:
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
             latency_ms=int((time.perf_counter() - started) * 1000),
-            model=result.model or config.response_model,
+            model=result.model,
             provider=result.provider,
             status="complete",
             metadata_json=chit_meta,
@@ -1073,7 +1075,7 @@ class RagOrchestrator:
             try:
                 embedding = gateway.embed_query(
                     sub.sub_query,
-                    model=config.embedding_model,
+                    model=None,
                     timeout=config.embedding_timeout,
                     dimensions=config.embedding_dimensions,
                 )
@@ -1115,8 +1117,8 @@ class RagOrchestrator:
                     ] if retrieval else [],
                 },
                 intent=effective_intent,
-                model=config.embedding_model,
-                provider=config.gateway_provider,
+                model=None,
+                provider=gateway.provider_name,
                 status="complete",
             ))
 

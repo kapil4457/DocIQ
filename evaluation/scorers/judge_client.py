@@ -1,6 +1,6 @@
 """Minimal judge client (OpenAI-format chat completions over httpx).
 
-The judge is a SEPARATE model from RAG_RESPONSE_MODEL by default. Used by
+The judge is a separate model from the database-configured RAG gateway. Used by
 scorers where judgment is genuinely subjective (correctness vs gold, citation
 support, no-invented-changes). All judge usage is cost-tracked."""
 

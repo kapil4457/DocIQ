@@ -1,6 +1,6 @@
 """Model gateway + AI credits tests.
 
-Unit (DB-free): task-based model selection, retry/fallback chains,
+Unit (DB-free): database-configured model selection, retry/fallback chains,
 PolicyGateway usage recording.
 Integration (RUN_DB_TESTS=1): credit allocation, balance, enforcement
 (exhausted → refusal), ledger writes, org rollup.
@@ -20,8 +20,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
-from services.ai.gateway.selection import ModelChoice, default_for_task, resolve_chain
+from services.ai.gateway.selection import ModelChoice
 from services.ai.gateway import resilience
+from services.ai.gateway.policy import PolicyGateway
 
 
 class _FakeGateway(BaseGateway):
@@ -32,6 +33,7 @@ class _FakeGateway(BaseGateway):
         self.calls = 0
         self.text = text
         self.models = []
+        self.embedding_models = []
 
     def complete(self, *, system, messages, max_tokens, temperature, timeout,
                  model, tools=None, tool_choice=None, **kwargs):
@@ -43,27 +45,35 @@ class _FakeGateway(BaseGateway):
                                 completion_tokens=5, provider=self.provider_name)
 
     def embed_query(self, text, model, timeout, dimensions=None):
+        self.embedding_models.append(model)
         return [0.0] * 8
 
 
-class TestModelSelection(unittest.TestCase):
-    """Chains resolve purely from FALLBACK_POOLS — no env vars."""
+class TestDatabaseModelSelection(unittest.TestCase):
+    def setUp(self):
+        self.inner = _FakeGateway()
+        self.gateway = PolicyGateway(
+            self.inner, build_for_provider=lambda provider: self.inner,
+            db_session_factory=lambda: None,
+        )
 
-    def test_pool_provides_three_layer_chain(self):
-        for task in ("generation", "routing", "light"):
-            chain = resolve_chain(task)
-            self.assertEqual(len(chain), 3, f"{task}: {chain}")
-            models = [c.model for c in chain]
-            self.assertEqual(len(set(models)), 3, f"{task}: models must be distinct")
+    def test_completion_uses_database_chain_when_model_is_unset(self):
+        chain = [{"gateway": "db-gateway", "provider": "db-gateway", "model": "db-chat"}]
+        with patch("services.ai.gateway.model_config.resolve_for_org", return_value=chain), \
+                patch("services.ai.gateway.policy._ensure_gateway_active", return_value=True):
+            result = self.gateway.complete(
+                system="", messages=[], max_tokens=8, temperature=0,
+                timeout=1, model=None, task="generation",
+            )
+        self.assertEqual(result.model, "db-chat")
+        self.assertEqual(self.inner.models, ["db-chat"])
 
-    def test_embedding_never_falls_back(self):
-        # dimension invariant: a different embedding model would silently
-        # change the vector space of the index/query
-        self.assertEqual(len(resolve_chain("embedding")), 1)
-
-    def test_primary_is_first_pool_entry(self):
-        self.assertEqual(default_for_task("generation"), "Qwen/Qwen3-30B-A3B-Instruct-2507")
-        self.assertEqual(default_for_task("light"), "Qwen/Qwen3-30B-A3B-Instruct-2507")
+    def test_embedding_uses_code_config_when_model_is_unset(self):
+        with patch("services.ai.config.get_ai_config") as get_config:
+            get_config.return_value.embedding_model = "code-embedding"
+            result = self.gateway.embed_query("query", model=None, timeout=1)
+        self.assertEqual(len(result), 8)
+        self.assertEqual(self.inner.embedding_models, ["code-embedding"])
 
 
 class TestResilience(unittest.TestCase):
@@ -87,11 +97,19 @@ class TestResilience(unittest.TestCase):
                                     temperature=0, timeout=1, model=model)
         return build, call
 
+    def test_empty_chain_does_not_select_a_code_defined_model(self):
+        build, call = self._runner({})
+        with self.assertRaisesRegex(GatewayError, "database-configured model candidates"):
+            resilience.complete_with_resilience(
+                task="generation", build_gateway=build, complete_call=call, chain=[]
+            )
+
     def test_retry_same_candidate_then_success(self):
         g = _FakeGateway(fail_times=1)
         build, call = self._runner({"primary": g})
         result = resilience.complete_with_resilience(
-            task="light", build_gateway=build, complete_call=call)
+            task="light", build_gateway=build, complete_call=call,
+            chain=[ModelChoice(provider="primary", model="primary/model", task="light")])
         self.assertEqual(result.text, "ok")
         self.assertEqual(g.calls, 2)  # one retry
 
@@ -114,7 +132,8 @@ class TestResilience(unittest.TestCase):
         })
         with self.assertRaises(GatewayError) as ctx:
             resilience.complete_with_resilience(
-                task="light", build_gateway=build, complete_call=call)
+                task="light", build_gateway=build, complete_call=call,
+                chain=[ModelChoice(provider="primary", model="primary/model", task="light")])
         self.assertIn("All model candidates failed", str(ctx.exception))
 
     def test_deadline_prevents_fallback_attempts(self):
@@ -395,7 +414,7 @@ class TestPolicyGatewayUsage(unittest.TestCase):
         finally:
             ai_context.clear_ai_request_context()
 
-    def test_seeded_boot_gateway_uses_environment_adapter(self):
+    def test_seeded_default_gateway_uses_database_adapter(self):
         from services.ai.gateway.policy import PolicyGateway
         inner = _FakeGateway()
         inner.provider_name = "nebius"
@@ -407,6 +426,23 @@ class TestPolicyGatewayUsage(unittest.TestCase):
              patch("services.ai.gateway.policy._db_gateway_cached") as db_gateway:
             self.assertIs(
                 gateway._gateway_for({"gateway": "nebius", "provider": "nebius", "model": "m"}),
+                inner,
+            )
+        db_gateway.assert_not_called()
+
+    def test_default_gateway_uses_database_adapter_with_any_provider_name(self):
+        from services.ai.gateway.policy import PolicyGateway
+        inner = _FakeGateway()
+        inner.provider_name = "openai"
+        gateway = PolicyGateway(
+            inner, build_for_provider=lambda provider: _FakeGateway(),
+            db_session_factory=lambda: None,
+        )
+        with patch("services.ai.gateway.policy._ensure_gateway_active", return_value=True), \
+             patch("services.ai.gateway.policy._db_gateway_cached") as db_gateway:
+            self.assertIs(
+                gateway._gateway_for(
+                    {"gateway": "nebius", "provider": "nebius", "model": "m"}),
                 inner,
             )
         db_gateway.assert_not_called()
@@ -441,6 +477,7 @@ class TestPolicyGatewayUsage(unittest.TestCase):
             db_session_factory=lambda: None,
         )
         with patch("services.ai.gateway.model_config.resolve_for_org", return_value=chain), \
+             patch("services.ai.gateway.policy._ensure_gateway_active", return_value=False), \
              patch("services.ai.gateway.policy._db_gateway_cached",
                    side_effect={"org-primary": primary, "org-backup": backup}.get):
             result = gateway.complete(

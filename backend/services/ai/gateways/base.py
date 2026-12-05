@@ -1,11 +1,8 @@
 """Base gateway interface for AI generation providers.
 
-Mirrors the provider pattern in document_service: an ABC + a registry keyed
-by config, so adding another AI vendor later is one adapter + one registry
-entry. The `tools` parameter exists from day one as the MCP seam — when tool
-calling lands, gateways that support it pass the tool schemas through and
-return tool_call records; storage of those interactions is handled by the
-chat message layer (category=tool_call/tool_result), not here.
+The `tools` parameter carries OpenAI-format tool schemas through compatible
+providers and returns tool-call records; persistence belongs to the chat
+message layer, not the gateway.
 """
 
 from __future__ import annotations
@@ -80,6 +77,7 @@ class BaseGateway(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def embed_query(self, text: str, model: str, timeout: float) -> list[float]:
+    def embed_query(self, text: str, model: str | None, timeout: float,
+                    dimensions: int | None = None) -> list[float]:
         """Embed one query text; dimension must match the chunk table."""
         raise NotImplementedError

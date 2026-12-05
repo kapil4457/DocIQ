@@ -4,7 +4,7 @@ Policy (industry standard for LLM gateways):
 - A transient failure (provider 429/timeout/5xx) is retried on the SAME
   candidate with exponential backoff — bounded by RAG_GATEWAY_MAX_RETRIES.
 - A candidate that keeps failing is abandoned; the chain advances to the
-  next model/provider from selection.resolve_chain().
+  next model/provider from the database-configured chain.
 - All candidates exhausted → GatewayError with every attempt's reason.
   The orchestrator's existing degradation paths (fail-open routing, agent
   cap fallback) continue to work unchanged on top of this.
@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from typing import Any, Callable
 
 from services.ai.gateways.base import GatewayError
-from services.ai.gateway.selection import ModelChoice, resolve_chain
+from services.ai.gateway.selection import ModelChoice
 
 logger = logging.getLogger("app.ai.gateway.resilience")
 
@@ -59,7 +59,9 @@ def complete_with_resilience(
     failure. Retries happen within a candidate; failures advance the chain.
     """
     attempts: list[str] = []
-    chain = chain if chain is not None else resolve_chain(task)
+    chain = chain or ()
+    if not chain:
+        raise GatewayError(f"No database-configured model candidates for task {task!r}")
     retries = retries_override if retries_override is not None else max_retries()
     base = retry_base_seconds()
 

@@ -85,6 +85,7 @@ class MockScriptedGateway(BaseGateway):
             raw={"finish_reason": "stop", "latency_ms": 0},
         )
 
-    def embed_query(self, text: str, model: str, timeout: float, dimensions: int | None = None) -> list[float]:
+    def embed_query(self, text: str, model: str | None, timeout: float,
+                    dimensions: int | None = None) -> list[float]:
         dim = dimensions or 4096
         return [0.01] * dim

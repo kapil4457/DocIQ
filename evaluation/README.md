@@ -27,7 +27,7 @@ copy .env.example .env  # fill in credentials
 Required env:
 - `EVAL_API_TOKEN` — a pre-minted super-admin access token, OR
 - `EVAL_SUPER_ADMIN_EMAIL` + `EVAL_SUPER_ADMIN_PASSWORD`
-- `EVAL_JUDGE_API_KEY` — judge model key (separate from RAG_RESPONSE_MODEL)
+- `EVAL_JUDGE_API_KEY` — judge model key (separate from the database-configured RAG gateway)
 
 The first run bootstraps a dedicated `_eval-<id>` organization via the API
 and stores its admin credentials in `.eval_state.json` (git-ignored).

@@ -7,11 +7,12 @@ chains, and per-org gateway selection. Org admins never touch model config.
 Resolution for one model call (org, task):
   1. org's task chain (per-org config — models may come from ANY gateway,
      so cross-gateway fallback happens naturally)
-  2. global env/default pool (selection.resolve_chain)
+  2. global chain from the active default gateway's database catalog
 
 All gateways are OpenAI-compatible (one generic adapter, `openai_compat`),
 so the calling code never changes — adding a gateway is data.
-Embedding is never remapped (the vector-space dimension is an invariant).
+Query embedding uses the code-configured model in services/ai/config.py; it
+does not use this catalog for model selection.
 
 Caching: chains resolve per call; a 30s TTL cache keeps it off the hot path
 while making admin changes effective within a minute. Multi-instance safe
@@ -121,23 +122,19 @@ def get_default_gateway(db: Session) -> AiGatewayRegistry:
 
 
 def seed_default_gateway(db: Session, *, actor_id: uuid.UUID) -> AiGatewayRegistry:
-    """Idempotent: the nebius gateway + its cheap-tier models. Called at boot
-    (or first admin visit). The gateway's api_key comes from env (NEBIUS_API_KEY)."""
+    """Seed the default gateway catalog; credentials are added in the admin UI."""
     row = db.execute(select(AiGatewayRegistry).where(AiGatewayRegistry.name == "nebius")).scalar_one_or_none()
     if row is None:
         row = AiGatewayRegistry(name="nebius", display_name="Nebius", base_url=None,
                                 is_default=True)
         db.add(row)
         db.flush()
-        # Leave api_key_encrypted NULL: the nebius adapter reads the env key
-        # for the primary provider; DB-stored keys are for NEW gateways.
     # Seed models under this gateway (idempotent).
     models = [
         ("Qwen/Qwen3-30B-A3B-Instruct-2507", "Qwen3-30B-A3B-Instruct", "chat", True, 0.10, 0.30),
         ("openai/gpt-oss-120b", "GPT-OSS-120B", "chat", True, 0.15, 0.60),
         ("zai-org/GLM-5.3-Flash", "GLM-5.3-Flash", "chat", True, 0.15, 0.50),
         ("google/gemma-3-27b-it", "Gemma-3-27B", "chat", False, 0.10, 0.30),
-        ("Qwen/Qwen3-Embedding-8B", "Qwen3-Embedding-8B", "embedding", True, 0.02, 0.0),
     ]
     for model, display, modality, allowed, inp, outp in models:
         existing = db.execute(
@@ -433,9 +430,34 @@ def resolve_for_org(organization_id: uuid.UUID | None, task: str) -> list[dict]:
 
 
 def _global_chain(task: str) -> list[dict]:
-    from services.ai.gateway.selection import resolve_chain
-    return [{"gateway": None, "provider": c.provider or None, "model": c.model}
-            for c in resolve_chain(task)]
+    if task not in ("generation", "routing", "light"):
+        return []
+    try:
+        from database.db_engine import SessionLocal
+        db = SessionLocal()
+        try:
+            rows = db.execute(
+                select(AiModelCatalog.model, AiGatewayRegistry.name)
+                .join(AiGatewayRegistry, AiGatewayRegistry.id == AiModelCatalog.gateway_id)
+                .where(
+                    AiGatewayRegistry.is_default == True,  # noqa: E712
+                    AiGatewayRegistry.active == True,  # noqa: E712
+                    AiModelCatalog.active == True,  # noqa: E712
+                    AiModelCatalog.allowed == True,  # noqa: E712
+                    AiModelCatalog.modality == "chat",
+                )
+                .order_by(AiModelCatalog.created_at, AiModelCatalog.model)
+            ).all()
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 — configuration failures must not select unconfigured models
+        logger.error("Default model catalog unavailable: %s", exc)
+        return []
+
+    return [
+        {"gateway": gateway_name, "provider": gateway_name, "model": model}
+        for model, gateway_name in rows[:3]
+    ]
 
 
 def _invalidate(organization_id: uuid.UUID) -> None:

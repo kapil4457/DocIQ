@@ -24,6 +24,8 @@ import time
 
 from sqlalchemy import select
 
+from services.ai.config import DEFAULT_EMBEDDING_MODEL
+
 logger = logging.getLogger("app.ai.credits.pricing")
 
 # USD per 1M tokens (input, output). Nebius-scale public pricing for the
@@ -43,7 +45,7 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
     "Qwen/Qwen3-235B-A22B": {"input": 0.20, "output": 0.60},
     "google/gemma-3-27b-it": {"input": 0.10, "output": 0.30},
     # embeddings (input only; price to be confirmed against the console)
-    "Qwen/Qwen3-Embedding-8B": {"input": 0.02, "output": 0.0},
+    DEFAULT_EMBEDDING_MODEL: {"input": 0.02, "output": 0.0},
 }
 
 # Fallback for models missing from both the env table and DEFAULT_PRICES —

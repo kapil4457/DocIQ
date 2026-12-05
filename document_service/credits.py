@@ -6,10 +6,9 @@ appear in the org's billing rollup alongside response-generation spend.
 
 Boundary: this module writes to the SHARED `ai_credit_usage` table via raw
 SQL — the worker never imports backend code; the schema is the contract.
-Pricing is computed here with the same provider:model table semantics the
-backend uses (backend/services/ai/credits/pricing.py), duplicated ONLY as
-the raw pricing JSON source (RAG_MODEL_PRICES env) — the worker reads the
-same env var so both sides agree on prices without sharing code.
+Pricing uses the same provider:model semantics as the backend, but the
+worker reads its own RAG_MODEL_PRICES environment value while the backend
+uses the database model catalog. Keep those price tables aligned manually.
 
 Attribution: the uploader is the version's createdBy (whoever registered the
 document consumes the embedding spend). task='ingestion' distinguishes these

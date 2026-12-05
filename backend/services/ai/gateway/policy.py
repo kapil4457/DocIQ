@@ -22,7 +22,7 @@ from typing import Any, Callable
 from services.ai.credits import service as credits
 from services.ai.gateway import context as ai_context
 from services.ai.gateway.resilience import complete_with_resilience
-from services.ai.gateway.selection import ModelChoice, resolve_chain
+from services.ai.gateway.selection import ModelChoice
 from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
 
 logger = logging.getLogger("app.ai.gateway.policy")
@@ -33,7 +33,9 @@ class AiUsageAccountingError(RuntimeError):
 
 
 class PolicyGateway(BaseGateway):
-    provider_name = "policy"
+    @property
+    def provider_name(self) -> str:
+        return self._inner.provider_name
 
     def __init__(self, inner: BaseGateway,
                  build_for_provider: Callable[[str], BaseGateway],
@@ -57,8 +59,8 @@ class PolicyGateway(BaseGateway):
             gateway_name = candidate.get("gateway")
             provider = candidate.get("provider") or ""
             if gateway_name:
-                if gateway_name == self._inner.provider_name:
-                    _ensure_gateway_active(gateway_name)
+                is_default_gateway = _ensure_gateway_active(gateway_name)
+                if is_default_gateway:
                     return self._inner
                 return _db_gateway_cached(gateway_name)
             if not provider:
@@ -128,10 +130,15 @@ class PolicyGateway(BaseGateway):
             org_id = ctx.organization_id if ctx is not None else None
             chain = model_config.resolve_for_org(org_id, task)
         else:
+            from services.ai.gateway import model_config
+            org_id = ctx.organization_id if ctx is not None else None
             chain = [ModelChoice(provider="", model=model, task=task)]
-            chain += [c for c in resolve_chain(task) if c.model != model]
+            chain += [
+                candidate for candidate in model_config.resolve_for_org(org_id, task)
+                if candidate.get("model") != model
+            ]
         if not chain:
-            chain = resolve_chain(task)
+            raise GatewayError(f"No active {task} models are configured in the database")
 
         # Task-aware timeout: lightweight tasks (chit-chat, summaries) and
         # generation must not hold the UI for the full generation timeout when
@@ -239,25 +246,32 @@ class PolicyGateway(BaseGateway):
             if reservation_id is not None and not call_succeeded and not accounting_failed:
                 self._release_budget(reservation_id)
 
-    def embed_query(self, text: str, model: str, timeout: float,
+    def embed_query(self, text: str, model: str | None, timeout: float,
                     dimensions: int | None = None) -> list[float]:
         ctx = ai_context.get_ai_request_context()
+        from services.ai.config import get_ai_config
+        selected_model = model or get_ai_config().embedding_model
+        candidate = ModelChoice(provider="", model=selected_model, task="embedding")
+
+        gateway = self._gateway_for(candidate)
+        provider = candidate.provider or gateway.provider_name
+
         reservation_id = None
         if ctx is not None:
             from services.ai.credits import pricing
             reservation_id = self._reserve_budget(
                 ctx, pricing.estimate_cost_micros(
-                    self._inner.provider_name, model, len(text), 0))
+                    provider, selected_model, len(text), 0))
         call_succeeded = False
         accounting_failed = False
         try:
-            result = self._inner.embed_query(text, model=model, timeout=timeout,
-                                             dimensions=dimensions)
+            result = gateway.embed_query(text, model=selected_model, timeout=timeout,
+                                         dimensions=dimensions)
             call_succeeded = True
             if ctx is not None:
                 from services.ai.tokens import estimate_tokens
                 if not self._record_usage(
-                    task="embedding", provider=self._inner.provider_name, model=model,
+                    task="embedding", provider=provider, model=selected_model,
                     prompt_tokens=estimate_tokens(text), completion_tokens=0,
                     failed=False, reservation_id=reservation_id):
                     accounting_failed = True
@@ -267,7 +281,7 @@ class PolicyGateway(BaseGateway):
             return result
         except GatewayError as exc:
             if ctx is not None and not self._record_usage(
-                    task="embedding", provider=self._inner.provider_name, model=model,
+                    task="embedding", provider=provider, model=selected_model,
                     prompt_tokens=exc.prompt_tokens or 0,
                     completion_tokens=exc.completion_tokens or 0,
                     failed=True,
@@ -291,20 +305,21 @@ from services.ai.gateways.base import GatewayError  # noqa: E402
 _db_gateway_cache: dict[str, BaseGateway] = {}
 
 
-def _ensure_gateway_active(gateway_name: str) -> None:
+def _ensure_gateway_active(gateway_name: str) -> bool:
     from database.db_engine import SessionLocal
     from database.models.ai_model_config import AiGatewayRegistry
 
     db = SessionLocal()
     try:
         row = db.execute(
-            __import__("sqlalchemy", fromlist=["select"]).select(AiGatewayRegistry.active)
+            __import__("sqlalchemy", fromlist=["select"]).select(AiGatewayRegistry)
             .where(AiGatewayRegistry.name == gateway_name)
         ).scalar_one_or_none()
     finally:
         db.close()
-    if row is not True:
+    if row is None or not row.active:
         raise GatewayError(f"Gateway {gateway_name!r} is missing or inactive")
+    return bool(row.is_default)
 
 
 def _db_gateway_cached(gateway_name: str) -> BaseGateway:

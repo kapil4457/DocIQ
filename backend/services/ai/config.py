@@ -1,8 +1,4 @@
-"""AI gateway / RAG configuration, read from environment.
-
-All knobs are env-driven so the deployment can switch providers (Nebius,
-future gateways; Jev vs LLM classifier) without code changes.
-"""
+"""AI gateway / RAG configuration, read from environment."""
 
 import os
 from dataclasses import dataclass
@@ -16,6 +12,8 @@ from dotenv import load_dotenv
 # get_ai_config() freezes an empty key into the lru_cache for the process.
 from pathlib import Path
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-8B"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -38,13 +36,9 @@ def _env_bool(name: str, default: str = "false") -> bool:
 
 @dataclass(frozen=True)
 class AIConfig:
-    # --- Generation gateway ---
-    gateway_provider: str = os.getenv("AI_GATEWAY_PROVIDER", "nebius")
-    nebius_api_key: str = os.getenv("NEBIUS_API_KEY", "")
-    nebius_base_url: str = os.getenv("NEBIUS_BASE_URL", "https://api.studio.nebius.ai/v1")
-    response_model: str = os.getenv(
-        "RAG_RESPONSE_MODEL", "google/gemma-3-27b-it"
-    )
+    # Compatibility switch for the evaluation-only mock adapter. All real
+    # gateways are resolved from the database.
+    gateway_mode: str = os.getenv("AI_GATEWAY_PROVIDER", "database")
     generation_timeout: float = _env_float("RAG_GENERATION_TIMEOUT", 120.0)
     max_output_tokens: int = _env_int("RAG_MAX_OUTPUT_TOKENS", 2000)
     temperature: float = _env_float("RAG_TEMPERATURE", 0.2)
@@ -70,8 +64,8 @@ class AIConfig:
     #             intent classifier (Jev → LLM fallback).
     rag_router: str = os.getenv("RAG_ROUTER", "unified")
 
-    # --- Query embedding (must match the chunk table's model + dimension) ---
-    embedding_model: str = os.getenv("RAG_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B")
+    # --- Query embedding (fixed in code; dimension is a schema invariant) ---
+    embedding_model: str = DEFAULT_EMBEDDING_MODEL
     embedding_dimensions: int = _env_int("RAG_EMBEDDING_DIMENSIONS", 4096)
     embedding_timeout: float = _env_float("RAG_EMBEDDING_TIMEOUT", 60.0)
 

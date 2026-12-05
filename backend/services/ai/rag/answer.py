@@ -183,7 +183,7 @@ class AnswerService:
             citations=citations,
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
-            model=result.model or self.config.response_model,
+            model=result.model,
             provider=result.provider,
             citations_complete=complete,
             needs_info=needs_info,
@@ -410,7 +410,7 @@ def synthesize_answers(
             citations=[],
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
-            model=result.model or config.response_model,
+            model=result.model,
             provider=result.provider,
             citations_complete=True,
         )
@@ -431,7 +431,7 @@ def synthesize_answers(
         citations=citations,
         prompt_tokens=result.prompt_tokens,
         completion_tokens=result.completion_tokens,
-        model=result.model or config.response_model,
+        model=result.model,
         provider=result.provider,
         citations_complete=complete,
     )

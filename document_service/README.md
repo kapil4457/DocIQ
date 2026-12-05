@@ -74,8 +74,9 @@ uploaded → security_running → ingesting → available
   embedding tokens) to `document_versions.extraction_metrics` JSONB — and the
   embedding spend is ledgered to `ai_credit_usage` (task=`ingestion`,
   attributed to the uploader) so org billing sees ingestion cost alongside
-  response-generation cost. Prices come from the shared `RAG_MODEL_PRICES`
-  env (provider:model key); see the root README's credits section.
+  response-generation cost. Worker ingestion prices come from its own
+  `RAG_MODEL_PRICES` env (provider:model key); backend generation prices come
+  from the database model catalog, so keep the two price tables aligned.
 
 ## Configuration (via `.env`)
 

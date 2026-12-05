@@ -1,24 +1,11 @@
-"""Gateway registry — keyed by AI_GATEWAY_PROVIDER, built once per process."""
+"""Gateway construction — OpenAI-compatible adapters, cached per process."""
 
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Callable
+from typing import Any
 
-from services.ai.config import get_ai_config
-from services.ai.gateways.base import BaseGateway, GatewayError
-
-_BUILDERS: dict[str, Callable[[], BaseGateway]] = {}
-
-
-def _register_nebius() -> BaseGateway:
-    from services.ai.gateways.nebius import NebiusGateway
-
-    config = get_ai_config()
-    return NebiusGateway(api_key=config.nebius_api_key, base_url=config.nebius_base_url)
-
-
-_BUILDERS["nebius"] = _register_nebius
+from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
 
 
 def _register_mock_scripted() -> BaseGateway:
@@ -26,9 +13,54 @@ def _register_mock_scripted() -> BaseGateway:
     return MockScriptedGateway()
 
 
-# Evaluation-only: AI_GATEWAY_PROVIDER=mock activates the scripted gateway
-# (evaluation run <suite> --mode mock). Never for production traffic.
-_BUILDERS["mock"] = _register_mock_scripted
+def _resolve_default_gateway() -> BaseGateway:
+    from sqlalchemy import select
+
+    from database.db_engine import SessionLocal
+    from database.models.ai_model_config import AiGatewayRegistry
+    from services.ai.gateways.base import GatewayError
+
+    db = SessionLocal()
+    try:
+        name = db.execute(
+            select(AiGatewayRegistry.name).where(
+                AiGatewayRegistry.is_default.is_(True),
+                AiGatewayRegistry.active.is_(True),
+            )
+        ).scalar_one_or_none()
+    finally:
+        db.close()
+    if not name:
+        raise GatewayError("No active default AI gateway is configured in the database")
+
+    from services.ai.gateway.policy import _db_gateway_cached
+    return _db_gateway_cached(name)
+
+
+class DatabaseDefaultGateway(BaseGateway):
+    """Resolve the current database default gateway when each call is made."""
+
+    @property
+    def provider_name(self) -> str:
+        return _resolve_default_gateway().provider_name
+
+    def complete(self, *, system: str, messages: list[dict[str, str]],
+                 max_tokens: int, temperature: float, timeout: float,
+                 model: str, tools: list[dict[str, Any]] | None = None,
+                 tool_choice: Any = None) -> GenerationResult:
+        return _resolve_default_gateway().complete(
+            system=system, messages=messages, max_tokens=max_tokens,
+            temperature=temperature, timeout=timeout, model=model,
+            tools=tools, tool_choice=tool_choice,
+        )
+
+    def embed_query(self, text: str, model: str | None, timeout: float,
+                    dimensions: int | None = None) -> list[float]:
+        if not model:
+            raise GatewayError("Embedding model must be resolved from the database catalog")
+        return _resolve_default_gateway().embed_query(
+            text, model, timeout, dimensions=dimensions,
+        )
 
 
 def build_generation_gateway() -> BaseGateway:
@@ -41,31 +73,26 @@ def build_generation_gateway() -> BaseGateway:
 
 
 def build_for_provider(provider: str) -> BaseGateway:
-    """Build (and cache) a gateway for a SPECIFIC provider — used by the
-    policy gateway to route fallback candidates to other providers."""
-    return _build_for_provider_cached(provider)
+    """Resolve a database-configured gateway by its registry name."""
+    if provider == "mock":
+        return _register_mock_scripted_cached()
+    from services.ai.gateway.policy import _db_gateway_cached
+    return _db_gateway_cached(provider)
 
 
 @lru_cache
-def _build_for_provider_cached(provider: str) -> BaseGateway:
-    factory = _BUILDERS.get(provider)
-    if factory is None:
-        raise GatewayError(
-            f"Unknown AI provider {provider!r} (available: {', '.join(sorted(_BUILDERS))})"
-        )
-    return factory()
+def _register_mock_scripted_cached() -> BaseGateway:
+    return _register_mock_scripted()
 
 
 @lru_cache
 def _build_gateway() -> BaseGateway:
-    config = get_ai_config()
-    factory = _BUILDERS.get(config.gateway_provider)
-    if factory is None:
-        raise GatewayError(
-            f"Unknown AI_GATEWAY_PROVIDER {config.gateway_provider!r} "
-            f"(available: {', '.join(sorted(_BUILDERS))})"
-        )
-    inner = factory()
+    from services.ai.config import get_ai_config
+    inner = (
+        _register_mock_scripted_cached()
+        if get_ai_config().gateway_mode == "mock"
+        else DatabaseDefaultGateway()
+    )
     from database.db_engine import SessionLocal
     from services.ai.gateway.policy import PolicyGateway
     return PolicyGateway(inner, build_for_provider, SessionLocal)

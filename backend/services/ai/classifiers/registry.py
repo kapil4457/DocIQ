@@ -8,6 +8,7 @@ from functools import lru_cache
 from services.ai.classifiers.base import (
     BaseIntentClassifier,
     ClassificationResult,
+    INTENT_CHIT_CHAT,
     INTENT_DOCUMENT_QA,
     normalize_intent,
 )
@@ -37,9 +38,9 @@ def build_intent_classifier() -> BaseIntentClassifier:
         from services.ai.gateways.registry import build_generation_gateway
 
         classifier = LLMIntentClassifier(
-            gateway=build_generation_gateway(), model=config.response_model
+            gateway=build_generation_gateway()
         )
-        logger.info("Intent classifier: LLM (%s)", config.response_model)
+        logger.info("Intent classifier: LLM (database-selected model)")
         return classifier
     # No classifier configured — passthrough: everything is document_qa.
     return _PassthroughClassifier()
@@ -120,11 +121,10 @@ def get_llm_fallback_classifier() -> BaseIntentClassifier | None:
         from services.ai.classifiers.llm import LLMIntentClassifier
         from services.ai.gateways.registry import build_generation_gateway
 
-        config = get_ai_config()
         classifier = LLMIntentClassifier(
-            gateway=build_generation_gateway(), model=config.response_model
+            gateway=build_generation_gateway()
         )
-        logger.info("LLM fallback intent classifier ready (%s)", config.response_model)
+        logger.info("LLM fallback intent classifier ready (database-selected model)")
         return classifier
     except Exception as exc:
         logger.warning("LLM fallback classifier unavailable (%s)", exc)

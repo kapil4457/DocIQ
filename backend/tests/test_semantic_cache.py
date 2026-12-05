@@ -68,7 +68,6 @@ class TestResponseCacheEligibility(unittest.TestCase):
         config = SimpleNamespace(
             semantic_cache_enabled=True,
             semantic_cache_bypass=False,
-            embedding_model="test-embedding",
             embedding_timeout=1.0,
             embedding_dimensions=3,
         )
