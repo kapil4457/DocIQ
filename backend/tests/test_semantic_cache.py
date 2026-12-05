@@ -151,18 +151,23 @@ if os.getenv("RUN_DB_TESTS") == "1":
     from database.models.document_version import (  # noqa: E402
         DocumentVersion, DocumentVersionStatus, MediaType,
     )
-    from database.models.semantic_cache import SemanticCache as SemanticCacheModel  # noqa: E402
+    from database.models.semantic_cache import (  # noqa: E402
+        SEMANTIC_CACHE_DIMENSION,
+        SemanticCache as SemanticCacheModel,
+    )
 
     init_db()
 
-    DIM = 8  # synthetic vectors; the table uses the real dimension in prod
+    DIM = SEMANTIC_CACHE_DIMENSION
+
+    def _vector(prefix: list[float]) -> list[float]:
+        if len(prefix) > DIM:
+            raise ValueError(f"test vector has {len(prefix)} values; maximum is {DIM}")
+        return prefix + [0.0] * (DIM - len(prefix))
 
     class _FakeCfg:
         semantic_cache_enabled = True
         semantic_cache_bypass = False
-        # accept anything so 8-dim synthetic vectors pass; the real table
-        # still holds 4096-dim embeddings written with full vectors in prod
-        semantic_cache_threshold = 1.1
         semantic_cache_max_entries = 500
 
     def _tenant(db) -> tuple:
@@ -218,11 +223,11 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
         def test_exact_hit_and_tenant_isolation(self):
             self._seed_document(self.ws)
-            self._store("What is the notice period?", [0.1] * DIM)
+            self._store("What is the notice period?", _vector([0.1]))
 
             hit, sim = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
-                query="What is the notice period?", query_embedding=[0.2] * DIM)
+                query="What is the notice period?", query_embedding=_vector([0.2]))
             self.assertIsNotNone(hit)
             self.assertEqual(hit.response_payload["content"], "answer for What is the notice period?")
             self.assertEqual(sim, 1.0)
@@ -232,8 +237,8 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
         def test_semantic_match_within_threshold(self):
             self._seed_document(self.ws)
-            base = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            similar = [0.99, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            base = _vector([1.0, 0.0])
+            similar = _vector([0.99, 0.02])
             self._store("What is the notice period?", base)
 
             hit, sim = sc.lookup(
@@ -244,8 +249,8 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
         def test_no_semantic_match_for_distant_query(self):
             self._seed_document(self.ws)
-            self._store("What is the notice period?", [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-            distant = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            self._store("What is the notice period?", _vector([1.0, 0.0]))
+            distant = _vector([0.0, 1.0])
             hit, _ = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
                 query="How many vacation days?", query_embedding=distant)
@@ -253,34 +258,34 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
         def test_other_tenant_cannot_read_cache(self):
             self._seed_document(self.ws)
-            self._store("What is the notice period?", [0.1] * DIM)
+            self._store("What is the notice period?", _vector([0.1]))
             other_org, other_ws, _ = _tenant(self.db)
             hit, _ = sc.lookup(
                 self.db, organization_id=other_org.id, workspace_id=other_ws.id,
-                query="What is the notice period?", query_embedding=[0.1] * DIM)
+                query="What is the notice period?", query_embedding=_vector([0.1]))
             self.assertIsNone(hit)
 
         def test_watermark_stales_cache_on_new_version(self):
             self._seed_document(self.ws)
-            self._store("What is the notice period?", [0.1] * DIM)
+            self._store("What is the notice period?", _vector([0.1]))
 
             hit, _ = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
-                query="What is the notice period?", query_embedding=[0.2] * DIM)
+                query="What is the notice period?", query_embedding=_vector([0.2]))
             self.assertIsNotNone(hit)
 
             # a new available version changes the watermark → miss
             self._seed_document(self.ws)
             hit2, _ = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
-                query="What is the notice period?", query_embedding=[0.2] * DIM)
+                query="What is the notice period?", query_embedding=_vector([0.2]))
             self.assertIsNone(hit2)
 
         def test_eviction_keeps_max_entries(self):
             self._seed_document(self.ws)
             with patch("services.ai.rag.semantic_cache.get_ai_config", return_value=_FakeCfg()):
                 for i in range(6):
-                    self._store(f"question number {i}", [float(i)] + [0.0] * (DIM - 1))
+                    self._store(f"question number {i}", _vector([float(i)]))
             count = self.db.execute(
                 sqlalchemy.select(sqlalchemy.func.count())
                 .select_from(SemanticCacheModel)
