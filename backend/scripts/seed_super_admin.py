@@ -12,6 +12,7 @@ Idempotent: if the user already exists, their role/password are updated.
 from __future__ import annotations
 
 import argparse
+import uuid
 
 from database.db_engine import init_db
 from database.models.user import User, UserRole
@@ -33,14 +34,20 @@ def main() -> None:
     try:
         user = db.query(User).filter(User.email == args.email).one_or_none()
         if user is None:
-            user = User(name=args.name, email=args.email,
+            user_id = uuid.uuid4()
+            user = User(id=user_id, name=args.name, email=args.email,
                         password=hash_password(args.password),
                         organizationId=None, role=UserRole.SUPER_ADMIN)
+            # AuditMixin columns are NOT NULL: the first bootstrap user
+            # attributes itself. Set BEFORE flush — the INSERT carries them.
+            user.createdBy = user_id
+            user.modifiedBy = user_id
             db.add(user)
             print(f"created super-admin {args.email}")
         else:
             user.password = hash_password(args.password)
             user.role = UserRole.SUPER_ADMIN
+            user.modifiedBy = user.id
             print(f"updated super-admin {args.email}")
         db.commit()
     finally:
