@@ -1,28 +1,27 @@
 """PolicyGateway — the outermost gateway: task-based model selection,
 retries + fallback, and AI-credit enforcement/ledger.
 
-Wraps any BaseGateway (the provider adapters) and preserves its interface,
-so every call site keeps working; call sites opt INTO task-aware selection
-by passing `task=` and `model=None`. An explicit `model=` is honored as the
-primary candidate (with the task's fallback chain behind it).
+Wraps any BaseGateway (the provider adapters) and preserves its interface.
+Task-aware calls resolve organization-configured chains; an explicit
+`model=` remains supported for callers that intentionally pin a model.
 
 Credits: when an AiRequestContext is set (the orchestrator sets it per
-turn), every complete() call first checks the member's remaining monthly
-credits (refusing with AiCreditsExhaustedError when exhausted) and then
-writes the actual token usage to the ledger. Embeddings are recorded as
-zero-completion rows only when a context exists. Failed calls still bill.
+turn), complete() and embedding calls atomically reserve estimated spend
+before contacting a provider, then replace the reservation with actual
+usage in the ledger. Calls without a context are not tenant-attributed.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Callable
 
 from services.ai.credits import service as credits
 from services.ai.gateway import context as ai_context
 from services.ai.gateway.resilience import complete_with_resilience
-from services.ai.gateway.selection import ModelChoice, default_for_task, resolve_chain
+from services.ai.gateway.selection import ModelChoice, resolve_chain
 from services.ai.gateways.base import BaseGateway, GenerationResult
 
 logger = logging.getLogger("app.ai.gateway.policy")
@@ -53,6 +52,8 @@ class PolicyGateway(BaseGateway):
             gateway_name = candidate.get("gateway")
             provider = candidate.get("provider") or ""
             if gateway_name:
+                if gateway_name == self._inner.provider_name:
+                    return self._inner
                 return _db_gateway_cached(gateway_name)
             if not provider:
                 return self._inner
@@ -64,17 +65,39 @@ class PolicyGateway(BaseGateway):
 
     def _record_usage(self, *, task: str, provider: str, model: str,
                       prompt_tokens: int, completion_tokens: int,
-                      failed: bool) -> None:
+                      failed: bool,
+                      reservation_id=None) -> bool:
         ctx = ai_context.get_ai_request_context()
         if ctx is None:
-            return
-        db = self._db_session_factory()
+            return False
+        db = None
         try:
-            credits.record_usage(
+            db = self._db_session_factory()
+            return credits.record_usage(
                 db, organization_id=ctx.organization_id, user_id=ctx.user_id,
                 task=task, provider=provider or "unknown", model=model or "unknown",
                 prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                failed=failed)
+                failed=failed, reservation_id=reservation_id)
+        except Exception as exc:  # noqa: BLE001 — usage accounting is best-effort
+            logger.error("AI credit ledger write FAILED (usage not recorded!): %s", exc)
+            return False
+        finally:
+            if db is not None:
+                db.close()
+
+    def _reserve_budget(self, ctx, estimated_micros: int):
+        db = self._db_session_factory()
+        try:
+            return credits.reserve_budget(
+                db, organization_id=ctx.organization_id, user_id=ctx.user_id,
+                estimated_micros=estimated_micros)
+        finally:
+            db.close()
+
+    def _release_budget(self, reservation_id) -> None:
+        db = self._db_session_factory()
+        try:
+            credits.release_reservation(db, reservation_id)
         finally:
             db.close()
 
@@ -85,19 +108,16 @@ class PolicyGateway(BaseGateway):
                  model: str | None, tools: list[dict[str, Any]] | None = None,
                  tool_choice: Any = None, task: str = "generation") -> GenerationResult:
         ctx = ai_context.get_ai_request_context()
-        if ctx is not None:
-            # Estimate-based enforcement BEFORE the call: the call's estimated
-            # cost (prompt chars/4 heuristic + full output cap) must fit the
-            # remaining monthly budget. Actuals are recorded after the call;
-            # overshoot is bounded by one call's estimate error, not the turn.
-            from services.ai.credits import pricing
-            prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
-            estimated = pricing.estimate_cost_micros(
-                "", model or default_for_task(task),
-                prompt_chars, max_tokens)
-            self._assert_can_afford(ctx, estimated)
+
+        if model is None:
+            from services.ai.gateway import model_config
+            org_id = ctx.organization_id if ctx is not None else None
+            chain = model_config.resolve_for_org(org_id, task)
         else:
-            estimated = 0
+            chain = [ModelChoice(provider="", model=model, task=task)]
+            chain += [c for c in resolve_chain(task) if c.model != model]
+        if not chain:
+            chain = resolve_chain(task)
 
         # Task-aware timeout: lightweight tasks (chit-chat, summaries) and
         # generation must not hold the UI for the full generation timeout when
@@ -115,69 +135,87 @@ class PolicyGateway(BaseGateway):
             except ValueError:
                 timeout = min(float(timeout), 30.0 if task == "light" else 45.0)
 
+        try:
+            total_timeout = max(0.1, float(os.getenv("RAG_GATEWAY_TOTAL_TIMEOUT", "120")))
+        except ValueError:
+            total_timeout = 120.0
+        deadline = time.monotonic() + total_timeout
+
         def _call(candidate, chosen_model: str) -> GenerationResult:
             gateway = self._gateway_for(candidate)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GatewayError("Total gateway deadline exceeded")
             return gateway.complete(
                 system=system, messages=messages, max_tokens=max_tokens,
-                temperature=temperature, timeout=timeout, model=chosen_model,
+                temperature=temperature, timeout=min(timeout, remaining), model=chosen_model,
                 tools=tools, tool_choice=tool_choice,
             )
 
-        if model is None:
-            # Gateway-aware chain: org's primary gateway → its fallback gateway
-            # → global pool (platform super admin configures everything).
-            from services.ai.gateway import model_config
-            org_id = ctx.organization_id if ctx is not None else None
-            org_chain = model_config.resolve_for_org(org_id, task)
-            if org_chain and org_chain[0].get("model"):
-                chain = org_chain
-        else:
-            # Explicit model: honor it as primary, fall back per the task chain.
-            chain = [ModelChoice(provider="", model=model, task=task)]
-            chain += [c for c in resolve_chain(task) if c.model != model]
+        reservation_id = None
+        if ctx is not None:
+            from services.ai.credits import pricing
+
+            prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
+            estimates = []
+            for candidate in chain:
+                if isinstance(candidate, dict):
+                    provider = candidate.get("gateway") or candidate.get("provider") or self._inner.provider_name
+                    candidate_model = candidate["model"]
+                else:
+                    provider = candidate.provider or self._inner.provider_name
+                    candidate_model = candidate.model
+                estimates.append(pricing.estimate_cost_micros(
+                    provider, candidate_model, prompt_chars, max_tokens))
+            reservation_id = self._reserve_budget(ctx, max(estimates, default=0))
 
         # Light tasks fail fast to their fallback chain (no same-model retry):
         # during a provider hang, 2 retries x timeout would hold the UI ~90s
         # before fallback ever fired.
         retries_override = 0 if task == "light" else None
-        result = complete_with_resilience(
-            task=task, build_gateway=self._gateway_for, complete_call=_call,
-            chain=chain, retries_override=retries_override,
-            on_fallback=lambda frm, to: logger.warning(
-                "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
-        self._record_usage(
-            task=task, provider=result.provider, model=result.model,
-            prompt_tokens=result.prompt_tokens or 0,
-            completion_tokens=result.completion_tokens or 0,
-            failed=False,
-        )
-        return result
-
-    def _assert_can_afford(self, ctx, estimated_micros: int) -> None:
-        db = self._db_session_factory()
+        call_succeeded = False
         try:
-            credits.assert_can_afford(
-                db, organization_id=ctx.organization_id, user_id=ctx.user_id,
-                estimated_micros=estimated_micros)
+            result = complete_with_resilience(
+                task=task, build_gateway=self._gateway_for, complete_call=_call,
+                chain=chain, retries_override=retries_override, deadline=deadline,
+                on_fallback=lambda frm, to: logger.warning(
+                    "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
+            call_succeeded = True
+            self._record_usage(
+                task=task, provider=result.provider, model=result.model,
+                prompt_tokens=result.prompt_tokens or 0,
+                completion_tokens=result.completion_tokens or 0,
+                failed=False, reservation_id=reservation_id,
+            )
+            return result
         finally:
-            db.close()
+            if reservation_id is not None and not call_succeeded:
+                self._release_budget(reservation_id)
 
     def embed_query(self, text: str, model: str, timeout: float,
                     dimensions: int | None = None) -> list[float]:
-        result = self._inner.embed_query(text, model=model, timeout=timeout,
-                                         dimensions=dimensions)
-        # Query-time embeddings are part of response-generation spend: record
-        # with an estimated token count (chars/4) — the embedding API's usage
-        # isn't surfaced through the BaseGateway interface.
+        ctx = ai_context.get_ai_request_context()
+        reservation_id = None
+        if ctx is not None:
+            from services.ai.credits import pricing
+            reservation_id = self._reserve_budget(
+                ctx, pricing.estimate_cost_micros(
+                    self._inner.provider_name, model, len(text), 0))
+        call_succeeded = False
         try:
-            from services.ai.tokens import estimate_tokens
-            self._record_usage(
-                task="embedding", provider=self._inner.provider_name, model=model,
-                prompt_tokens=estimate_tokens(text), completion_tokens=0,
-                failed=False)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Embed usage recording failed (non-fatal): %s", exc)
-        return result
+            result = self._inner.embed_query(text, model=model, timeout=timeout,
+                                             dimensions=dimensions)
+            call_succeeded = True
+            if ctx is not None:
+                from services.ai.tokens import estimate_tokens
+                self._record_usage(
+                    task="embedding", provider=self._inner.provider_name, model=model,
+                    prompt_tokens=estimate_tokens(text), completion_tokens=0,
+                    failed=False, reservation_id=reservation_id)
+            return result
+        finally:
+            if reservation_id is not None and not call_succeeded:
+                self._release_budget(reservation_id)
 
 
 # --- DB-configured gateway adapters (cached per gateway name) -------------------

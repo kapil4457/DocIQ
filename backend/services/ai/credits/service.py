@@ -10,10 +10,9 @@ Policy:
   cron is needed and past months remain intact in the ledger.
 - No allocation row = unlimited (the default until an admin configures a
   member) — existing deployments keep working.
-- Enforcement is estimate-based per call: before each model call, the
-  estimated cost (prompt estimate + full output cap) must fit the remaining
-  balance; the ACTUAL cost is recorded after the call. Overshoot is bounded
-  by one call's estimate error, not by the whole turn.
+- Enforcement reserves an estimate before each provider call. The allocation
+  row lock serializes concurrent reservations; successful ledger writes
+  replace the reservation with actual usage in the same transaction.
 - Lowering an allocation below already-spent usage clamps remaining to 0
   (new spend refused) while the ledger preserves the overage for billing —
   the summary reports overage explicitly (used - budget < 0 displayed).
@@ -28,15 +27,16 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm import Session
 
 from core.exception_handler import AppError
 from database.models.ai_credit import (
-    AiCreditAllocation, AiCreditAllocationHistory, AiCreditUsage, current_period,
+    AiCreditAllocation, AiCreditAllocationHistory, AiCreditReservation, AiCreditUsage,
+    current_period,
 )
 from database.models.user import User, UserRole
 from services.ai.credits.pricing import cost_micros, estimate_cost_micros, micros_to_dollars, MICROS_PER_DOLLAR
@@ -67,6 +67,7 @@ def used_micros(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
             AiCreditUsage.model,
             AiCreditUsage.provider,
         ).where(
+            AiCreditUsage.organization_id == organization_id,
             AiCreditUsage.user_id == user_id,
             AiCreditUsage.period == period,
         )
@@ -116,8 +117,18 @@ def remaining_micros(db: Session, *, organization_id: uuid.UUID,
     allocation = get_allocation(db, organization_id=organization_id, user_id=user_id)
     if allocation is None:
         return None
-    return allocation.monthly_credits * CENTS_TO_MICROS - used_micros(
-        db, organization_id=organization_id, user_id=user_id)
+    period = current_period()
+    reserved = db.execute(
+        select(func.coalesce(func.sum(AiCreditReservation.reserved_micros), 0)).where(
+            AiCreditReservation.organization_id == organization_id,
+            AiCreditReservation.user_id == user_id,
+            AiCreditReservation.period == period,
+            AiCreditReservation.expires_at > datetime.now(timezone.utc),
+        )
+    ).scalar_one()
+    return (allocation.monthly_credits * CENTS_TO_MICROS
+            - used_micros(db, organization_id=organization_id, user_id=user_id, period=period)
+            - int(reserved or 0))
 
 
 def assert_can_consume(db: Session, *, organization_id: uuid.UUID,
@@ -131,9 +142,11 @@ def assert_can_consume(db: Session, *, organization_id: uuid.UUID,
 
 def assert_can_afford(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
                       estimated_micros: int) -> None:
-    """Estimate-based enforcement (bounds overshoot to one call's estimate):
-    the estimated cost of THIS call must fit what remains. Unlimited users
-    pass; exhausted users refuse with the same error as assert_can_consume."""
+    """Non-reserving affordability check for callers that only need a preview.
+
+    Provider calls must use reserve_budget() so concurrent requests cannot
+    all pass against the same balance.
+    """
     remaining = remaining_micros(db, organization_id=organization_id, user_id=user_id)
     if remaining is None:
         return
@@ -143,10 +156,66 @@ def assert_can_afford(db: Session, *, organization_id: uuid.UUID, user_id: uuid.
             f"needs about ${estimated_micros / MICROS_PER_DOLLAR:.2f}. Ask your admin for more.")
 
 
+def reserve_budget(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
+                   estimated_micros: int, ttl_seconds: int = 600) -> uuid.UUID | None:
+    """Atomically hold estimated spend for an in-flight call.
+
+    Locking the allocation serializes reservations for a member. No allocation
+    means unlimited usage and therefore no reservation is needed.
+    """
+    period = current_period()
+    allocation = db.execute(
+        select(AiCreditAllocation).where(
+            AiCreditAllocation.organization_id == organization_id,
+            AiCreditAllocation.user_id == user_id,
+        ).with_for_update()
+    ).scalar_one_or_none()
+    if allocation is None:
+        return None
+
+    now = datetime.now(timezone.utc)
+    db.execute(delete(AiCreditReservation).where(
+        AiCreditReservation.organization_id == organization_id,
+        AiCreditReservation.user_id == user_id,
+        AiCreditReservation.expires_at <= now,
+    ))
+    remaining = remaining_micros(db, organization_id=organization_id, user_id=user_id)
+    if remaining is None or remaining <= 0 or estimated_micros > remaining:
+        db.rollback()
+        raise AiCreditsExhaustedError(
+            f"Monthly AI budget remaining: ${max(remaining or 0, 0) / MICROS_PER_DOLLAR:.2f}. "
+            f"This request needs about ${estimated_micros / MICROS_PER_DOLLAR:.2f}. "
+            "Ask your admin for more.")
+
+    reservation = AiCreditReservation(
+        organization_id=organization_id,
+        user_id=user_id,
+        period=period,
+        reserved_micros=max(0, int(estimated_micros)),
+        expires_at=now + timedelta(seconds=max(1, ttl_seconds)),
+    )
+    db.add(reservation)
+    db.commit()
+    return reservation.id
+
+
+def release_reservation(db: Session, reservation_id: uuid.UUID | None) -> None:
+    """Release a hold when a provider call fails before usage is recorded."""
+    if reservation_id is None:
+        return
+    try:
+        db.execute(delete(AiCreditReservation).where(AiCreditReservation.id == reservation_id))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("AI credit reservation release FAILED: %s", exc)
+        db.rollback()
+
+
 def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
                  task: str, provider: str, model: str,
                  prompt_tokens: int, completion_tokens: int,
-                 failed: bool = False) -> None:
+                 failed: bool = False,
+                 reservation_id: uuid.UUID | None = None) -> bool:
     """Post-call ledger write with the price-locked cost. Best-effort: a
     ledger failure must never fail the user's turn (the audit trail still
     has the tokens) — but failures are logged at ERROR because they
@@ -168,10 +237,16 @@ def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
             createdBy=user_id,
             modifiedBy=user_id,
         ))
+        if reservation_id is not None:
+            db.execute(delete(AiCreditReservation).where(
+                AiCreditReservation.id == reservation_id,
+            ))
         db.commit()
+        return True
     except Exception as exc:  # noqa: BLE001
         logger.error("AI credit ledger write FAILED (usage not recorded!): %s", exc)
         db.rollback()
+        return False
 
 
 def set_allocation(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,

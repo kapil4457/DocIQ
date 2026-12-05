@@ -11,6 +11,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -58,6 +59,74 @@ class TestCacheGating(unittest.TestCase):
                                workspace_id=_uuid.uuid4(), query="q",
                                query_embedding=[0.1] * 8)
             self.assertIsNone(hit)
+
+
+class TestResponseCacheEligibility(unittest.TestCase):
+    def setUp(self):
+        from services.ai.rag.orchestrator import RagOrchestrator
+
+        config = SimpleNamespace(
+            semantic_cache_enabled=True,
+            semantic_cache_bypass=False,
+        )
+        self.orchestrator = RagOrchestrator(config, db_session_factory=None)
+        self.conversation = SimpleNamespace(
+            organization_id="org", workspace_id="workspace", user_id="user")
+        self.sources = [{"chunk_id": "chunk-1"}]
+        self.citations = {"sources": [{"chunk_ids": ["chunk-1"]}]}
+
+    def _assistant(self, **overrides):
+        values = {
+            "status": "complete",
+            "content": "Grounded answer.",
+            "intent": "document_qa",
+            "metadata_json": {},
+            "citations": self.citations,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def test_only_complete_grounded_guardrail_clean_answers_are_cached(self):
+        invalid_answers = [
+            self._assistant(status="degraded"),
+            self._assistant(metadata_json={"needs_info": "Which date?"}),
+            self._assistant(citations={"sources": []}),
+            self._assistant(intent="chit_chat"),
+        ]
+        with patch("services.ai.rag.orchestrator.semantic_cache.store") as store:
+            for assistant in invalid_answers:
+                self.orchestrator._cache_maybe_store(
+                    None, conversation=self.conversation, user_id="user",
+                    query="question", assistant=assistant, sources=self.sources,
+                    query_embedding=[0.1], output_guardrail_passed=True)
+            self.orchestrator._cache_maybe_store(
+                None, conversation=self.conversation, user_id="user",
+                query="question", assistant=self._assistant(), sources=self.sources,
+                query_embedding=[0.1], output_guardrail_passed=False)
+        store.assert_not_called()
+
+    def test_cache_write_reuses_verified_probe_embedding(self):
+        embedding = [0.2, 0.3]
+        with patch("services.ai.rag.orchestrator.semantic_cache.store") as store:
+            self.orchestrator._cache_maybe_store(
+                None, conversation=self.conversation, user_id="user",
+                query="question", assistant=self._assistant(), sources=self.sources,
+                query_embedding=embedding, output_guardrail_passed=True)
+        self.assertEqual(store.call_args.kwargs["query_embedding"], embedding)
+        self.assertTrue(store.call_args.kwargs["payload"]["grounded"])
+
+    def test_credit_exhaustion_during_cache_probe_is_not_swallowed(self):
+        from services.ai.credits.service import AiCreditsExhaustedError
+
+        class _Gateway:
+            def embed_query(self, **kwargs):
+                raise AiCreditsExhaustedError("exhausted")
+
+        self.orchestrator._gateway_lazy = lambda: _Gateway()
+        with self.assertRaises(AiCreditsExhaustedError):
+            self.orchestrator._cache_probe(
+                None, conversation=self.conversation, query="What is the notice period?",
+                started=0.0, retrieval_metadata={})
 
 
 # --- integration (real Postgres) -------------------------------------------------

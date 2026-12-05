@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from scorers import deterministic as det  # noqa: E402
 from runner import reports  # noqa: E402
+from runner import main as eval_main  # noqa: E402
 from runner.suites import SUITES  # noqa: E402
 
 
@@ -304,6 +305,18 @@ class TestBaselineModeSeparation(unittest.TestCase):
                           "run_meta": {"dataset_version": "d"}}
                 violations = reports.check_gate("s", report)
                 self.assertTrue(any("no live baseline" in v for v in violations))
+
+
+class TestEvaluationErrorExit(unittest.TestCase):
+    def test_fail_on_errors_exits_nonzero_for_multiple_case_errors(self):
+        report = {"summary": {"cases": 2, "pass": 0, "fail": 0, "error": 2,
+                              "incomplete": 0, "pass_rate": 0.0}}
+        with patch.object(sys, "argv", [
+            "evaluation", "run", "small_talk", "--mode", "mock", "--fail-on-errors",
+        ]), patch("runner.engine.run_suite", return_value=report):
+            with self.assertRaises(SystemExit) as exc:
+                eval_main.main()
+        self.assertEqual(exc.exception.code, 1)
 
 
 class TestFlowOutcomeAggregate(unittest.TestCase):

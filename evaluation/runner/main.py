@@ -33,6 +33,8 @@ def main():
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--only", nargs="*", default=None)
     parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--fail-on-errors", action="store_true",
+                        help="exit nonzero if any case ends with status=error")
     parser.add_argument("--hours", type=float, default=24.0)
     parser.add_argument("--tolerance", type=float, default=0.05)
 
@@ -71,6 +73,7 @@ def main():
     mode = args.mode or ("mock" if args.gate else None)
 
     all_violations = []
+    case_errors = 0
     # One budget for the whole invocation: `run all` shares the ceiling across
     # suites so the limit is a run ceiling, not a per-suite one.
     budget = _RunBudget()
@@ -79,6 +82,7 @@ def main():
         report = run_suite(suite, mode=mode or "live", limit=args.limit, only_ids=args.only,
                            budget=budget)
         summary = report.get("summary", {})
+        case_errors += int(summary.get("error", 0) or 0)
         print(f"  cases={summary.get('cases', 0)} pass={summary.get('pass', 0)} "
               f"fail={summary.get('fail', 0)} error={summary.get('error', 0)} "
               f"incomplete={summary.get('incomplete', 0)} "
@@ -100,6 +104,9 @@ def main():
 
     if all_violations:
         print(f"\nGATE FAILED: {len(all_violations)} violation(s)")
+        sys.exit(1)
+    if args.fail_on_errors and case_errors:
+        print(f"\nRUN FAILED: {case_errors} case(s) ended with errors")
         sys.exit(1)
     print("\ngate passed" if args.gate else "\ndone")
 

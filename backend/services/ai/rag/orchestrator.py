@@ -38,6 +38,7 @@ from database.models.chat import (
 )
 from services.ai.config import AIConfig
 from services.ai.gateways.base import GatewayError
+from services.ai.credits.service import AiCreditsExhaustedError
 from services.ai.rag.retrieval import RetrievalService
 from services.ai.rag import semantic_cache
 from services.ai import guardrails
@@ -65,6 +66,25 @@ NO_CONTEXT_ANSWER = (
     "documents. Try rephrasing the question, or check whether the right "
     "documents are uploaded and processed."
 )
+
+
+def _has_verified_citations(citations: object, sources: object) -> bool:
+    if not isinstance(citations, list) or not isinstance(sources, list):
+        return False
+    available_chunk_ids = {
+        str(source.get("chunk_id"))
+        for source in sources
+        if isinstance(source, dict) and source.get("chunk_id")
+    }
+    cited_chunk_ids = set()
+    for citation in citations:
+        if not isinstance(citation, dict):
+            continue
+        chunk_ids = citation.get("chunk_ids")
+        if isinstance(chunk_ids, (list, tuple, set)):
+            cited_chunk_ids.update(str(chunk_id) for chunk_id in chunk_ids if chunk_id)
+    return bool(available_chunk_ids and cited_chunk_ids
+                and cited_chunk_ids.issubset(available_chunk_ids))
 
 
 class RagOrchestrator:
@@ -285,7 +305,7 @@ class RagOrchestrator:
             # original citations + sources (persisted as a normal audit turn,
             # flagged cache_hit, so downstream consumers see an honest trace).
             # Conversational-looking messages skip the probe (no embed call).
-            cache_hit = self._cache_probe(
+            cache_hit, cache_embedding = self._cache_probe(
                 db, conversation=conversation, query=query, started=started,
                 retrieval_metadata=retrieval_metadata,
             )
@@ -310,6 +330,7 @@ class RagOrchestrator:
                     started=started,
                     document_ids=document_ids,
                     followup_hint=pending_needs_info,
+                    cache_embedding=cache_embedding,
                     on_event=on_event,
                 )
 
@@ -526,6 +547,8 @@ class RagOrchestrator:
             self._cache_maybe_store(
                 db, conversation=conversation, user_id=conversation.user_id,
                 query=query, assistant=assistant,
+                query_embedding=cache_embedding,
+                output_guardrail_passed=not output_screen.violations,
                 sources=[
                     {
                         "source_no": i,
@@ -566,20 +589,25 @@ class RagOrchestrator:
     # -- semantic cache ----------------------------------------------------------
 
     def _cache_probe(self, db: Session, *, conversation: ChatConversation,
-                     query: str, started: float, retrieval_metadata: dict) -> ChatMessage | None:
-        """Return a replayed cached assistant message, or None. Best-effort:
-        any cache failure falls through to the normal RAG path."""
+                     query: str, started: float, retrieval_metadata: dict
+                     ) -> tuple[ChatMessage | None, list[float] | None]:
+        """Return a cache hit and its query vector, or a miss with the vector.
+
+        Cache failures fall through to the normal RAG path except for credit
+        exhaustion, which must remain visible to the caller.
+        """
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
-            return None
+            return None, None
         if conversation.workspace_id is None:
-            return None
+            return None, None
         # The guards only ever pull toward retrieval; using `is_small_talk` to
         # skip the embed/lookup (not retrieval itself) keeps conversational
         # traffic from paying an embedding call.
         from services.ai.rag.guards import is_small_talk_question
         if is_small_talk_question(query):
-            return None
+            return None, None
+        embedding = None
         try:
             gateway = self._gateway_lazy()
             embedding = gateway.embed_query(
@@ -596,17 +624,24 @@ class RagOrchestrator:
                 query_embedding=embedding,
             )
         except Exception as exc:  # noqa: BLE001 — cache misses must never break a turn
+            if isinstance(exc, AiCreditsExhaustedError):
+                raise
             logger.warning("Semantic cache probe failed (non-fatal): %s", exc)
-            return None
+            return None, None
         if entry is None:
-            return None
+            return None, embedding
 
         payload = entry.response_payload or {}
+        if not isinstance(payload, dict):
+            return None, embedding
         content = payload.get("content") or ""
-        if not content:
-            return None
         sources = payload.get("sources") or []
         citations = payload.get("citations") or []
+        if (not content or payload.get("grounded") is not True
+                or payload.get("status") != "complete"
+                or payload.get("needs_info")
+                or not _has_verified_citations(citations, sources)):
+            return None, embedding
         retrieval_row = ChatMessage(
             conversation_id=conversation.id,
             role=MessageRole.ASSISTANT,
@@ -646,42 +681,47 @@ class RagOrchestrator:
         db.commit()
         semantic_cache.record_hit(db, entry)
         logger.info("Semantic cache hit (%.3f) for conversation %s", similarity or 0.0, conversation.id)
-        return assistant
+        return assistant, embedding
 
     def _cache_maybe_store(self, db: Session, *, conversation: ChatConversation,
                            user_id, query: str,
-                           assistant: ChatMessage, sources: list[dict]) -> None:
+                           assistant: ChatMessage, sources: list[dict],
+                           query_embedding: list[float] | None,
+                           output_guardrail_passed: bool) -> None:
         """Cache a grounded answer for future lookups. Best-effort; a failure
         here must never surface to the user."""
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
             return
-        if conversation.workspace_id is None or assistant.status == "failed":
+        if (conversation.workspace_id is None or assistant.status != "complete"
+                or assistant.intent == INTENT_CHIT_CHAT
+                or not output_guardrail_passed
+                or query_embedding is None):
             return
         if not (assistant.content or "").strip():
             return
+        metadata = assistant.metadata_json or {}
+        if metadata.get("needs_info"):
+            return
+        citations = (assistant.citations or {}).get("sources", [])
+        if not _has_verified_citations(citations, sources):
+            return
         try:
-            gateway = self._gateway_lazy()
-            embedding = gateway.embed_query(
-                query,
-                model=config.embedding_model,
-                timeout=config.embedding_timeout,
-                dimensions=config.embedding_dimensions,
-            )
             semantic_cache.store(
                 db,
                 organization_id=conversation.organization_id,
                 workspace_id=conversation.workspace_id,
                 user_id=user_id,
                 query=query,
-                query_embedding=embedding,
+                query_embedding=query_embedding,
                 payload={
                     "content": assistant.content,
-                    "citations": (assistant.citations or {}).get("sources", []),
+                    "citations": citations,
                     "sources": sources,
                     "model": assistant.model,
                     "provider": assistant.provider,
                     "status": assistant.status,
+                    "grounded": True,
                 },
             )
         except Exception as exc:  # noqa: BLE001 — cache writes are best-effort
@@ -703,6 +743,7 @@ class RagOrchestrator:
         started: float,
         document_ids: list[uuid.UUID] | None,
         followup_hint: str | None = None,
+        cache_embedding: list[float] | None = None,
         on_event=None,
     ) -> ChatMessage:
         """Bounded tool-calling loop (RAG_MODE=agentic). The loop is the
@@ -853,6 +894,8 @@ class RagOrchestrator:
         self._cache_maybe_store(
             db, conversation=conversation, user_id=conversation.user_id,
             query=query, assistant=assistant, sources=result.turn_sources,
+            query_embedding=cache_embedding,
+            output_guardrail_passed=not output_screen.violations,
         )
         return assistant
 
@@ -1132,7 +1175,9 @@ class RagOrchestrator:
                             for d in drafts
                         ],
                         **retrieval_metadata,
-                    }
+                    },
+                    **({"needs_info": answer_result.needs_info}
+                       if answer_result.needs_info else {}),
                 },
             )
             db.add(assistant)
@@ -1146,6 +1191,12 @@ class RagOrchestrator:
             original_query=original_query,
             sub_answers=drafts,
             timeout=config.generation_timeout,
+        )
+        needs_info = next(
+            (draft["answer_result"].needs_info for draft in drafts
+             if draft.get("answer_result") is not None
+             and draft["answer_result"].needs_info),
+            None,
         )
         assistant = ChatMessage(
             conversation_id=conversation.id,
@@ -1169,7 +1220,8 @@ class RagOrchestrator:
                         for d in drafts
                     ],
                     **retrieval_metadata,
-                }
+                },
+                **({"needs_info": needs_info} if needs_info else {}),
             },
         )
         db.add(assistant)

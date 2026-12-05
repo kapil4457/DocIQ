@@ -117,7 +117,8 @@ class RouterService:
                 max_tokens=512,
                 temperature=0.0,
                 timeout=timeout,
-                model=self.config.response_model,
+                model=None,
+                task="routing",
             )
         except Exception as exc:  # noqa: BLE001 — routing must fail open
             logger.warning("Unified router failed (%s); falling back to raw query", exc)

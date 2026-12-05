@@ -10,7 +10,8 @@ Policy (industry standard for LLM gateways):
   cap fallback) continue to work unchanged on top of this.
 
 Env: RAG_GATEWAY_MAX_RETRIES (default 2 — per candidate), RAG_GATEWAY_RETRY_BASE_S
-(default 0.5 — exponential base).
+(default 0.5 — exponential base), RAG_GATEWAY_TOTAL_TIMEOUT (default 120s —
+one deadline shared by attempts and fallback candidates).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ def complete_with_resilience(
     on_fallback: Callable[[str, str], None] | None = None,  # (from, to) for audit
     chain: list[ModelChoice] | None = None,   # explicit chain (else resolve_chain(task))
     retries_override: int | None = None,      # per-task retry budget (e.g. light: 0)
+    deadline: float | None = None,            # absolute time.monotonic() deadline
 ) -> object:
     """Run one model call across the task's candidate chain with retries.
 
@@ -69,6 +71,9 @@ def complete_with_resilience(
         return f"{choice.provider or 'primary'}/{choice.model}"
 
     for index, choice in enumerate(chain):
+        if deadline is not None and time.monotonic() >= deadline:
+            attempts.append("total gateway deadline exceeded")
+            break
         try:
             gateway = build_gateway(choice)
         except Exception as exc:  # noqa: BLE001 — gateway unavailable → next candidate
@@ -76,12 +81,22 @@ def complete_with_resilience(
             continue
         model = _model_of(choice)
         for attempt in range(retries + 1):
+            if deadline is not None and time.monotonic() >= deadline:
+                attempts.append(f"{_label_of(choice)}: total gateway deadline exceeded")
+                break
             try:
                 return complete_call(choice, model)
             except GatewayError as exc:
                 attempts.append(f"{_label_of(choice)}: {exc}")
                 if attempt < retries:
-                    time.sleep(base * (2 ** attempt))
+                    delay = base * (2 ** attempt)
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            attempts.append("total gateway deadline exceeded")
+                            break
+                        delay = min(delay, remaining)
+                    time.sleep(delay)
                 elif on_fallback is not None:
                     nxt = _label_of(chain[index + 1]) if index + 1 < len(chain) else "<exhausted>"
                     on_fallback(_label_of(choice), nxt)

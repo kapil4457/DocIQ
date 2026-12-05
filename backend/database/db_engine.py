@@ -47,6 +47,17 @@ def _apply_column_migrations(conn) -> None:
          'ALTER TABLE ai_credit_usage ADD COLUMN IF NOT EXISTS cost_micros BIGINT NOT NULL DEFAULT 0'),
         ("ai_credit_usage", None,
          'ALTER TABLE ai_credit_usage DROP COLUMN IF EXISTS cost_cents'),
+        # Older deployments created `failed` as INTEGER even though callers
+        # wrote booleans. Convert stored 0/1 values and preserve the default.
+        ("ai_credit_usage", None,
+         "DO $$ BEGIN "
+         "IF EXISTS (SELECT 1 FROM information_schema.columns "
+         "WHERE table_name = 'ai_credit_usage' AND column_name = 'failed' "
+         "AND data_type IN ('smallint', 'integer', 'bigint')) THEN "
+         "ALTER TABLE ai_credit_usage ALTER COLUMN failed DROP DEFAULT; "
+         "ALTER TABLE ai_credit_usage ALTER COLUMN failed TYPE BOOLEAN USING failed <> 0; "
+         "ALTER TABLE ai_credit_usage ALTER COLUMN failed SET DEFAULT FALSE; "
+         "END IF; END $$;"),
     ]
     for table, column, ddl in migrations:
         if column is None:

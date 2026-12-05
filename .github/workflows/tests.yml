@@ -44,7 +44,7 @@ jobs:
         env:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
         run: uv run python -m unittest discover -s tests -v
-      - name: Integration tests (real Postgres — workspace isolation)
+      - name: Integration tests (real Postgres)
         env:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
           RUN_DB_TESTS: "1"
@@ -53,7 +53,7 @@ jobs:
           POSTGRES_DB: dociq_ci
           POSTGRES_USERNAME: postgres
           POSTGRES_PASSWORD: postgres
-        run: uv run python -m unittest tests.test_integration_workspace_isolation -v
+        run: uv run python -m unittest tests.test_integration_workspace_isolation tests.test_ai_gateway_credits tests.test_semantic_cache tests.test_rag_postgres_integration -v
       - name: Import check
         env:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
@@ -188,4 +188,4 @@ jobs:
             echo "EVAL_SUPER_ADMIN_PASSWORD=ci-eval-password-not-a-secret"
           } >> .env
           uv sync
-          uv run python -m runner.main run small_talk --mode mock
+          uv run python -m runner.main run small_talk --mode mock --fail-on-errors

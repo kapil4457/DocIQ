@@ -97,27 +97,30 @@ def _db_prices() -> dict:
         return _db_price_cache[1]
     try:
         from database.db_engine import SessionLocal
-        from database.models.ai_model_config import AiModelCatalog
+        from database.models.ai_model_config import AiGatewayRegistry, AiModelCatalog
         db = SessionLocal()
         try:
             rows = db.execute(
-                select(AiModelCatalog).where(AiModelCatalog.active == True)  # noqa: E712
-            ).scalars().all()
+                select(AiModelCatalog, AiGatewayRegistry.name)
+                .join(AiGatewayRegistry, AiGatewayRegistry.id == AiModelCatalog.gateway_id)
+                .where(AiModelCatalog.active == True)  # noqa: E712
+            ).all()
             table = {}
-            for r in rows:
+            for r, provider in rows:
                 if r.input_per_m is not None or r.output_per_m is not None:
                     entry = {}
                     if r.input_per_m is not None:
                         entry["input"] = float(r.input_per_m)
                     if r.output_per_m is not None:
                         entry["output"] = float(r.output_per_m)
-                    table[f"{r.provider}:{r.model}"] = entry
-                    table[r.model] = entry
+                    table[f"{provider}:{r.model}"] = entry
+                    table.setdefault(r.model, entry)
             _db_price_cache = (now, table)
             return table
         finally:
             db.close()
-    except Exception:  # noqa: BLE001 — pricing DB unavailable → env/defaults
+    except Exception as exc:  # noqa: BLE001 — pricing DB unavailable → env/defaults
+        logger.warning("Database model prices unavailable; using defaults: %s", exc)
         return {}
 
 

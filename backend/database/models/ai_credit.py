@@ -27,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import String, ForeignKey, Index, Integer, BigInteger, DateTime
+from sqlalchemy import String, ForeignKey, Index, Integer, BigInteger, DateTime, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -80,12 +80,30 @@ class AiCreditUsage(Base, AuditMixin):
     cost_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     # True when the call FAILED after consuming tokens (retries included) —
     # failed calls still bill, but are auditable per attempt.
-    failed: Mapped[bool] = mapped_column(Integer, nullable=False, default=False)  # type: ignore[assignment]
+    failed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     metadata_json: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
 
     __table_args__ = (
         Index("ix_ai_credit_usage_user_period", "user_id", "period"),
         Index("ix_ai_credit_usage_org_period", "organization_id", "period"),
+    )
+
+
+class AiCreditReservation(Base):
+    """Temporary budget hold while a provider call is in flight."""
+
+    __tablename__ = "ai_credit_reservations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    period: Mapped[str] = mapped_column(String(7), nullable=False)
+    reserved_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_ai_credit_reservation_user_period", "organization_id", "user_id", "period"),
+        Index("ix_ai_credit_reservation_expiry", "expires_at"),
     )
 
 

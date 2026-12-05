@@ -144,7 +144,8 @@ class AnswerService:
             max_tokens=self.config.max_output_tokens,
             temperature=self.config.temperature,
             timeout=timeout,
-            model=self.config.response_model,
+            model=None,
+            task="generation",
         )
 
         answer, cited_numbers, complete = _extract_citations(result.text, len(included))
@@ -395,7 +396,8 @@ def synthesize_answers(
         max_tokens=config.max_output_tokens,
         temperature=config.temperature,
         timeout=timeout,
-        model=config.response_model,
+        model=None,
+        task="generation",
     )
 
     answer, cited, complete = _extract_citations(result.text, len(combined))

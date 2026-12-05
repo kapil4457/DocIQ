@@ -754,7 +754,8 @@ class AgenticRagService:
                     max_tokens=config.max_output_tokens,
                     temperature=config.temperature,
                     timeout=config.generation_timeout,
-                    model=config.response_model,
+                    model=None,
+                    task="generation",
                     tools=all_tools,
                     tool_choice="auto" if not force_submit else _FORCE_SUBMIT_CHOICE,
                 )

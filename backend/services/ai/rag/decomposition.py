@@ -55,7 +55,8 @@ class Decomposer:
                 max_tokens=512,
                 temperature=0.0,
                 timeout=timeout,
-                model=self.config.response_model,
+                model=None,
+                task="routing",
             )
             parsed = self._parse(result.text, max_sub)
             if parsed:

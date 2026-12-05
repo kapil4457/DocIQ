@@ -275,13 +275,13 @@ flowchart TB
         W["Ingestion (worker)<br/>embedding pass per document"]
         P["Response (backend)<br/>every gateway call"]
     end
-    LEDGER[("ai_credit_usage<br/>append-only · period YYYY-MM ·<br/>cost_cents locked at call time")]
+    LEDGER[("ai_credit_usage<br/>append-only · period YYYY-MM ·<br/>cost_micros locked at call time")]
     W -->|"task=ingestion<br/>attributed to the uploader"| LEDGER
     P -->|"task=generation · routing · light · embedding<br/>attributed to the conversation owner"| LEDGER
     LEDGER --> ALLOC[("ai_credit_allocations<br/>monthly budget in cents<br/>per member (org admin sets)")]
-    ALLOC --> BAL{"balance = allocation −<br/>current-period usage<br/>(resets on the 1st — no cron)"}
-    BAL -- "remaining > estimate" --> CALL["next model call proceeds<br/>(actuals recorded after)"]
-    CALL --> LEDGER
+    ALLOC --> BAL{"balance = allocation −<br/>current-period usage − active reservations<br/>(resets on the 1st — no cron)"}
+    BAL -- "remaining ≥ estimate" --> CALL["atomically reserve estimate<br/>then call provider"]
+    CALL -->|"success: actual usage replaces hold"| LEDGER
     BAL -- "remaining ≤ 0 or < estimate" --> BLOCK["402 refused<br/>UI shows the credits banner"]
     LEDGER --> AUDIT[("ai_credit_allocation_history<br/>every budget change: who · when ·<br/>new value · previous value")]
     LEDGER --> STATS["stats in two categories<br/>ingestion | response<br/>member level + org level<br/>(charging basis: seats × per-member usage)"]
@@ -293,6 +293,8 @@ flowchart TB
 
 - **Monthly reset on the 1st**: the balance is computed from the current UTC
   period, so no cron is needed and past months stay intact for billing.
+- **Concurrent calls**: provider requests reserve estimated spend under an
+  allocation-row lock; successful ledger writes replace the hold atomically.
 - **Over-budget**: an admin lowering a budget below spent usage clamps
   enforcement to 0 but the ledger keeps the overage — displayed as
   "over by $X".
