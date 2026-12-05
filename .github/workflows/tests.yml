@@ -158,15 +158,34 @@ jobs:
             sleep 1
           done
           curl -sf http://127.0.0.1:8000/health || (cat backend.log && exit 1)
+      - name: Seed CI super-admin
+        working-directory: backend
+        env:
+          JWT_SECRET_KEY: ci-test-secret-not-a-real-key
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5433"
+          POSTGRES_DB: dociq_mock_e2e
+          POSTGRES_USERNAME: postgres
+          POSTGRES_PASSWORD: postgres
+        run: |
+          uv run python -m scripts.seed_super_admin \
+            --email ci-admin@dociq.test \
+            --password ci-eval-password-not-a-secret
       - name: Run mock suite end-to-end
         working-directory: evaluation
         env:
           EVAL_API_BASE: http://127.0.0.1:8000
           MOCK_GATEWAY_FILE: ${{ github.workspace }}/backend/.mock_gateway.json
           EVAL_JUDGE_API_KEY: ""
+          EVAL_SUPER_ADMIN_EMAIL: ci-admin@dociq.test
+          EVAL_SUPER_ADMIN_PASSWORD: ci-eval-password-not-a-secret
         run: |
           cp .env.example .env
-          echo "EVAL_API_BASE=http://127.0.0.1:8000" >> .env
-          echo "MOCK_GATEWAY_FILE=$MOCK_GATEWAY_FILE" >> .env
+          {
+            echo "EVAL_API_BASE=http://127.0.0.1:8000"
+            echo "MOCK_GATEWAY_FILE=$MOCK_GATEWAY_FILE"
+            echo "EVAL_SUPER_ADMIN_EMAIL=ci-admin@dociq.test"
+            echo "EVAL_SUPER_ADMIN_PASSWORD=ci-eval-password-not-a-secret"
+          } >> .env
           uv sync
           uv run python -m runner.main run small_talk --mode mock
