@@ -40,7 +40,7 @@ export default function AiCreditsPage() {
   const [members, setMembers] = useState<MemberRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [period, setPeriod] = useState(currentPeriod());
+  const [period, setPeriod] = useState("");
   // pending edits keyed by userId
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -69,6 +69,7 @@ export default function AiCreditsPage() {
       setSummary(data);
       setMembers(memberRes.users ?? []);
       setTimeseries(ts.months ?? []);
+      setPeriod(data.period);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load AI credits");
