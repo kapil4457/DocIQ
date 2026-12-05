@@ -41,7 +41,23 @@ class PolicyGateway(BaseGateway):
 
     # -- plumbing ---------------------------------------------------------------
 
-    def _gateway_for(self, provider: str) -> BaseGateway:
+    def _gateway_for(self, candidate) -> BaseGateway:
+        """Adapter for one chain candidate. Candidates are dicts
+        {gateway, provider, model} (DB chain) or ModelChoice (global chain):
+        - dict with gateway → generic OpenAI-compatible adapter built from the
+          gateway registry row (base_url + decrypted key, cached per gateway)
+        - dict/ModelChoice with only provider → built provider adapter
+        - empty provider → the boot (inner) adapter
+        """
+        if isinstance(candidate, dict):
+            gateway_name = candidate.get("gateway")
+            provider = candidate.get("provider") or ""
+            if gateway_name:
+                return _db_gateway_cached(gateway_name)
+            if not provider:
+                return self._inner
+            return self._build_for_provider(provider)
+        provider = getattr(candidate, "provider", "") or ""
         if not provider:
             return self._inner
         return self._build_for_provider(provider)
@@ -93,7 +109,8 @@ class PolicyGateway(BaseGateway):
             except ValueError:
                 timeout = min(float(timeout), 30.0)
 
-        def _call(gateway, chosen_model: str) -> GenerationResult:
+        def _call(candidate, chosen_model: str) -> GenerationResult:
+            gateway = self._gateway_for(candidate)
             return gateway.complete(
                 system=system, messages=messages, max_tokens=max_tokens,
                 temperature=temperature, timeout=timeout, model=chosen_model,
@@ -101,7 +118,13 @@ class PolicyGateway(BaseGateway):
             )
 
         if model is None:
-            chain = None  # resolve from the task's selection + fallbacks
+            # Gateway-aware chain: org's primary gateway → its fallback gateway
+            # → global pool (platform super admin configures everything).
+            from services.ai.gateway import model_config
+            org_id = ctx.organization_id if ctx is not None else None
+            org_chain = model_config.resolve_for_org(org_id, task)
+            if org_chain and org_chain[0].get("model"):
+                chain = org_chain
         else:
             # Explicit model: honor it as primary, fall back per the task chain.
             chain = [ModelChoice(provider="", model=model, task=task)]
@@ -149,3 +172,35 @@ class PolicyGateway(BaseGateway):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Embed usage recording failed (non-fatal): %s", exc)
         return result
+
+
+# --- DB-configured gateway adapters (cached per gateway name) -------------------
+
+from services.ai.gateways.base import GatewayError  # noqa: E402
+_db_gateway_cache: dict[str, BaseGateway] = {}
+
+
+def _db_gateway_cached(gateway_name: str) -> BaseGateway:
+    gw = _db_gateway_cache.get(gateway_name)
+    if gw is not None:
+        return gw
+    from database.db_engine import SessionLocal
+    from database.models.ai_model_config import AiGatewayRegistry
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            __import__("sqlalchemy", fromlist=["select"]).select(AiGatewayRegistry)
+            .where(AiGatewayRegistry.name == gateway_name)
+        ).scalar_one_or_none()
+    finally:
+        db.close()
+    if row is None:
+        raise GatewayError(f"Gateway {gateway_name!r} is not configured")
+    if not row.base_url or not row.api_key_encrypted:
+        raise GatewayError(f"Gateway {gateway_name!r} has no base_url or api_key stored")
+    from services.ai.gateways.openai_compat import OpenAICompatGateway
+    from services.mcp_service import _decrypt_header_value
+    gw = OpenAICompatGateway(provider_name=row.name, base_url=row.base_url,
+                             api_key=_decrypt_header_value(row.api_key_encrypted))
+    _db_gateway_cache[gateway_name] = gw
+    return gw

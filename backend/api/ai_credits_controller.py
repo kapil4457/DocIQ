@@ -36,7 +36,7 @@ from dto.response.ai_credits import (
     UserSpendTimeseriesResponse,
 )
 from services.ai.credits import service as credits_service
-from services.ai.credits.pricing import cents_to_dollars
+from services.ai.credits.pricing import micros_to_dollars
 
 logger = logging.getLogger("app.api.ai_credits")
 
@@ -58,7 +58,7 @@ def set_member_allocation(
     )
     return {
         "userId": str(user_id),
-        "monthlyDollars": cents_to_dollars(allocation.monthly_credits),
+        "monthlyDollars": round(allocation.monthly_credits / 100.0, 2),
         "note": allocation.note,
         "message": "AI credit allocation saved",
     }
@@ -78,18 +78,18 @@ def org_credit_summary(
         period=summary["period"],
         activeUsers=summary["activeUsers"],
         seats=summary["seats"],
-        totalCostCents=summary["totalCostCents"],
-        totalCostUsd=cents_to_dollars(summary["totalCostCents"]),
-        ingestionCostCents=summary["ingestionCostCents"],
-        ingestionCostUsd=cents_to_dollars(summary["ingestionCostCents"]),
-        responseCostCents=summary["responseCostCents"],
-        responseCostUsd=cents_to_dollars(summary["responseCostCents"]),
+        totalCostMicros=summary["totalCostMicros"],
+        totalCostUsd=micros_to_dollars(summary["totalCostMicros"]),
+        ingestionCostMicros=summary["ingestionCostMicros"],
+        ingestionCostUsd=micros_to_dollars(summary["ingestionCostMicros"]),
+        responseCostMicros=summary["responseCostMicros"],
+        responseCostUsd=micros_to_dollars(summary["responseCostMicros"]),
         allocations=[AiCreditAllocationEntry(**a) for a in summary["allocations"]],
         usage=[AiCreditUsageEntry(**{
             **u,
-            "costUsd": cents_to_dollars(u["costCents"]),
-            "ingestionUsd": cents_to_dollars(u["ingestionCents"]),
-            "responseUsd": cents_to_dollars(u["responseCents"]),
+            "costUsd": micros_to_dollars(u["costMicros"]),
+            "ingestionUsd": micros_to_dollars(u["ingestionMicros"]),
+            "responseUsd": micros_to_dollars(u["responseMicros"]),
         }) for u in summary["usage"]],
     )
 
@@ -107,12 +107,12 @@ def org_spend_timeseries(
     return OrgSpendTimeseriesResponse(
         months=[MonthlySpendPoint(
             period=p["period"],
-            totalCostCents=p["totalCents"],
-            totalCostUsd=cents_to_dollars(p["totalCents"]),
-            ingestionCents=p.get("ingestionCents", 0),
-            ingestionUsd=cents_to_dollars(p.get("ingestionCents", 0)),
-            responseCents=p.get("responseCents", 0),
-            responseUsd=cents_to_dollars(p.get("responseCents", 0)),
+            totalCostMicros=p["totalMicros"],
+            totalCostUsd=micros_to_dollars(p["totalMicros"]),
+            ingestionMicros=p.get("ingestionMicros", 0),
+            ingestionUsd=micros_to_dollars(p.get("ingestionMicros", 0)),
+            responseMicros=p.get("responseMicros", 0),
+            responseUsd=micros_to_dollars(p.get("responseMicros", 0)),
             users=p["users"],
         ) for p in points],
     )
@@ -129,27 +129,29 @@ def my_ai_credits(
     period = period or current_period()
     allocation = credits_service.get_allocation(
         db, organization_id=user.organizationId, user_id=user.id)
-    used = credits_service.used_cents(
+    used = credits_service.used_micros(
         db, organization_id=user.organizationId, user_id=user.id, period=period)
-    monthly = allocation.monthly_credits if allocation else None
+    monthly_cents = allocation.monthly_credits if allocation else None
+    # Budgets are CENTS, spend is MICROS — convert the budget for comparison.
+    monthly_micros = monthly_cents * 10_000 if monthly_cents is not None else None
     # remaining may be NEGATIVE when the admin lowered the budget below
     # already-spent usage — the overage stays visible for billing.
-    remaining = (monthly - used) if monthly is not None else None
-    categories = credits_service.used_cents_by_category(
+    remaining_micros = (monthly_micros - used) if monthly_micros is not None else None
+    categories = credits_service.used_micros_by_category(
         db, user_id=user.id, period=period)
     history = credits_service.detailed_history(db, user_id=user.id, period=period)
     return AiCreditMeResponse(
         balance=AiCreditBalanceResponse(
-            monthlyCredits=cents_to_dollars(monthly) if monthly is not None else None,
-            usedCredits=cents_to_dollars(used),
-            remainingCredits=cents_to_dollars(remaining) if remaining is not None else None,
-            ingestionUsd=cents_to_dollars(categories["ingestion"]),
-            responseUsd=cents_to_dollars(categories["response"]),
+            monthlyCredits=round(monthly_cents / 100.0, 2) if monthly_cents is not None else None,
+            usedCredits=micros_to_dollars(used),
+            remainingCredits=micros_to_dollars(remaining_micros) if remaining_micros is not None else None,
+            ingestionUsd=micros_to_dollars(categories["ingestion"]),
+            responseUsd=micros_to_dollars(categories["response"]),
             period=period,
         ),
         history=[AiCreditHistoryEntry(**{
             **h,
-            "costUsd": cents_to_dollars(h["costCents"]),
+            "costUsd": micros_to_dollars(h["costMicros"]),
             "category": credits_service.category_of(h["task"]),
         }) for h in history],
     )
@@ -165,7 +167,7 @@ def my_spend_timeseries(
     return UserSpendTimeseriesResponse(
         months=[{
             **p,
-            "totalCostUsd": cents_to_dollars(p["costCents"]),
+            "totalCostUsd": micros_to_dollars(p["costMicros"]),
         } for p in points],
     )
 

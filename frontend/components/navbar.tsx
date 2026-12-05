@@ -3,7 +3,8 @@
 import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { MessageSquare, FolderOpen, LogIn, Upload, LogOut, ChevronDown, FileText, Loader2, Building2, Users, Sparkles, UserRound, Settings } from "lucide-react";
+import {
+    Coins, MessageSquare, FolderOpen, LogIn, Upload, LogOut, ChevronDown, FileText, Loader2, Building2, Users, Sparkles, UserRound, Settings } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -39,6 +40,14 @@ export function Navbar() {
             </Link>
           )}
           {canUploadDocuments(user) && <UploadButton open={uploadOpen} onOpenChange={setUploadOpen} />}
+          {user?.role === "super_admin" && (
+            <Link href="/admin/ai-gateways">
+              <Button variant="ghost" size="sm" className="cursor-pointer">
+                <Coins className="size-4" />
+                AI Gateways
+              </Button>
+            </Link>
+          )}
           {user?.role === "super_admin" && (
             <Link href="/manage-organizations">
               <Button variant="ghost" size="sm" className="cursor-pointer">

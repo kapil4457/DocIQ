@@ -69,6 +69,9 @@ export default function AiCreditsPage() {
       setMembers(memberRes.users ?? []);
       setTimeseries(ts.months ?? []);
       setPeriod(data.period);
+      setAllocations(Object.fromEntries(
+        (data.allocations ?? []).map((a) => [a.userId, a.monthlyCents / 100])
+      ));
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load AI credits");
@@ -97,15 +100,21 @@ export default function AiCreditsPage() {
     let alive = true;
     (async () => {
       try {
-        const [data, memberRes] = await Promise.all([
+        const [data, memberRes, ts] = await Promise.all([
           fetchOrgCreditSummary(orgId, period),
           apiFetch<{ users: MemberRow[] }>(
             `/user/organization/${orgId}/users?page=1&pageSize=100`
           ),
+          fetchOrgSpendTimeseries(orgId, 6),
         ]);
         if (!alive) return;
         setSummary(data);
         setMembers(memberRes.users ?? []);
+        setTimeseries(ts.months ?? []);
+        setPeriod(data.period);
+        setAllocations(Object.fromEntries(
+          (data.allocations ?? []).map((a) => [a.userId, a.monthlyCents / 100])
+        ));
         setError(null);
       } catch (e) {
         if (!alive) return;

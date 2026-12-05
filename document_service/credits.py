@@ -18,9 +18,9 @@ rows from response-generation rows in every stat/query.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -32,31 +32,41 @@ logger = logging.getLogger("document_service.credits")
 
 _FALLBACK_INPUT_PER_M = 0.50
 _FALLBACK_OUTPUT_PER_M = 1.50
-_DEFAULT_PRICES: dict[str, dict[str, float]] = {
-    "Qwen/Qwen3-Embedding-8B": {"input": 0.02, "output": 0.0},
-    "nebius:Qwen/Qwen3-Embedding-8B": {"input": 0.02, "output": 0.0},
-}
+_price_cache: tuple[float, dict] | None = None  # (loaded_at_monotonic, {key: {input, output}})
+_PRICE_TTL = 60.0
 
 
-def _prices() -> dict[str, dict[str, float]]:
-    raw = os.getenv("RAG_MODEL_PRICES", "").strip()
-    if not raw:
-        return {}
+def _db_prices() -> dict:
+    """Read prices from the shared ai_model_catalog (same DB). TTL-cached."""
+    global _price_cache
+    now = time.monotonic()
+    if _price_cache and now - _price_cache[0] < _PRICE_TTL:
+        return _price_cache[1]
     try:
-        parsed = json.loads(raw)
-        return {
-            str(model): {"input": float(p.get("input", _FALLBACK_INPUT_PER_M)),
-                         "output": float(p.get("output", _FALLBACK_OUTPUT_PER_M))}
-            for model, p in (parsed or {}).items()
-        }
-    except (ValueError, TypeError):
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                'SELECT provider, model, "input_per_m", "output_per_m" '
+                'FROM ai_model_catalog WHERE active = TRUE'
+            )).fetchall()
+            table = {}
+            for provider, model, inp, outp in rows:
+                entry = {}
+                if inp is not None:
+                    entry["input"] = float(inp)
+                if outp is not None:
+                    entry["output"] = float(outp)
+                table[f"{provider}:{model}"] = entry
+                table[model] = entry
+            _price_cache = (now, table)
+            return table
+    except Exception:
         return {}
 
 
 def cost_micros(provider: str, model: str, prompt_tokens: int, completion_tokens: int) -> int:
-    """Same exact integer math as the backend's pricing module (kept in sync):
-    cost in micro-dollars = price_per_1M x tokens directly, no rounding."""
-    table = {**_DEFAULT_PRICES, **_prices()}
+    """Exact integer math: cost in micro-dollars = price_per_1M x tokens.
+    Prices from the DB catalog (same shared DB), fallback to conservative defaults."""
+    table = _db_prices()
     entry = table.get(f"{provider}:{model}") or table.get(model) or {}
     return int(round(float(entry.get("input", _FALLBACK_INPUT_PER_M)) * (prompt_tokens or 0)
                      + float(entry.get("output", _FALLBACK_OUTPUT_PER_M)) * (completion_tokens or 0)))

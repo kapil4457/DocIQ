@@ -10,6 +10,7 @@ from api.chat_controller import router as chat_router
 from api.consumption_controller import router as consumption_router
 from api.mcp_controller import router as mcp_router
 from api.ai_credits_controller import router as ai_credits_router
+from api.ai_model_config_controller import router as ai_model_config_router
 from utils.logger import setup_logging
 from core.exception_handler import global_exception_handler, AppError
 from utils.object_storage import ensure_bucket
@@ -75,3 +76,4 @@ app.include_router(chat_router)
 app.include_router(consumption_router)
 app.include_router(mcp_router)
 app.include_router(ai_credits_router)
+app.include_router(ai_model_config_router)

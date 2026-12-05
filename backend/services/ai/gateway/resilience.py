@@ -43,8 +43,8 @@ def retry_base_seconds() -> float:
 def complete_with_resilience(
     *,
     task: str,
-    build_gateway: Callable[[str], object],   # provider name -> BaseGateway
-    complete_call: Callable[[object, str], object],  # (gateway, model) -> GenerationResult
+    build_gateway: Callable[[object], object],   # candidate (dict|ModelChoice|provider) -> BaseGateway
+    complete_call: Callable[[object, str], object],  # (candidate, model) -> GenerationResult
     on_fallback: Callable[[str, str], None] | None = None,  # (from, to) for audit
     chain: list[ModelChoice] | None = None,   # explicit chain (else resolve_chain(task))
     retries_override: int | None = None,      # per-task retry budget (e.g. light: 0)
@@ -59,24 +59,32 @@ def complete_with_resilience(
     retries = retries_override if retries_override is not None else max_retries()
     base = retry_base_seconds()
 
+    def _model_of(choice) -> str:
+        return choice["model"] if isinstance(choice, dict) else choice.model
+
+    def _label_of(choice) -> str:
+        if isinstance(choice, dict):
+            source = choice.get("gateway") or choice.get("provider") or "primary"
+            return f"{source}/{choice['model']}"
+        return f"{choice.provider or 'primary'}/{choice.model}"
+
     for index, choice in enumerate(chain):
         try:
-            gateway = build_gateway(choice.provider)
-        except Exception as exc:  # noqa: BLE001 — provider unavailable → next candidate
-            attempts.append(f"{choice.provider or 'primary'}/{choice.model}: provider unavailable ({exc})")
+            gateway = build_gateway(choice)
+        except Exception as exc:  # noqa: BLE001 — gateway unavailable → next candidate
+            attempts.append(f"{_label_of(choice)}: gateway unavailable ({exc})")
             continue
+        model = _model_of(choice)
         for attempt in range(retries + 1):
             try:
-                return complete_call(gateway, choice.model)
+                return complete_call(choice, model)
             except GatewayError as exc:
-                attempts.append(f"{choice.provider or 'primary'}/{choice.model}: {exc}")
+                attempts.append(f"{_label_of(choice)}: {exc}")
                 if attempt < retries:
                     time.sleep(base * (2 ** attempt))
                 elif on_fallback is not None:
-                    on_fallback(
-                        f"{choice.provider or 'primary'}/{choice.model}",
-                        (chain[index + 1].model if index + 1 < len(chain) else "<exhausted>"),
-                    )
+                    nxt = _label_of(chain[index + 1]) if index + 1 < len(chain) else "<exhausted>"
+                    on_fallback(_label_of(choice), nxt)
 
     raise GatewayError(
         f"All model candidates failed for task {task!r}: " + " | ".join(attempts)

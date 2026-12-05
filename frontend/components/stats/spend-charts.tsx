@@ -65,10 +65,10 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
     return { perUser, top, other, totals: ordered };
   }, [months]);
 
-  const maxCents = Math.max(1, ...months.map((m) => m.totalCostMicros));
+  const maxCents = Math.max(1, ...months.map((m) => m.totalCostMicros || 0));
   const W = 560, H = 200, PAD_L = 8, PAD_B = 22, PAD_T = 10;
   const barW = Math.min(56, (W - PAD_L) / Math.max(months.length, 1) - 10);
-  const scale = (cents: number) => (cents / maxCents) * (H - PAD_B - PAD_T);
+  const scale = (cents: number) => Math.min(H - PAD_B - PAD_T, Math.max(0, (cents || 0) / maxCents) * (H - PAD_B - PAD_T));
 
   if (!months.length) return null;
 
@@ -197,8 +197,8 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
   const palette = useSeriesColors();
   const [hover, setHover] = useState<{ period: string; x: number; y: number } | null>(null);
   const W = 560, H = 180, PAD_B = 22, PAD_T = 10;
-  const maxCents = Math.max(1, ...months.map((m) => m.costMicros));
-  const scale = (cents: number) => (cents / maxCents) * (H - PAD_B - PAD_T);
+  const maxCents = Math.max(1, ...months.map((m) => m.costMicros || 0));
+  const scale = (cents: number) => Math.min(H - PAD_B - PAD_T, Math.max(0, (cents || 0) / maxCents) * (H - PAD_B - PAD_T));
   const barW = Math.min(48, (W - 12) / Math.max(months.length, 1) - 10);
   if (!months.length) return null;
 

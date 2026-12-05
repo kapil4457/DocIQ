@@ -13,11 +13,11 @@ Tasks:
 - embedding     : embed_query (fixed by RAG_EMBEDDING_MODEL — matching the
                   ingestion embedding is a hard invariant, NOT a preference)
 
-Env knobs (all optional; sensible fallbacks to RAG_RESPONSE_MODEL):
-- RAG_MODEL_GENERATION, RAG_MODEL_ROUTING, RAG_MODEL_LIGHT
-- RAG_FALLBACK_<TASK> — comma-separated "provider:model" fallback chain,
-  e.g. RAG_FALLBACK_GENERATION="openai:gpt-4.1-mini,google/gemma-3-27b-it"
-  (provider omitted → the primary provider). "none" disables fallbacks.
+No env knobs: models and chains live in the DB (ai_model_catalog +
+ai_org_model_config, platform super admin). This module provides the
+BOOTSTRAP seed (FALLBACK_POOLS — the initial models seeded into the DB) and
+the LAST-RESORT chain used when the DB is unreachable or an org has no
+override. All env-based model config (RAG_MODEL_*, RAG_FALLBACK_*) is gone.
 """
 
 from __future__ import annotations
@@ -27,13 +27,6 @@ from dataclasses import dataclass
 
 TASKS = ("generation", "routing", "light", "embedding")
 
-_MODEL_ENV = {
-    "generation": "RAG_MODEL_GENERATION",
-    "routing": "RAG_MODEL_ROUTING",
-    "light": "RAG_MODEL_LIGHT",
-}
-
-
 @dataclass(frozen=True)
 class ModelChoice:
     provider: str      # "" = primary provider (AI_GATEWAY_PROVIDER)
@@ -42,33 +35,10 @@ class ModelChoice:
 
 
 def _model_for_task(task: str) -> str:
-    if task in _MODEL_ENV:
-        return os.getenv(_MODEL_ENV[task]) or os.getenv("RAG_RESPONSE_MODEL", "")
     if task == "embedding":
         return os.getenv("RAG_EMBEDDING_MODEL", "")
-    raise ValueError(f"Unknown AI task: {task!r}")
-
-
-def _fallback_chain(task: str) -> list[ModelChoice]:
-    """Parse RAG_FALLBACK_<TASK>="provider:model,provider:model". The
-    provider part may be empty (primary provider). """
-    raw = os.getenv(f"RAG_FALLBACK_{task.upper()}", "").strip()
-    if not raw or raw.lower() == "none":
-        return []
-    primary_provider = os.getenv("AI_GATEWAY_PROVIDER", "")
-    chain: list[ModelChoice] = []
-    for entry in raw.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        if ":" in entry:
-            provider, _, model = entry.partition(":")
-        else:
-            provider, model = primary_provider, entry
-        if not model:
-            continue
-        chain.append(ModelChoice(provider=provider, model=model, task=task))
-    return chain
+    pool = FALLBACK_POOLS.get(task, [])
+    return pool[0] if pool else os.getenv("RAG_RESPONSE_MODEL", "")
 
 
 # 3-layer fallback: primary → fallback 1 → fallback 2, on DIFFERENT model
@@ -95,9 +65,9 @@ def _fallback_chain(task: str) -> list[ModelChoice]:
 # the pools hold the other verified cheap models (all ≤$0.60/M output), so
 # every layer of every chain costs the same cheap-tier band.
 FALLBACK_POOLS: dict[str, list[str]] = {
-    "generation": ["openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash", "Qwen/Qwen3-30B-A3B-Instruct-2507"],
-    "routing": ["openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash", "Qwen/Qwen3-30B-A3B-Instruct-2507"],
-    "light": ["openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash", "Qwen/Qwen3-30B-A3B-Instruct-2507"],
+    "generation": ["Qwen/Qwen3-30B-A3B-Instruct-2507", "openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash"],
+    "routing": ["Qwen/Qwen3-30B-A3B-Instruct-2507", "openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash"],
+    "light": ["Qwen/Qwen3-30B-A3B-Instruct-2507", "openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash"],
 }
 
 FALLBACK_LAYERS = 3  # including the primary
@@ -107,26 +77,17 @@ def resolve_chain(task: str) -> list[ModelChoice]:
     """The full candidate chain for a task: primary model first, then the
     3-layer fallback (default or env-configured). Deduplicated by model.
 
-    RAG_FALLBACK_<TASK> semantics:
-    - unset      → the 3-layer default chain (primary + two cross-family models)
-    - "none"     → explicit opt-out: single-model chain, no fallback
-    - a list     → exactly that chain (1 entry = no fallback, N > 3 allowed)"""
+    The chain is purely from FALLBACK_POOLS — per-org overrides live in
+    ai_org_model_config (DB), managed by the platform super admin."""
     if task not in TASKS:
         raise ValueError(f"Unknown AI task: {task!r}")
     primary = ModelChoice(provider="", model=_model_for_task(task), task=task)
     if task == "embedding":
         # Dimension invariant: no silent vector-space changes.
         return [primary]
-    env_raw = os.getenv(f"RAG_FALLBACK_{task.upper()}", "").strip()
-    if env_raw.lower() == "none":
-        return [primary]
-    fallbacks = _fallback_chain(task)
-    if fallbacks:
-        ordered = [primary] + fallbacks
-    else:
-        pool = [m for m in FALLBACK_POOLS.get(task, []) if m != primary.model]
-        ordered = [primary] + [ModelChoice(provider="", model=m, task=task)
-                               for m in pool[: FALLBACK_LAYERS - 1]]
+    pool = [m for m in FALLBACK_POOLS.get(task, []) if m != primary.model]
+    ordered = [primary] + [ModelChoice(provider="", model=m, task=task)
+                           for m in pool[: FALLBACK_LAYERS - 1]]
     seen = set()
     chain = []
     for choice in ordered:

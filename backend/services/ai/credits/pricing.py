@@ -1,12 +1,9 @@
 """Model pricing → real-dollar credit accounting.
 
-Prices are USD per 1M tokens, keyed by PROVIDER and MODEL — the same model
-name can be served by different providers at different prices, so the
-authoritative key is "provider:model". Lookup order:
-1. RAG_MODEL_PRICES env: JSON {"nebius:Qwen/Qwen3-8B": {"input": 0.2, "output": 0.6},
-   "Qwen/Qwen3-8B": {...}} — provider-prefixed entries win over bare model keys.
-2. DEFAULT_PRICES (bare model keys — Nebius-scale for the models in use).
-3. Conservative fallbacks (never silently zero).
+Prices are USD per 1M tokens, keyed by PROVIDER and MODEL. Lookup order:
+1. DB catalog (ai_model_catalog, platform super admin manages — TTL-cached)
+2. DEFAULT_PRICES (bare model keys — bootstrap/last-resort if the DB has no
+   entry for a model; never silently zero)
 
 Credit unit: 1 credit = 1 cent (US$0.01). Allocations and balances are
 budgets in integer cents; the ledger locks `cost_micros` at call time so later
@@ -23,6 +20,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
+
+from sqlalchemy import select
 
 logger = logging.getLogger("app.ai.credits.pricing")
 
@@ -50,24 +50,6 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
 # conservative defaults so unbudgeted models can't silently cost zero.
 FALLBACK_INPUT_PER_M = 0.50
 FALLBACK_OUTPUT_PER_M = 1.50
-
-
-def _env_prices() -> dict[str, dict[str, float]]:
-    raw = os.getenv("RAG_MODEL_PRICES", "").strip()
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        out = {}
-        for model, prices in (parsed or {}).items():
-            out[str(model)] = {
-                "input": float(prices.get("input", FALLBACK_INPUT_PER_M)),
-                "output": float(prices.get("output", FALLBACK_OUTPUT_PER_M)),
-            }
-        return out
-    except (ValueError, TypeError) as exc:
-        logger.warning("RAG_MODEL_PRICES unreadable (%s); using defaults", exc)
-        return {}
 
 
 def price_per_token(provider: str, model: str) -> tuple[float, float]:
@@ -103,10 +85,50 @@ def estimate_cost_micros(provider: str, model: str, prompt_chars: int,
     return cost_micros(provider, model, prompt_tokens, int(max_tokens or 0))
 
 
+_db_price_cache: tuple[float, dict] | None = None  # (loaded_at_monotonic, {key: {input, output}})
+_DB_PRICE_TTL = 60.0
+
+
+def _db_prices() -> dict:
+    """DB-catalog prices (platform super admin manages); TTL-cached."""
+    global _db_price_cache
+    now = time.monotonic()
+    if _db_price_cache and now - _db_price_cache[0] < _DB_PRICE_TTL:
+        return _db_price_cache[1]
+    try:
+        from database.db_engine import SessionLocal
+        from database.models.ai_model_config import AiModelCatalog
+        db = SessionLocal()
+        try:
+            rows = db.execute(
+                select(AiModelCatalog).where(AiModelCatalog.active == True)  # noqa: E712
+            ).scalars().all()
+            table = {}
+            for r in rows:
+                if r.input_per_m is not None or r.output_per_m is not None:
+                    entry = {}
+                    if r.input_per_m is not None:
+                        entry["input"] = float(r.input_per_m)
+                    if r.output_per_m is not None:
+                        entry["output"] = float(r.output_per_m)
+                    table[f"{r.provider}:{r.model}"] = entry
+                    table[r.model] = entry
+            _db_price_cache = (now, table)
+            return table
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 — pricing DB unavailable → env/defaults
+        return {}
+
+
 def _price_per_m(provider: str, model: str) -> tuple[float, float]:
-    """(input_usd_per_1M, output_usd_per_1M) for one provider:model."""
-    table = {**DEFAULT_PRICES, **_env_prices()}
-    entry = table.get(f"{provider}:{model}") or table.get(model) or {}
+    """(input_usd_per_1M, output_usd_per_1M) for one provider:model.
+    Precedence: DB catalog (platform-managed) → built-in defaults."""
+    db_table = _db_prices()
+    entry = db_table.get(f"{provider}:{model}") or db_table.get(model) or {}
+    if not entry:
+        table = DEFAULT_PRICES
+        entry = table.get(f"{provider}:{model}") or table.get(model) or {}
     return float(entry.get("input", FALLBACK_INPUT_PER_M)), float(entry.get("output", FALLBACK_OUTPUT_PER_M))
 
 

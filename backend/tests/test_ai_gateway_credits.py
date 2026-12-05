@@ -42,56 +42,42 @@ class _FakeGateway(BaseGateway):
 
 
 class TestModelSelection(unittest.TestCase):
-    def setUp(self):
-        os.environ.pop("RAG_MODEL_LIGHT", None)
-        os.environ.pop("RAG_MODEL_ROUTING", None)
-        os.environ.pop("RAG_FALLBACK_GENERATION", None)
-        os.environ["RAG_RESPONSE_MODEL"] = "primary/model-a"
+    """Chains resolve purely from FALLBACK_POOLS — no env vars."""
 
-    def tearDown(self):
-        for k in ("RAG_RESPONSE_MODEL", "RAG_MODEL_LIGHT", "RAG_MODEL_ROUTING",
-                  "RAG_FALLBACK_GENERATION", "RAG_FALLBACK_LIGHT"):
-            os.environ.pop(k, None)
+    def test_pool_provides_three_layer_chain(self):
+        for task in ("generation", "routing", "light"):
+            chain = resolve_chain(task)
+            self.assertEqual(len(chain), 3, f"{task}: {chain}")
+            models = [c.model for c in chain]
+            self.assertEqual(len(set(models)), 3, f"{task}: models must be distinct")
 
-    def test_tasks_fall_back_to_response_model(self):
-        self.assertEqual(default_for_task("generation"), "primary/model-a")
-        self.assertEqual(default_for_task("light"), "primary/model-a")
+    def test_embedding_never_falls_back(self):
+        # dimension invariant: a different embedding model would silently
+        # change the vector space of the index/query
+        self.assertEqual(len(resolve_chain("embedding")), 1)
 
-    def test_light_task_uses_its_own_model(self):
-        os.environ["RAG_MODEL_LIGHT"] = "google/gemma-3-27b-it"
-        self.assertEqual(default_for_task("light"), "google/gemma-3-27b-it")
-        # generation unaffected
-        self.assertEqual(default_for_task("generation"), "primary/model-a")
-
-    def test_fallback_chain_parses(self):
-        os.environ["RAG_FALLBACK_LIGHT"] = "openai:gpt-4.1-mini,google/gemma-3-27b-it"
-        chain = resolve_chain("light")
-        self.assertEqual(len(chain), 3)
-        self.assertEqual(chain[0].model, "primary/model-a")
-        self.assertEqual(chain[1].provider, "openai")
-        self.assertEqual(chain[2].provider, os.getenv("AI_GATEWAY_PROVIDER", ""))  # empty → primary
-
-    def test_fallback_none_disables_chain(self):
-        os.environ["RAG_FALLBACK_LIGHT"] = "none"
-        self.assertEqual(len(resolve_chain("light")), 1)
+    def test_primary_is_first_pool_entry(self):
+        self.assertEqual(default_for_task("generation"), "Qwen/Qwen3-30B-A3B-Instruct-2507")
+        self.assertEqual(default_for_task("light"), "Qwen/Qwen3-30B-A3B-Instruct-2507")
 
 
 class TestResilience(unittest.TestCase):
     def setUp(self):
         os.environ["RAG_GATEWAY_MAX_RETRIES"] = "1"
         os.environ["RAG_GATEWAY_RETRY_BASE_S"] = "0.01"
-        os.environ["RAG_FALLBACK_LIGHT"] = "openai:backup-model"
-        os.environ["RAG_RESPONSE_MODEL"] = "primary/model-a"
 
     def tearDown(self):
-        for k in ("RAG_GATEWAY_MAX_RETRIES", "RAG_GATEWAY_RETRY_BASE_S",
-                  "RAG_FALLBACK_LIGHT", "RAG_RESPONSE_MODEL"):
+        for k in ("RAG_GATEWAY_MAX_RETRIES", "RAG_GATEWAY_RETRY_BASE_S"):
             os.environ.pop(k, None)
 
     def _runner(self, providers: dict):
-        def build(provider):
-            return providers[provider or "primary"]
-        def call(gateway, model):
+        def build(candidate):
+            if isinstance(candidate, dict):
+                provider = candidate.get("provider") or ""
+                return providers[provider or "primary"]
+            return providers[candidate.provider or "primary"]
+        def call(candidate, model):
+            gateway = build(candidate)
             return gateway.complete(system="s", messages=[], max_tokens=1,
                                     temperature=0, timeout=1, model=model)
         return build, call
@@ -107,16 +93,19 @@ class TestResilience(unittest.TestCase):
     def test_fallback_to_next_candidate(self):
         primary = _FakeGateway(fail_times=99)
         backup = _FakeGateway(text="from-backup")
-        build, call = self._runner({"primary": primary, "openai": backup})
+        build, call = self._runner({"primary": primary, "backup": backup})
+        chain = [
+            ModelChoice(provider="primary", model="primary/model-a", task="light"),
+            ModelChoice(provider="backup", model="backup-model", task="light"),
+        ]
         result = resilience.complete_with_resilience(
-            task="light", build_gateway=build, complete_call=call)
+            task="light", build_gateway=build, complete_call=call, chain=chain)
         self.assertEqual(result.text, "from-backup")
         self.assertGreater(primary.calls, 0)
 
     def test_all_candidates_fail_raises(self):
         build, call = self._runner({
             "primary": _FakeGateway(fail_times=99),
-            "openai": _FakeGateway(fail_times=99),
         })
         with self.assertRaises(GatewayError) as ctx:
             resilience.complete_with_resilience(
@@ -153,8 +142,9 @@ class TestPolicyGatewayUsage(unittest.TestCase):
 
         pg = PolicyGateway(inner, build_for_provider=lambda p: (_ for _ in ()).throw(GatewayError("no")),
                            db_session_factory=session_factory)
+        import uuid as _uuid
         ai_context.set_ai_request_context(ai_context.AiRequestContext(
-            organization_id=object(), user_id="u1"))
+            organization_id=_uuid.uuid4(), user_id="u1"))
         try:
             with patch("services.ai.gateway.policy.credits", _FakeCredits):
                 result = pg.complete(system="s", messages=[], max_tokens=1,
@@ -354,38 +344,5 @@ if os.getenv("RUN_DB_TESTS") == "1":
                     monthly_cents=100, actor_id=self.user)
 
 
-class TestThreeLayerFallback(unittest.TestCase):
-    """Every generation task resolves through a 3-layer chain by default."""
-
-    def setUp(self):
-        os.environ["RAG_RESPONSE_MODEL"] = "primary/model-a"
-        os.environ.pop("RAG_MODEL_LIGHT", None)
-        os.environ.pop("RAG_FALLBACK_LIGHT", None)
-        os.environ.pop("RAG_FALLBACK_GENERATION", None)
-
-    def tearDown(self):
-        for k in ("RAG_RESPONSE_MODEL", "RAG_MODEL_LIGHT",
-                  "RAG_FALLBACK_LIGHT", "RAG_FALLBACK_GENERATION"):
-            os.environ.pop(k, None)
-
-    def test_default_chain_has_three_layers(self):
-        for task in ("generation", "routing", "light"):
-            chain = resolve_chain(task)
-            self.assertEqual(len(chain), 3, f"{task} chain: {chain}")
-            self.assertNotEqual(chain[0].model, chain[1].model)
-            self.assertNotEqual(chain[1].model, chain[2].model)
-
-    def test_embedding_never_falls_back(self):
-        # dimension invariant: a different embedding model would silently
-        # change the vector space of the index/query
-        self.assertEqual(len(resolve_chain("embedding")), 1)
-
-    def test_env_chain_wins_over_default(self):
-        os.environ["RAG_FALLBACK_LIGHT"] = "openai:gpt-4.1-mini"
-        chain = resolve_chain("light")
-        self.assertEqual([c.provider for c in chain], ["", "openai"])
-        self.assertEqual(len(chain), 2)  # exactly the env chain, no padding
-
-    def test_duplicate_models_deduped(self):
-        os.environ["RAG_FALLBACK_LIGHT"] = "primary/model-a"
-        self.assertEqual(len(resolve_chain("light")), 1)
+if __name__ == '__main__':
+    unittest.main()
