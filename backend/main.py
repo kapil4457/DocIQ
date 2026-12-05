@@ -44,6 +44,17 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down DocIQ backend...")
 
 app = FastAPI(lifespan=lifespan)
+
+# Rate limiting (slowapi — the standard FastAPI rate-limiting library):
+# per-route limits are declared as decorators; the middleware enforces them
+# and the registered handler turns RateLimitExceeded into 429 + Retry-After.
+from slowapi import _rate_limit_exceeded_handler  # noqa: F401
+from slowapi.errors import RateLimitExceeded  # noqa: E402
+from slowapi.middleware import SlowAPIMiddleware  # noqa: E402
+from utils.rate_limiting import limiter, rate_limit_exceeded_handler  # noqa: E402
+
+app.state.limiter = limiter
+app.add_middleware(SlowAPIMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,
@@ -52,6 +63,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_exception_handler(AppError, global_exception_handler)
+app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 app.add_exception_handler(Exception, global_exception_handler)
 app.include_router(health_router)
 app.include_router(organization_router)

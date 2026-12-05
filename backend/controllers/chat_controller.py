@@ -4,7 +4,7 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -24,6 +24,8 @@ from dto.response.chat import (
 )
 from services import chat_service
 from utils.auth_dependencies import CurrentUser
+from utils.rate_limiting import chat_limit_string, limiter
+from utils.stream_concurrency import acquire_stream_slot, release_stream_slot
 
 logger = logging.getLogger("app.controllers.chat")
 
@@ -90,7 +92,9 @@ def get_messages(
 
 
 @router.post("/conversations/{conversation_id}/messages", response_model=SendMessageResponse)
+@limiter.limit(lambda: chat_limit_string())
 def send_message(
+    request: Request,
     conversation_id: uuid.UUID,
     payload: SendMessageRequest,
     user: CurrentUser,
@@ -115,11 +119,14 @@ def send_message(
 
 
 @router.post("/conversations/{conversation_id}/messages/stream")
+@limiter.limit(lambda: chat_limit_string())
 def send_message_stream(
+    request: Request,
     conversation_id: uuid.UUID,
     payload: SendMessageRequest,
     user: CurrentUser,
     db: Annotated[Session, Depends(get_db)],
+    stream_slot: str = Depends(acquire_stream_slot),
 ):
     """SSE stream of one RAG turn: realtime `step` events (high-level agentic
     progress) followed by a final `done` event carrying the SAME payload as
@@ -155,11 +162,16 @@ def send_message_stream(
                 worker_db.close()
 
         threading.Thread(target=run, daemon=True).start()
-        while True:
-            item = events.get()
-            yield f"event: {item['type']}\ndata: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
-            if item["type"] in ("done", "error"):
-                break
+        try:
+            while True:
+                item = events.get()
+                yield f"event: {item['type']}\ndata: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
+                if item["type"] in ("done", "error"):
+                    break
+        finally:
+            # Runs when the stream completes OR the client disconnects —
+            # the concurrency slot is never leaked.
+            release_stream_slot(stream_slot)
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={
         "Cache-Control": "no-cache",

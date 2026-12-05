@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
@@ -22,13 +22,15 @@ from services.user_service import (
     refresh_token_handler,
 )
 from utils.auth_dependencies import OrgSuperAdminDependency
+from utils.rate_limiting import auth_limit_string, limiter
 
 router = APIRouter(prefix="/user", tags=["User"])
 
 
 @router.post("/login")
-def login(request: LoginUserRequest, db: Annotated[Session, Depends(get_db)]):
-    return login_handler(db, request)
+@limiter.limit(lambda: auth_limit_string())
+def login(request: Request, req: LoginUserRequest, db: Annotated[Session, Depends(get_db)]):
+    return login_handler(db, req)
 
 
 @router.post("/refresh")

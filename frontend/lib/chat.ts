@@ -1,5 +1,6 @@
 import { apiFetch } from "./api";
 import { getUser } from "./auth";
+import { notifyRateLimit, parseRetryAfter, RateLimitError } from "./rate-limit";
 
 // ---- types (mirror backend dto/response/chat.py — snake_case on the wire) ----
 
@@ -130,6 +131,16 @@ export async function streamChatMessage(
   });
 
   if (!res.ok || !res.body) {
+    if (res.status === 429) {
+      const retryAfter = parseRetryAfter(res);
+      let detail = "Too many requests";
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {}
+      notifyRateLimit(retryAfter, "chat");
+      throw new RateLimitError(detail, retryAfter);
+    }
     let detail = `Request failed (${res.status})`;
     try {
       const body = await res.json();

@@ -1,4 +1,5 @@
 import { getUser, setUser } from "./auth";
+import { notifyRateLimit, parseRetryAfter, RateLimitError } from "./rate-limit";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -54,6 +55,16 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   if (!res.ok) {
     if (res.status === 401) {
       setUser(null);
+    }
+    if (res.status === 429) {
+      const retryAfter = parseRetryAfter(res);
+      let detail = "Too many requests";
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {}
+      notifyRateLimit(retryAfter, "api");
+      throw new RateLimitError(detail, retryAfter);
     }
     let detail = `Request failed (${res.status})`;
     try {

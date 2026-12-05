@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { Navbar } from "@/components/navbar";
 import { ToastProvider } from "@/components/ui/toast";
+import { RateLimitBanner } from "@/components/ui/rate-limit-banner";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -29,6 +30,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <ToastProvider>
           <Navbar />
           {children}
+          <RateLimitBanner />
         </ToastProvider>
       </body>
     </html>
