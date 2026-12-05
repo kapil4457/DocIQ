@@ -53,10 +53,10 @@ class EvalConfig:
 
     langsmith_enabled: bool = _env_bool("EVAL_LANGSMITH_ENABLED", False)
 
-    # Price per 1M tokens, used for the cost model (adjust to the provider's
-    # pricing; these are Nebius-scale placeholders refined by the pilot).
-    price_per_m_input: float = _env_float("EVAL_PRICE_PER_M_INPUT", 0.20)
-    price_per_m_output: float = _env_float("EVAL_PRICE_PER_M_OUTPUT", 0.60)
+    # Price per 1M tokens for the run's RESPONSE model (defaults match the
+    # confirmed Nebius pricing for the cheap-tier primary Qwen3-30B-A3B).
+    price_per_m_input: float = _env_float("EVAL_PRICE_PER_M_INPUT", 0.10)
+    price_per_m_output: float = _env_float("EVAL_PRICE_PER_M_OUTPUT", 0.30)
 
     root: Path = Path(__file__).resolve().parent
     datasets_dir: Path = root / "datasets"

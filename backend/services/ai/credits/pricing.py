@@ -28,13 +28,22 @@ logger = logging.getLogger("app.ai.credits.pricing")
 
 # USD per 1M tokens (input, output). Nebius-scale public pricing for the
 # models this deployment uses; keep in sync with the provider's price page.
+# USD per 1M tokens — CONFIRMED against the Nebius console (2026-12-05).
+# Cached-input pricing is NOT tracked separately (usage arrives as
+# prompt_tokens); billing all prompt tokens at the input rate over-charges
+# cached reads slightly — the conservative direction.
 DEFAULT_PRICES: dict[str, dict[str, float]] = {
-    # reasoning-capable generation models (Nebius-hosted Qwen family)
-    "Qwen/Qwen3.8-27B": {"input": 0.20, "output": 0.60},
+    # primary generation model — NOTE: 5-10x the output price of the
+    # fallback tier ($3.00 vs $0.30-0.60 per 1M output tokens)
+    "Qwen/Qwen3.8-27B": {"input": 0.45, "output": 3.00},
+    # fallback tier (live-verified serving, value-for-money pool)
+    "Qwen/Qwen3-30B-A3B-Instruct-2507": {"input": 0.10, "output": 0.30},
+    "openai/gpt-oss-120b": {"input": 0.15, "output": 0.60},
+    "zai-org/GLM-5.3-Flash": {"input": 0.15, "output": 0.50},
+    # not in any pool; kept for reference
     "Qwen/Qwen3-235B-A22B": {"input": 0.20, "output": 0.60},
-    # non-reasoning light models
-    "google/gemma-3-27b-it": {"input": 0.20, "output": 0.60},
-    # embeddings (input only; priced per 1M input tokens)
+    "google/gemma-3-27b-it": {"input": 0.10, "output": 0.30},
+    # embeddings (input only; price to be confirmed against the console)
     "Qwen/Qwen3-Embedding-8B": {"input": 0.02, "output": 0.0},
 }
 

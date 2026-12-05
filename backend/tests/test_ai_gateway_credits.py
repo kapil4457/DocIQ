@@ -350,3 +350,40 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 credits.set_allocation(
                     self.db, organization_id=self.org.id, user_id=outsider,
                     monthly_cents=100, actor_id=self.user)
+
+
+class TestThreeLayerFallback(unittest.TestCase):
+    """Every generation task resolves through a 3-layer chain by default."""
+
+    def setUp(self):
+        os.environ["RAG_RESPONSE_MODEL"] = "primary/model-a"
+        os.environ.pop("RAG_MODEL_LIGHT", None)
+        os.environ.pop("RAG_FALLBACK_LIGHT", None)
+        os.environ.pop("RAG_FALLBACK_GENERATION", None)
+
+    def tearDown(self):
+        for k in ("RAG_RESPONSE_MODEL", "RAG_MODEL_LIGHT",
+                  "RAG_FALLBACK_LIGHT", "RAG_FALLBACK_GENERATION"):
+            os.environ.pop(k, None)
+
+    def test_default_chain_has_three_layers(self):
+        for task in ("generation", "routing", "light"):
+            chain = resolve_chain(task)
+            self.assertEqual(len(chain), 3, f"{task} chain: {chain}")
+            self.assertNotEqual(chain[0].model, chain[1].model)
+            self.assertNotEqual(chain[1].model, chain[2].model)
+
+    def test_embedding_never_falls_back(self):
+        # dimension invariant: a different embedding model would silently
+        # change the vector space of the index/query
+        self.assertEqual(len(resolve_chain("embedding")), 1)
+
+    def test_env_chain_wins_over_default(self):
+        os.environ["RAG_FALLBACK_LIGHT"] = "openai:gpt-4.1-mini"
+        chain = resolve_chain("light")
+        self.assertEqual([c.provider for c in chain], ["", "openai"])
+        self.assertEqual(len(chain), 2)  # exactly the env chain, no padding
+
+    def test_duplicate_models_deduped(self):
+        os.environ["RAG_FALLBACK_LIGHT"] = "primary/model-a"
+        self.assertEqual(len(resolve_chain("light")), 1)

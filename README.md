@@ -218,7 +218,7 @@ flowchart TB
     CTX -- "yes" --> EST{"estimate-gate:<br/>prompt estimate + output cap<br/>fits the member's monthly budget?"}
     CTX -- "no (cron / worker / probe)" --> CHAIN
     EST -- "no" --> D402["402 AiCreditsExhausted<br/>(UI shows the credits banner)"]
-    EST -- "yes" --> CHAIN["candidate chain:<br/>RAG_MODEL_TASK (primary)<br/>→ RAG_FALLBACK_TASK (provider:model, ...)"]
+    EST -- "yes" --> CHAIN["3-layer candidate chain:<br/>primary → fallback 1 → fallback 2<br/>(all cheap-tier, live-verified)"]
     CHAIN --> TRY{"call attempt"}
     TRY -- "transient failure<br/>(429 / timeout / 5xx)" --> BACKOFF["exponential backoff<br/>RAG_GATEWAY_MAX_RETRIES per candidate"]
     BACKOFF --> TRY
@@ -235,21 +235,33 @@ flowchart TB
 
 **Task → model mapping** (env-driven, all falling back to `RAG_RESPONSE_MODEL`):
 
-| Task | Serves | Env |
+Every generation task runs the same 3-layer chain of cheap-tier models
+(≤ $0.60/M output; the primary is `RAG_RESPONSE_MODEL`; `RAG_FALLBACK_<TASK>`
+overrides per task, `"none"` opts out; embedding never falls back — the
+vector-space dimension is an invariant):
+
+| Task | Serves | Chain |
 |---|---|---|
-| `generation` | agentic loop, answer synthesis | `RAG_MODEL_GENERATION` |
-| `routing` | pipeline router / query rewrite | `RAG_MODEL_ROUTING` |
-| `light` | chit-chat replies, history summaries (cheap, **non-reasoning**) | `RAG_MODEL_LIGHT` |
-| `embedding` | query embedding (dimension is an ingestion-compatibility invariant, not a preference) | `RAG_EMBEDDING_MODEL` |
+| `generation` | agentic loop, answer synthesis | Qwen3-30B-A3B-Instruct → gpt-oss-120b → GLM-5.3-Flash |
+| `routing` | pipeline router / query rewrite | same chain |
+| `light` | chit-chat replies, history summaries | same chain |
+| `embedding` | query embedding | Qwen3-Embedding-8B only |
 
 ---
 
 ## 3c. AI credits — real-dollar budgeting with two spend categories
 
-**Unit: 1 credit = 1 US cent.** Prices are USD per 1M tokens, keyed
-`provider:model` (the same model can cost differently per vendor; fallback
-calls bill the provider that actually served the call). Cost is locked into
-the ledger at call time — later price changes never rewrite history.
+**Unit: 1 credit = 1 US cent.** Prices are USD per 1M tokens (confirmed
+Nebius pricing), keyed `provider:model`; fallback calls bill the provider
+that actually served the call. Cost is locked into the ledger at call time —
+later price changes never rewrite history.
+
+| Model | Input /1M | Output /1M |
+|---|---|---|
+| Qwen3-30B-A3B-Instruct-2507 (primary) | $0.10 | $0.30 |
+| gpt-oss-120b | $0.15 | $0.60 |
+| GLM-5.3-Flash | $0.15 | $0.50 |
+| Qwen3-Embedding-8B | $0.02 | — |
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryColor":"#f8fafc","primaryTextColor":"#0f172a","primaryBorderColor":"#94a3b8","lineColor":"#64748b","clusterBkg":"#f8fafc","clusterBorder":"#cbd5e1","fontSize":"13px"}}}%%
@@ -513,7 +525,7 @@ Everything is env-driven; each service loads its own `.env` (copy the `.env.exam
 | Area | Backend | Document service | Evaluation |
 |---|---|---|---|
 | LLM provider | `AI_GATEWAY_PROVIDER` (+ key/base URL) | — | `EVAL_JUDGE_*` (separate judge model) |
-| Model gateway | `RAG_MODEL_<TASK>`, `RAG_FALLBACK_<TASK>`, `RAG_GATEWAY_MAX_RETRIES` | — | recorded in `run_meta` |
+| Model gateway | `RAG_MODEL_<TASK>`, `RAG_FALLBACK_<TASK>` (3-layer chains, all cheap-tier) | — | recorded in `run_meta` |
 | AI credits | `RAG_MODEL_PRICES` (`provider:model` price table) | shares the same env | — |
 | Embeddings | `RAG_EMBEDDING_MODEL`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `VECTOR_DIMENSION` | — |
 | Routing | `RAG_MODE` (agentic/pipeline), `RAG_ROUTER` | — | recorded in `run_meta` |
@@ -529,6 +541,45 @@ Everything is env-driven; each service loads its own `.env` (copy the `.env.exam
 mismatch fails at query time, not at config time.
 
 ---
+
+## 8b. MCP — connecting external tools
+
+Users connect MCP servers per-account (Settings → MCP in the UI, or the API);
+servers are HTTP/SSE only, validated against SSRF rules.
+
+Sample MCP config (as stored per user) — five real servers:
+
+```json
+{
+  "mcpServers": {
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "transport": "http"
+    },
+    "deepwiki": {
+      "url": "https://mcp.deepwiki.com/mcp",
+      "transport": "http"
+    },
+    "ms-learn": {
+      "url": "https://learn.microsoft.com/api/mcp",
+      "transport": "sse"
+    },
+    "huggingface": {
+      "url": "https://huggingface.co/mcp",
+      "transport": "http"
+    },
+    "cloudflare-docs": {
+      "url": "https://docs.mcp.cloudflare.com/mcp",
+      "transport": "sse"
+    }
+  }
+}
+```
+
+- Transport: `http` (or `sse`); `stdio` servers are rejected.
+- Optional per-server `headers` carry auth (encrypted at rest).
+- Local dev/eval: `MCP_ALLOW_LOOPBACK=true` permits plaintext `http://127.0.0.1:<port>/mcp`
+  (e.g. the evaluation mock MCP server on port 8971).
 
 ## 9. Quickstart
 

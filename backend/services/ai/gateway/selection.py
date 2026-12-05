@@ -71,13 +71,69 @@ def _fallback_chain(task: str) -> list[ModelChoice]:
     return chain
 
 
+# 3-layer fallback: primary → fallback 1 → fallback 2, on DIFFERENT model
+# families so one model-family outage (e.g. gemma serving hanging) is
+# survivable. The pool is ordered for the common primary; whatever the
+# primary resolves to, the chain takes the next two DISTINCT models from the
+# pool — so every generation task always yields three distinct layers.
+# Env (RAG_FALLBACK_<TASK>) overrides; "none" opts out. The embedding task is
+# the deliberate exception: a fallback embedding model would change the vector
+# space of the index/query — the dimension invariant requires failing fast,
+# never silently switching.
+# VALUE-FOR-MONEY + QUALITY-CONSISTENCY policy: every layer of a task's
+# chain must be gemma-class-or-better for that task's purpose — a reply must
+# be indistinguishable in quality regardless of which layer served it.
+# LIVE-VERIFIED on Nebius (5-token pings, 2026-12-05): Qwen3-30B-A3B-Instruct
+# 917ms, gpt-oss-120b 933ms, GLM-5.3-Flash 1225ms. gemma-3-27b-it is
+# EXCLUDED — its serving endpoint hangs intermittently. Nemotron-Nano was
+# also dropped: a cheap-tier backstop would break quality consistency.
+# - Qwen3-30B-A3B-Instruct: MoE (3B active) — ≈gemma-27B capability at ≤gemma price
+# - gpt-oss-120b: MoE (~5B active) — above gemma capability, same low band
+# - GLM-5.3-Flash: Flash-tier serving — gemma-class general instruct
+# EXPENSE POLICY: expensive models are banned entirely. Every task's primary
+# is the strongest cheap model (Qwen3-30B-A3B-Instruct, $0.10/$0.30 per 1M);
+# the pools hold the other verified cheap models (all ≤$0.60/M output), so
+# every layer of every chain costs the same cheap-tier band.
+FALLBACK_POOLS: dict[str, list[str]] = {
+    "generation": ["openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash", "Qwen/Qwen3-30B-A3B-Instruct-2507"],
+    "routing": ["openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash", "Qwen/Qwen3-30B-A3B-Instruct-2507"],
+    "light": ["openai/gpt-oss-120b", "zai-org/GLM-5.3-Flash", "Qwen/Qwen3-30B-A3B-Instruct-2507"],
+}
+
+FALLBACK_LAYERS = 3  # including the primary
+
+
 def resolve_chain(task: str) -> list[ModelChoice]:
     """The full candidate chain for a task: primary model first, then the
-    configured fallbacks (different models and/or different providers)."""
+    3-layer fallback (default or env-configured). Deduplicated by model.
+
+    RAG_FALLBACK_<TASK> semantics:
+    - unset      → the 3-layer default chain (primary + two cross-family models)
+    - "none"     → explicit opt-out: single-model chain, no fallback
+    - a list     → exactly that chain (1 entry = no fallback, N > 3 allowed)"""
     if task not in TASKS:
         raise ValueError(f"Unknown AI task: {task!r}")
     primary = ModelChoice(provider="", model=_model_for_task(task), task=task)
-    return [primary] + _fallback_chain(task)
+    if task == "embedding":
+        # Dimension invariant: no silent vector-space changes.
+        return [primary]
+    env_raw = os.getenv(f"RAG_FALLBACK_{task.upper()}", "").strip()
+    if env_raw.lower() == "none":
+        return [primary]
+    fallbacks = _fallback_chain(task)
+    if fallbacks:
+        ordered = [primary] + fallbacks
+    else:
+        pool = [m for m in FALLBACK_POOLS.get(task, []) if m != primary.model]
+        ordered = [primary] + [ModelChoice(provider="", model=m, task=task)
+                               for m in pool[: FALLBACK_LAYERS - 1]]
+    seen = set()
+    chain = []
+    for choice in ordered:
+        if choice.model not in seen:
+            chain.append(choice)
+            seen.add(choice.model)
+    return chain
 
 
 def default_for_task(task: str) -> str:

@@ -47,6 +47,7 @@ def complete_with_resilience(
     complete_call: Callable[[object, str], object],  # (gateway, model) -> GenerationResult
     on_fallback: Callable[[str, str], None] | None = None,  # (from, to) for audit
     chain: list[ModelChoice] | None = None,   # explicit chain (else resolve_chain(task))
+    retries_override: int | None = None,      # per-task retry budget (e.g. light: 0)
 ) -> object:
     """Run one model call across the task's candidate chain with retries.
 
@@ -55,7 +56,7 @@ def complete_with_resilience(
     """
     attempts: list[str] = []
     chain = chain if chain is not None else resolve_chain(task)
-    retries = max_retries()
+    retries = retries_override if retries_override is not None else max_retries()
     base = retry_base_seconds()
 
     for index, choice in enumerate(chain):

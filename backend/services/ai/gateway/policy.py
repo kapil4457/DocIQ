@@ -16,6 +16,7 @@ zero-completion rows only when a context exists. Failed calls still bill.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Callable
 
 from services.ai.credits import service as credits
@@ -82,6 +83,16 @@ class PolicyGateway(BaseGateway):
         else:
             estimated = 0
 
+        # Task-aware timeout: lightweight tasks (chit-chat, summaries) must not
+        # hold the UI for the full generation timeout when a provider HANGS
+        # (observed: gemma serving hangs while the control plane responds).
+        # A shorter wait detects the hang and lets the fallback chain take over.
+        if task == "light":
+            try:
+                timeout = min(float(timeout), float(os.getenv("RAG_LIGHT_TIMEOUT", "30")))
+            except ValueError:
+                timeout = min(float(timeout), 30.0)
+
         def _call(gateway, chosen_model: str) -> GenerationResult:
             return gateway.complete(
                 system=system, messages=messages, max_tokens=max_tokens,
@@ -96,9 +107,15 @@ class PolicyGateway(BaseGateway):
             chain = [ModelChoice(provider="", model=model, task=task)]
             chain += [c for c in resolve_chain(task) if c.model != model]
 
+        # Light tasks fail fast to their fallback chain (no same-model retry):
+        # during a provider hang, 2 retries x timeout would hold the UI ~90s
+        # before fallback ever fired.
+        retries_override = 0 if task == "light" else None
         result = complete_with_resilience(
             task=task, build_gateway=self._gateway_for, complete_call=_call,
-            chain=chain)
+            chain=chain, retries_override=retries_override,
+            on_fallback=lambda frm, to: logger.warning(
+                "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
         self._record_usage(
             task=task, provider=result.provider, model=result.model,
             prompt_tokens=result.prompt_tokens or 0,
