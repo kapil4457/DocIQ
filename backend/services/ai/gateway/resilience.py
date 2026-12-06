@@ -22,7 +22,7 @@ import time
 from collections.abc import Sequence
 from typing import Any, Callable
 
-from services.ai.gateways.base import GatewayError
+from services.ai.gateways.base import GatewayCancelled, GatewayError
 from services.ai.gateway.selection import ModelChoice
 
 logger = logging.getLogger("app.ai.gateway.resilience")
@@ -89,6 +89,8 @@ def complete_with_resilience(
                 break
             try:
                 return complete_call(choice, model)
+            except GatewayCancelled:
+                raise
             except GatewayError as exc:
                 attempts.append(f"{_label_of(choice)}: {exc}")
                 if attempt < retries:

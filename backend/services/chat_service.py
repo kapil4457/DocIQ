@@ -114,6 +114,7 @@ def send_message_handler(
     document_ids: list[uuid.UUID] | None,
     on_event=None,
     on_token=None,
+    cancel_event=None,
 ) -> dict:
     """One RAG turn. Guardrails: query length, ownership, document scope.
 
@@ -146,6 +147,7 @@ def send_message_handler(
         document_ids=document_ids,
         on_event=on_event,
         on_token=on_token,
+        cancel_event=cancel_event,
     )
 
     citations = (assistant.citations or {}).get("sources", [])

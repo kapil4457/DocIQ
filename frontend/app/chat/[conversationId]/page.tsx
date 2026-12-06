@@ -51,16 +51,25 @@ export default function ConversationPage({
         </div>
       }
     >
-      <ConversationInner params={params} />
+      <ConversationPageContent params={params} />
     </Suspense>
   );
 }
 
-function ConversationInner({ params }: { params: Promise<{ conversationId: string }> }) {
+function ConversationPageContent({
+  params,
+}: {
+  params: Promise<{ conversationId: string }>;
+}) {
   const { conversationId } = use(params);
+  return <ConversationInner key={conversationId} conversationId={conversationId} />;
+}
+
+function ConversationInner({ conversationId }: { conversationId: string }) {
   const router = useRouter();
   const { user, ready } = useAuthState();
   const inputRef = useRef<HTMLInputElement>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
 
   const [messages, setMessages] = useState<ChatMessageDTO[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -86,8 +95,16 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   const [openThinking, setOpenThinking] = useState<Record<string, boolean>>({});
   const { success, error: toastError } = useToastHelpers();
 
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+    };
+  }, [conversationId]);
+
   const handleDelete = async () => {
     setDeleting(true);
+    streamAbortRef.current?.abort();
     try {
       const res = await deleteConversation(conversationId);
       success("Conversation deleted", res.message);
@@ -225,6 +242,8 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
     stepsRef.current = [];
     setLiveSteps([]);
     setLiveThinkingOpen(true);
+    const streamController = new AbortController();
+    streamAbortRef.current = streamController;
     try {
       const res = await streamChatMessage(
         conversationId,
@@ -237,6 +256,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         (content) => {
           setLiveAnswer((current) => content === null ? "" : current + content);
         },
+        streamController.signal,
       );
       // Local optimistic user message is replaced by the server history on
       // next load; append the retrieval + answer messages from the response.
@@ -286,6 +306,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         setShowJumpToLatest(true);
       }
     } catch (err) {
+      if (streamController.signal.aborted) return;
       // Surface the error to the user immediately — clear the thinking
       // timeline, show the message, then reload authoritative history.
       const msg = err instanceof Error ? err.message : "Failed to send";
@@ -303,11 +324,14 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
         setLoadError(msg);
       }
     } finally {
-      setPending(false);
-      setLiveSteps([]);
-      setLiveThinkingOpen(false);
-      setLiveAnswer("");
-      inputRef.current?.focus();
+      if (streamAbortRef.current === streamController) {
+        streamAbortRef.current = null;
+        setPending(false);
+        setLiveSteps([]);
+        setLiveThinkingOpen(false);
+        setLiveAnswer("");
+        inputRef.current?.focus();
+      }
     }
   };
 

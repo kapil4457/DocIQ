@@ -12,6 +12,7 @@ from services.ai.classifiers.base import (
     INTENT_DOCUMENT_QA,
     normalize_intent,
 )
+from services.ai.gateways.base import GatewayCancelled
 from services.ai.config import get_ai_config
 
 logger = logging.getLogger("app.ai.classifiers")
@@ -81,6 +82,8 @@ class IntentClassifierService:
 
         try:
             result = self.classifier.classify(query, history_snippet, timeout)
+        except GatewayCancelled:
+            raise
         except Exception as exc:
             logger.warning(
                 "Intent classifier %r failed (%s); trying fallback",
@@ -91,6 +94,8 @@ class IntentClassifierService:
                     return self._apply_floor(
                         self.fallback.classify(query, history_snippet, timeout)
                     )
+                except GatewayCancelled:
+                    raise
                 except Exception as fallback_exc:
                     logger.warning("Fallback intent classifier failed (%s)", fallback_exc)
             return ClassificationResult(INTENT_DOCUMENT_QA, 0.0, "fail_open")

@@ -46,9 +46,13 @@ class DatabaseDefaultGateway(BaseGateway):
 
     def complete(self, *, system: str, messages: list[dict[str, str]],
                  max_tokens: int, temperature: float, timeout: float,
-                 model: str, tools: list[dict[str, Any]] | None = None,
+                 model: str | None, tools: list[dict[str, Any]] | None = None,
                  tool_choice: Any = None,
-                 on_delta: Callable[[dict[str, Any]], None] | None = None) -> GenerationResult:
+                 task: str = "generation",
+                 on_delta: Callable[[dict[str, Any]], None] | None = None,
+                 cancel_event=None) -> GenerationResult:
+        if not model:
+            raise GatewayError("A model must be selected before calling the provider")
         call_kwargs = {
             "system": system,
             "messages": messages,
@@ -61,14 +65,16 @@ class DatabaseDefaultGateway(BaseGateway):
         }
         if on_delta is not None:
             call_kwargs["on_delta"] = on_delta
+        if cancel_event is not None:
+            call_kwargs["cancel_event"] = cancel_event
         return _resolve_default_gateway().complete(**call_kwargs)
 
     def embed_query(self, text: str, model: str | None, timeout: float,
-                    dimensions: int | None = None) -> list[float]:
+                    dimensions: int | None = None, cancel_event=None) -> list[float]:
         if not model:
             raise GatewayError("Embedding model must be resolved from the database catalog")
         return _resolve_default_gateway().embed_query(
-            text, model, timeout, dimensions=dimensions,
+            text, model, timeout, dimensions=dimensions, cancel_event=cancel_event,
         )
 
 

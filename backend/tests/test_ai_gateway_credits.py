@@ -19,7 +19,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
+from services.ai.gateways.base import (
+    BaseGateway,
+    GatewayCancelled,
+    GatewayError,
+    GenerationResult,
+)
 from services.ai.gateway.selection import ModelChoice
 from services.ai.gateway import resilience
 from services.ai.gateway.policy import PolicyGateway
@@ -44,7 +49,7 @@ class _FakeGateway(BaseGateway):
         return GenerationResult(text=self.text, model=model, prompt_tokens=10,
                                 completion_tokens=5, provider=self.provider_name)
 
-    def embed_query(self, text, model, timeout, dimensions=None):
+    def embed_query(self, text, model, timeout, dimensions=None, cancel_event=None):
         self.embedding_models.append(model)
         return [0.0] * 8
 
@@ -138,6 +143,33 @@ class TestResilience(unittest.TestCase):
             task="light", build_gateway=build, complete_call=call, chain=chain)
         self.assertEqual(result.text, "from-backup")
         self.assertGreater(primary.calls, 0)
+
+    def test_cancellation_does_not_retry_or_fallback(self):
+        calls = []
+        fallbacks = []
+        cancelled = GatewayCancelled("client disconnected")
+
+        def call(_candidate, model):
+            calls.append(model)
+            raise cancelled
+
+        chain = [
+            ModelChoice(provider="primary", model="primary/model", task="generation"),
+            ModelChoice(provider="backup", model="backup/model", task="generation"),
+        ]
+        with self.assertRaises(GatewayCancelled) as raised:
+            resilience.complete_with_resilience(
+                task="generation",
+                build_gateway=lambda _candidate: object(),
+                complete_call=call,
+                chain=chain,
+                retries_override=3,
+                on_fallback=lambda source, target: fallbacks.append((source, target)),
+            )
+
+        self.assertIs(raised.exception, cancelled)
+        self.assertEqual(calls, ["primary/model"])
+        self.assertEqual(fallbacks, [])
 
     def test_all_candidates_fail_raises(self):
         build, call = self._runner({

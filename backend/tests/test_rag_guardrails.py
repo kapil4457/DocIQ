@@ -22,7 +22,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from services.ai.config import AIConfig
-from services.ai.gateways.base import GenerationResult
+from services.ai.gateways.base import GatewayCancelled, GenerationResult
 from services.ai.rag.answer import (
     NOT_FOUND_ANSWER,
     AnswerService,
@@ -264,6 +264,39 @@ class TestAgenticLoop(unittest.TestCase):
 
         self.assertEqual(result.needs_info, "Which fiscal year?")
         self.assertNotEqual(result.answer, "Overriding answer")
+
+    def test_query_data_results_allow_a_clarifying_question(self):
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("query_data", {
+                "sql": "SELECT name FROM scoped_documents LIMIT 1",
+            })]),
+            _result(tool_calls=[_tool_call("ask_user", {
+                "question": "Which date range should I use?",
+                "partial_answer": "I found the document record.",
+            })]),
+        ])
+        with patch(
+            "services.ai.rag.sql_tool.run_scoped_query",
+            return_value=SimpleNamespace(
+                rows=[{"name": "Policy"}], row_count=1, truncated=False,
+            ),
+        ):
+            retrieval = StubRetrieval(results=[])
+            retrieval.db_session_factory = lambda: None
+            result = _agent(gateway, retrieval).run_turn(
+                conversation=SimpleNamespace(
+                    organization_id="org-1", workspace_id="ws-1", user_id="user-1",
+                ),
+                recent_turns=[],
+                older_summary="",
+                standalone="When was this document uploaded?",
+                budget=PromptBudget.resolve(AIConfig()),
+                document_ids=None,
+                query="When was this document uploaded?",
+            )
+
+        self.assertEqual(result.needs_info, "Which date range should I use?")
+        self.assertIn("I found the document record.", result.answer)
 
     def test_not_found_with_marker_is_preserved_not_replaced(self):
         gateway = FakeGateway([
@@ -590,6 +623,12 @@ class TestUnifiedRouter(unittest.TestCase):
         self.assertEqual(decision.standalone_question, "notice period?")
         self.assertEqual(decision.intent, "document_qa")
         self.assertEqual(decision.router, "unified_fallback")
+
+    def test_cancellation_is_not_swallowed_by_fail_open(self):
+        cancelled = GatewayCancelled("client disconnected")
+        with self.assertRaises(GatewayCancelled) as raised:
+            self._router("", raises=cancelled).route("notice period?", [])
+        self.assertIs(raised.exception, cancelled)
 
     def test_clamps_confidence(self):
         decision = self._router(

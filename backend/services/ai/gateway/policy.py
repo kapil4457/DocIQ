@@ -27,7 +27,12 @@ from services.ai.gateway.resilience import (
     retry_base_seconds,
 )
 from services.ai.gateway.selection import ModelChoice
-from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
+from services.ai.gateways.base import (
+    BaseGateway,
+    GatewayCancelled,
+    GatewayError,
+    GenerationResult,
+)
 
 logger = logging.getLogger("app.ai.gateway.policy")
 
@@ -127,8 +132,13 @@ class PolicyGateway(BaseGateway):
                  max_tokens: int, temperature: float, timeout: float,
                  model: str | None, tools: list[dict[str, Any]] | None = None,
                  tool_choice: Any = None, task: str = "generation",
-                 on_delta: Callable[[dict[str, Any]], None] | None = None) -> GenerationResult:
+                 on_delta: Callable[[dict[str, Any]], None] | None = None,
+                 cancel_event=None) -> GenerationResult:
         ctx = ai_context.get_ai_request_context()
+        if cancel_event is None and ctx is not None:
+            cancel_event = ctx.cancel_event
+        if cancel_event is not None and cancel_event.is_set():
+            raise GatewayCancelled("Generation cancelled by the caller")
         from services.ai.config import get_ai_config
         is_mock = get_ai_config().gateway_mode == "mock"
 
@@ -208,6 +218,8 @@ class PolicyGateway(BaseGateway):
                 }
                 if on_delta is not None:
                     call_kwargs["on_delta"] = on_delta
+                if cancel_event is not None:
+                    call_kwargs["cancel_event"] = cancel_event
                 result = gateway.complete(**call_kwargs)
             except GatewayError as exc:
                 if on_delta is not None:
@@ -221,6 +233,7 @@ class PolicyGateway(BaseGateway):
                         metadata_json={
                             "usage_available": exc.usage_available,
                             "error_type": type(exc).__name__,
+                            "cancelled": isinstance(exc, GatewayCancelled),
                         },
                     ):
                         accounting_failed = True
@@ -263,8 +276,12 @@ class PolicyGateway(BaseGateway):
                 "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
 
     def embed_query(self, text: str, model: str | None, timeout: float,
-                    dimensions: int | None = None) -> list[float]:
+                    dimensions: int | None = None, cancel_event=None) -> list[float]:
         ctx = ai_context.get_ai_request_context()
+        if cancel_event is None and ctx is not None:
+            cancel_event = ctx.cancel_event
+        if cancel_event is not None and cancel_event.is_set():
+            raise GatewayCancelled("Embedding cancelled by the caller")
         from services.ai.config import get_ai_config
         config = get_ai_config()
         is_mock = config.gateway_mode == "mock"
@@ -311,7 +328,27 @@ class PolicyGateway(BaseGateway):
                 result = gateway.embed_query(
                     text, model=selected_model, timeout=min(timeout, remaining),
                     dimensions=dimensions,
+                    **({"cancel_event": cancel_event} if cancel_event is not None else {}),
                 )
+            except GatewayCancelled as exc:
+                if track_usage:
+                    if not self._record_usage(
+                        task="embedding", provider=provider, model=selected_model,
+                        prompt_tokens=exc.prompt_tokens or 0,
+                        completion_tokens=exc.completion_tokens or 0,
+                        failed=True, reservation_id=reservation_id,
+                        metadata_json={
+                            "usage_available": exc.usage_available,
+                            "error_type": type(exc).__name__,
+                            "cancelled": True,
+                        },
+                    ):
+                        accounting_failed = True
+                        raise AiUsageAccountingError(
+                            "Failed to persist usage for a cancelled embedding attempt"
+                        ) from exc
+                    reservation_id = None
+                raise
             except GatewayError as exc:
                 last_error = exc
                 if track_usage:

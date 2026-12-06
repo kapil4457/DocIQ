@@ -47,6 +47,10 @@ class GatewayError(RuntimeError):
         return self.prompt_tokens is not None or self.completion_tokens is not None
 
 
+class GatewayCancelled(GatewayError):
+    """Raised when a caller disconnects and an in-flight generation is stopped."""
+
+
 class BaseGateway(ABC):
     """One long-lived gateway instance; thread-safe via a requests.Session."""
 
@@ -61,10 +65,12 @@ class BaseGateway(ABC):
         max_tokens: int,
         temperature: float,
         timeout: float,
-        model: str,
+        model: str | None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        task: str = "generation",
         on_delta: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event=None,
     ) -> GenerationResult:
         """Generate one assistant response.
 
@@ -74,11 +80,12 @@ class BaseGateway(ABC):
         `tool_choice` forces a specific tool ("auto" | "none" | {"type":
         "function", "function": {"name": ...}}) — used by the agentic loop to
         force the final submit_answer call when the iteration cap is reached.
+        `task` lets policy gateways select the configured model chain.
         """
         raise NotImplementedError
 
     @abstractmethod
     def embed_query(self, text: str, model: str | None, timeout: float,
-                    dimensions: int | None = None) -> list[float]:
+                    dimensions: int | None = None, cancel_event=None) -> list[float]:
         """Embed one query text; dimension must match the chunk table."""
         raise NotImplementedError

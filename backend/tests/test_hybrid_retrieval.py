@@ -3,7 +3,6 @@
 import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -38,6 +37,7 @@ class FakeSession:
 
     def __init__(self, script):
         self._script = script
+        self.statements = []
 
     def __enter__(self):
         return self
@@ -46,6 +46,7 @@ class FakeSession:
         return False
 
     def execute(self, statement, params):
+        self.statements.append(str(statement))
         if self._script:
             _, rows = self._script.pop(0)
             return FakeResult(rows)
@@ -55,17 +56,17 @@ class FakeSession:
 class TestHybridFusion(unittest.TestCase):
     def _service(self, vector_rows, keyword_rows):
         script = [
-            ("resolve", [SimpleNamespace(document_id="d1", version_id="v1")]),
             ("vector", vector_rows),
             ("keyword", keyword_rows),
         ]
+        session = FakeSession(script)
         def factory():
-            return FakeSession(script)
-        return RetrievalService(factory)
+            return session
+        return RetrievalService(factory), session
 
     def test_rrf_interleaves_both_rankings(self):
         # vector ranking: v1 > v2 ; keyword ranking: k1 > v1
-        svc = self._service(
+        svc, _ = self._service(
             vector_rows=[_row("v1"), _row("v2")],
             keyword_rows=[_row("k1"), _row("v1")],
         )
@@ -80,7 +81,7 @@ class TestHybridFusion(unittest.TestCase):
         self.assertEqual(ids[0], "v1")
 
     def test_keyword_only_match_gets_neutral_distance_and_score(self):
-        svc = self._service(vector_rows=[], keyword_rows=[_row("k1")])
+        svc, _ = self._service(vector_rows=[], keyword_rows=[_row("k1")])
         result = svc.search(
             query_embedding=[0.1, 0.2], organization_id="o", workspace_id=None,
             top_k=10, max_per_doc=2, max_distance=0.5,
@@ -94,7 +95,7 @@ class TestHybridFusion(unittest.TestCase):
 
     def test_vector_max_distance_does_not_drop_keyword_hits(self):
         # keyword hit present while ALL vector rows exceed max_distance
-        svc = self._service(vector_rows=[], keyword_rows=[_row("k1"), _row("k2")])
+        svc, _ = self._service(vector_rows=[], keyword_rows=[_row("k1"), _row("k2")])
         result = svc.search(
             query_embedding=[0.1, 0.2], organization_id="o", workspace_id=None,
             top_k=5, max_per_doc=2, max_distance=0.1,
@@ -103,7 +104,7 @@ class TestHybridFusion(unittest.TestCase):
         self.assertEqual({c.chunk_id for c in result.chunks}, {"k1", "k2"})
 
     def test_no_keyword_query_is_vector_only(self):
-        svc = self._service(vector_rows=[_row("v1")], keyword_rows=[])
+        svc, _ = self._service(vector_rows=[_row("v1")], keyword_rows=[])
         result = svc.search(
             query_embedding=[0.1, 0.2], organization_id="o", workspace_id=None,
             top_k=5, max_per_doc=2, max_distance=1.0,
@@ -113,6 +114,34 @@ class TestHybridFusion(unittest.TestCase):
 
     def test_rrf_constant_is_standard(self):
         self.assertEqual(_RRF_K, 60)
+
+    def test_equal_fusion_scores_use_chunk_id_as_tiebreaker(self):
+        svc, _ = self._service(
+            vector_rows=[_row("z"), _row("a")],
+            keyword_rows=[_row("a"), _row("z")],
+        )
+
+        result = svc.search(
+            query_embedding=[0.1, 0.2], organization_id="o", workspace_id=None,
+            top_k=10, max_per_doc=2, max_distance=1.0,
+            keyword_query="anything",
+        )
+
+        self.assertEqual([chunk.chunk_id for chunk in result.chunks], ["a", "z"])
+
+    def test_search_resolves_latest_versions_inside_scoped_sql(self):
+        svc, session = self._service(vector_rows=[], keyword_rows=[])
+
+        svc.search(
+            query_embedding=[0.1, 0.2], organization_id="o", workspace_id=None,
+            top_k=5, max_per_doc=2, max_distance=1.0,
+        )
+
+        query = session.statements[0]
+        self.assertIn("latest_versions AS", query)
+        self.assertIn("dv.status = 'available'", query)
+        self.assertIn('d."organizationId" = :org_id', query)
+        self.assertIn("ORDER BY distance ASC, chunk_id ASC", query)
 
 
 if __name__ == "__main__":

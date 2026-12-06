@@ -19,7 +19,12 @@ from typing import Any, Callable
 
 import requests
 
-from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
+from services.ai.gateways.base import (
+    BaseGateway,
+    GatewayCancelled,
+    GatewayError,
+    GenerationResult,
+)
 from services.ai.tokens import PromptBudget
 
 logger = logging.getLogger("app.ai.gateways.mock_scripted")
@@ -65,7 +70,12 @@ class MockScriptedGateway(BaseGateway):
         return entry
 
     def complete(self, *, system, messages, max_tokens, temperature, timeout, model,
-                 tools=None, tool_choice=None, on_delta: Callable[[dict[str, Any]], None] | None = None):
+                 tools=None, tool_choice=None,
+                 task="generation",
+                 on_delta: Callable[[dict[str, Any]], None] | None = None,
+                 cancel_event=None):
+        if cancel_event is not None and cancel_event.is_set():
+            raise GatewayCancelled("Generation cancelled by the caller")
         entry = self._pop()
         tool_calls = [
             {
@@ -77,9 +87,13 @@ class MockScriptedGateway(BaseGateway):
         ]
         text = entry.get("text") or ""
         if on_delta is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayCancelled("Generation cancelled by the caller")
             if text:
                 on_delta({"type": "text", "content": text})
             for index, tool_call in enumerate(tool_calls):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise GatewayCancelled("Generation cancelled by the caller")
                 function = tool_call["function"]
                 on_delta({
                     "type": "tool_call",
@@ -99,6 +113,8 @@ class MockScriptedGateway(BaseGateway):
         )
 
     def embed_query(self, text: str, model: str | None, timeout: float,
-                    dimensions: int | None = None) -> list[float]:
+                    dimensions: int | None = None, cancel_event=None) -> list[float]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise GatewayCancelled("Embedding cancelled by the caller")
         dim = dimensions or 4096
         return [0.01] * dim

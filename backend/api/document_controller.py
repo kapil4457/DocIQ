@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
 from database.models.document import Document
+from database.models.document_version import DocumentVersion
+from database.models.user import UserRole
 from dto.request.create_document import RegisterDocumentRequest
 from dto.request.complete_upload import CompleteUploadRequest
 from dto.response.create_document import RegisterDocumentResponse
@@ -25,7 +27,13 @@ from services.document_service import (
     transition_to_quarantined,
 )
 from core.auth_dependencies import CurrentUser
-from core.exception_handler import NotFoundError, ForbiddenError, ConflictError, ObjectStorageError
+from core.exception_handler import (
+    NotFoundError,
+    ForbiddenError,
+    ConflictError,
+    ObjectStorageError,
+    BadRequestError,
+)
 from dto.response.review_actions import (
     ReviewActionsResponse,
     ReviewActionUpdateRequest,
@@ -38,6 +46,27 @@ from services.review_action_service import (
 logger = logging.getLogger("app.controllers.document")
 
 router = APIRouter(prefix="/document", tags=["Document"])
+
+
+def _get_admin_document_version(
+    db: Session,
+    document_id: uuid.UUID,
+    version_id: uuid.UUID,
+    user: CurrentUser,
+) -> DocumentVersion:
+    if user.role != UserRole.ORG_ADMIN:
+        raise ForbiddenError("Only organization admins can manage document versions")
+
+    document = db.get(Document, document_id)
+    if document is None:
+        raise NotFoundError("Document not found")
+    if str(document.organizationId) != str(user.organizationId):
+        raise ForbiddenError("Document is outside your organization")
+
+    version = db.get(DocumentVersion, version_id)
+    if version is None or version.documentId != document.id:
+        raise NotFoundError("Version not found for this document")
+    return version
 
 
 @router.get("/list", response_model=GetWorkspaceDocumentsResponse)
@@ -155,9 +184,12 @@ def quarantine_document_version(
     Only org_admin can quarantine documents.
     """
     try:
-        transition_to_quarantined(db, db.get(DocumentVersion, version_id), reason)
+        version = _get_admin_document_version(db, document_id, version_id, user)
+        transition_to_quarantined(db, version, reason)
         return {"message": "Document version quarantined", "reason": reason}
-    except (NotFoundError, ForbiddenError, ValueError) as exc:
+    except (NotFoundError, ForbiddenError) as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    except ValueError as exc:
         raise HTTPException(status_code=exc.status_code if hasattr(exc, 'status_code') else 400, detail=str(exc))
     except ObjectStorageError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.detail)
@@ -206,9 +238,10 @@ def mark_document_version_safe(
     Only org_admin can mark documents as safe.
     """
     try:
-        transition_to_available(db, db.get(DocumentVersion, version_id))
+        version = _get_admin_document_version(db, document_id, version_id, user)
+        transition_to_available(db, version)
         return {"message": "Document version marked as safe"}
     except (NotFoundError, ForbiddenError) as exc:
-        raise HTTPException(status_code=exc.status_code if hasattr(exc, 'status_code') else 400, detail=str(exc))
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
     except ObjectStorageError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.detail)

@@ -11,6 +11,9 @@ from __future__ import annotations
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import Event
+
+from services.ai.gateways.base import GatewayCancelled
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,7 @@ class AiRequestContext:
     organization_id: uuid.UUID
     user_id: uuid.UUID
     conversation_id: uuid.UUID | None = None
+    cancel_event: Event | None = None
 
 
 _ctx: ContextVar[AiRequestContext | None] = ContextVar("ai_request_context", default=None)
@@ -33,3 +37,9 @@ def get_ai_request_context() -> AiRequestContext | None:
 
 def clear_ai_request_context() -> None:
     _ctx.set(None)
+
+
+def raise_if_cancelled() -> None:
+    ctx = _ctx.get()
+    if ctx is not None and ctx.cancel_event is not None and ctx.cancel_event.is_set():
+        raise GatewayCancelled("Generation cancelled by the caller")

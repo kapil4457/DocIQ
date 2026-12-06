@@ -27,7 +27,7 @@ from services import chat_service
 from core.auth_dependencies import CurrentUser
 from middlewares.rate_limiting import chat_limit_string, limiter
 from middlewares.stream_concurrency import acquire_stream_slot, release_stream_slot
-from services.ai.gateways.base import GatewayError
+from services.ai.gateways.base import GatewayCancelled, GatewayError
 
 logger = logging.getLogger("app.controllers.chat")
 
@@ -127,7 +127,6 @@ def send_message_stream(
     conversation_id: uuid.UUID,
     payload: SendMessageRequest,
     user: CurrentUser,
-    db: Annotated[Session, Depends(get_db)],
     stream_slot: str = Depends(acquire_stream_slot),
 ):
     """SSE stream of one RAG turn: realtime progress and provisional draft
@@ -137,22 +136,38 @@ def send_message_stream(
     import queue
     import threading
 
-    def generate():
-        events: queue.Queue = queue.Queue()
+    async def generate():
+        import asyncio
+        events: queue.Queue = queue.Queue(maxsize=32)
+        cancel_event = threading.Event()
         worker_db = next(get_db())
+
+        def publish(item: dict) -> bool:
+            while not cancel_event.is_set():
+                try:
+                    events.put(item, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def run():
             try:
+                if cancel_event.is_set():
+                    return
                 result = chat_service.send_message_handler(
                     worker_db, conversation_id, user, payload.query, payload.documentIds,
-                    on_event=lambda label, detail=None: events.put({"type": "step", "label": label, "detail": detail}),
-                    on_token=lambda item: events.put({
+                    on_event=lambda label, detail=None: publish({
+                        "type": "step", "label": label, "detail": detail,
+                    }),
+                    on_token=lambda item: publish({
                         "type": "draft",
                         "content": item.get("content", ""),
                         "reset": item.get("type") == "reset",
                     }),
+                    cancel_event=cancel_event,
                 )
-                events.put({
+                publish({
                     "type": "done",
                     "payload": {
                         "conversation_id": str(result["conversation_id"]),
@@ -162,23 +177,36 @@ def send_message_stream(
                         "retrieved": result["retrieved"],
                     },
                 })
+            except GatewayCancelled as exc:
+                if not cancel_event.is_set():
+                    publish({
+                        "type": "error",
+                        **_stream_error_payload(exc),
+                    })
             except Exception as exc:
                 if not isinstance(exc, AppError):
                     logger.exception("Chat stream worker failed")
-                events.put({"type": "error", **_stream_error_payload(exc)})
+                publish({"type": "error", **_stream_error_payload(exc)})
             finally:
                 worker_db.close()
 
         threading.Thread(target=run, daemon=True).start()
+        loop = asyncio.get_running_loop()
+        last_keepalive = loop.time()
         try:
             while True:
-                item = events.get()
+                try:
+                    item = await asyncio.to_thread(events.get, timeout=1)
+                except queue.Empty:
+                    if loop.time() - last_keepalive >= 15:
+                        yield ": keep-alive\n\n"
+                        last_keepalive = loop.time()
+                    continue
                 yield f"event: {item['type']}\ndata: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
                 if item["type"] in ("done", "error"):
                     break
         finally:
-            # Runs when the stream completes OR the client disconnects —
-            # the concurrency slot is never leaked.
+            cancel_event.set()
             release_stream_slot(stream_slot)
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={

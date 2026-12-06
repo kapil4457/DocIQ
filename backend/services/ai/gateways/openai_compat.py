@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import json
 import time
+import threading
+from contextlib import contextmanager
 from typing import Any, Callable
 
 import requests
 
-from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
+from services.ai.gateways.base import (
+    BaseGateway,
+    GatewayCancelled,
+    GatewayError,
+    GenerationResult,
+)
 
 
 class OpenAICompatGateway(BaseGateway):
@@ -26,10 +33,15 @@ class OpenAICompatGateway(BaseGateway):
         })
 
     def complete(self, *, system: str, messages: list[dict[str, str]], max_tokens: int,
-                 temperature: float, timeout: float, model: str,
+                 temperature: float, timeout: float, model: str | None,
                  tools: list[dict[str, Any]] | None = None,
                  tool_choice: Any = None,
-                 on_delta: Callable[[dict[str, Any]], None] | None = None) -> GenerationResult:
+                 task: str = "generation",
+                 on_delta: Callable[[dict[str, Any]], None] | None = None,
+                 cancel_event=None) -> GenerationResult:
+        _raise_if_cancelled(cancel_event)
+        if not model:
+            raise GatewayError("A model must be selected before calling the provider")
         body: dict[str, Any] = {
             "model": model,
             "messages": ([{"role": "system", "content": system}] if system else []) + messages,
@@ -47,17 +59,27 @@ class OpenAICompatGateway(BaseGateway):
         try:
             res = self._session.post(
                 f"{self.base_url}/chat/completions", json=body,
-                timeout=timeout, stream=on_delta is not None,
+                timeout=timeout, stream=on_delta is not None or cancel_event is not None,
             )
         except requests.RequestException as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayCancelled("Generation cancelled by the caller") from exc
             raise GatewayError(f"{self.provider_name} request failed: {exc}") from exc
+        if cancel_event is not None and cancel_event.is_set():
+            res.close()
+            raise GatewayCancelled("Generation cancelled by the caller")
         elapsed = int((time.perf_counter() - started) * 1000)
         if res.status_code != 200:
             raise _response_error(res, self.provider_name)
         if on_delta is not None:
             try:
-                body = _collect_stream(res, on_delta)
+                with _cancel_response_on_event(res, cancel_event):
+                    body = _collect_stream(res, on_delta, cancel_event)
+            except GatewayCancelled:
+                raise
             except requests.RequestException as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise GatewayCancelled("Generation cancelled by the caller") from exc
                 raise GatewayError(
                     f"{self.provider_name} streaming request failed: {exc}"
                 ) from exc
@@ -71,8 +93,18 @@ class OpenAICompatGateway(BaseGateway):
                 requested_model=model,
             )
         try:
-            response_body = res.json()
+            with _cancel_response_on_event(res, cancel_event):
+                _raise_if_cancelled(cancel_event)
+                response_body = res.json()
+        except GatewayCancelled:
+            raise
+        except requests.RequestException as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayCancelled("Generation cancelled by the caller") from exc
+            raise GatewayError(f"{self.provider_name} request failed: {exc}") from exc
         except ValueError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayCancelled("Generation cancelled by the caller") from exc
             raise GatewayError(f"{self.provider_name} returned invalid JSON") from exc
         return _parse(
             response_body, elapsed_ms=elapsed, provider=self.provider_name,
@@ -80,7 +112,8 @@ class OpenAICompatGateway(BaseGateway):
         )
 
     def embed_query(self, text: str, model: str | None, timeout: float,
-                    dimensions: int | None = None) -> list[float]:
+                    dimensions: int | None = None, cancel_event=None) -> list[float]:
+        _raise_if_cancelled(cancel_event)
         if not model:
             raise GatewayError("Embedding model must be set in the backend AI configuration")
         payload: dict[str, Any] = {"model": model, "input": [text]}
@@ -88,14 +121,30 @@ class OpenAICompatGateway(BaseGateway):
             payload["dimensions"] = dimensions
         try:
             res = self._session.post(
-                f"{self.base_url}/embeddings", json=payload, timeout=timeout)
+                f"{self.base_url}/embeddings", json=payload, timeout=timeout,
+                stream=cancel_event is not None)
         except requests.RequestException as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayCancelled("Embedding cancelled by the caller") from exc
             raise GatewayError(f"{self.provider_name} embedding failed: {exc}") from exc
+        if cancel_event is not None and cancel_event.is_set():
+            res.close()
+            raise GatewayCancelled("Embedding cancelled by the caller")
         if res.status_code != 200:
             raise _response_error(res, self.provider_name)
         try:
-            body = res.json()
+            with _cancel_response_on_event(res, cancel_event):
+                _raise_if_cancelled(cancel_event)
+                body = res.json()
+        except GatewayCancelled:
+            raise
+        except requests.RequestException as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayCancelled("Embedding cancelled by the caller") from exc
+            raise GatewayError(f"{self.provider_name} embedding failed: {exc}") from exc
         except ValueError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayCancelled("Embedding cancelled by the caller") from exc
             raise GatewayError(
                 f"{self.provider_name} returned invalid embedding JSON"
             ) from exc
@@ -134,7 +183,11 @@ def _response_error(response: requests.Response, provider: str) -> GatewayError:
     )
 
 
-def _collect_stream(response, on_delta: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+def _collect_stream(
+    response,
+    on_delta: Callable[[dict[str, Any]], None],
+    cancel_event=None,
+) -> dict[str, Any]:
     """Collect an OpenAI-compatible SSE completion while forwarding draft deltas."""
     content: list[str] = []
     tool_calls: dict[int, dict[str, Any]] = {}
@@ -143,6 +196,7 @@ def _collect_stream(response, on_delta: Callable[[dict[str, Any]], None]) -> dic
 
     try:
         for line in response.iter_lines(decode_unicode=True, chunk_size=1):
+            _raise_if_cancelled(cancel_event)
             if isinstance(line, bytes):
                 line = line.decode("utf-8")
             if not line or not line.startswith("data:"):
@@ -199,6 +253,34 @@ def _collect_stream(response, on_delta: Callable[[dict[str, Any]], None]) -> dic
         "choices": [{"message": message, "finish_reason": finish_reason}],
         "usage": usage,
     }
+
+
+def _raise_if_cancelled(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise GatewayCancelled("Generation cancelled by the caller")
+
+
+@contextmanager
+def _cancel_response_on_event(response, cancel_event):
+    if cancel_event is None:
+        yield
+        return
+
+    finished = threading.Event()
+
+    def close_on_cancel() -> None:
+        while not finished.wait(0.05):
+            if cancel_event.is_set():
+                response.close()
+                return
+
+    watcher = threading.Thread(target=close_on_cancel, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        watcher.join(timeout=0.2)
 
 
 def _parse(body: Any, *, elapsed_ms: int, provider: str,

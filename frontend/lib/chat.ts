@@ -129,6 +129,7 @@ export async function streamChatMessage(
   documentIds: string[] | undefined,
   onStep: (step: AgentStep) => void,
   onDraft: (content: string | null) => void,
+  signal?: AbortSignal,
 ): Promise<SendMessageResponse> {
   const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
   const user = getUser();
@@ -139,6 +140,7 @@ export async function streamChatMessage(
       ...(user?.accessToken ? { Authorization: `Bearer ${user.accessToken}` } : {}),
     },
     body: JSON.stringify({ query, documentIds: documentIds?.length ? documentIds : null }),
+    signal,
   });
 
   if (!res.ok || !res.body) {
@@ -217,22 +219,26 @@ export async function streamChatMessage(
     }
   };
 
-  while (true) {
-    const { value, done: streamDone } = await reader.read();
-    if (streamDone) break;
-    buffer += decoder.decode(value, { stream: true });
-    let sep: number;
-    while ((sep = buffer.indexOf("\n\n")) !== -1) {
-      const frame = buffer.slice(0, sep);
-      buffer = buffer.slice(sep + 2);
-      let eventType = "";
-      let data = "";
-      for (const line of frame.split("\n")) {
-        if (line.startsWith("event:")) eventType = line.slice(6).trim();
-        else if (line.startsWith("data:")) data += line.slice(5).trim();
+  try {
+    while (true) {
+      const { value, done: streamDone } = await reader.read();
+      if (streamDone) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sep: number;
+      while ((sep = buffer.indexOf("\n\n")) !== -1) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        let eventType = "";
+        let data = "";
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) eventType = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        if (eventType) handleFrame(eventType, data);
       }
-      if (eventType) handleFrame(eventType, data);
     }
+  } finally {
+    reader.releaseLock();
   }
 
   if (failureState.value) {

@@ -74,6 +74,42 @@ class RetrievalService:
         """db_session_factory: callable returning a SQLAlchemy session (context-managed by caller)."""
         self.db_session_factory = db_session_factory
 
+    @staticmethod
+    def _latest_versions_cte(document_ids: list[uuid.UUID] | None) -> str:
+        document_filter = "AND d.id = ANY(:document_ids)" if document_ids is not None else ""
+        return f"""
+            latest_versions AS (
+                SELECT DISTINCT ON (d.id)
+                       d.id AS document_id,
+                       d.document_name,
+                       d."workspaceId" AS workspace_id,
+                       dv."versionId" AS version_id,
+                       dv."mediaType"::text AS media_type,
+                       dv."createdAt" AS version_created_at
+                FROM documents d
+                JOIN document_versions dv ON dv."documentId" = d.id
+                WHERE d."organizationId" = :org_id
+                  AND (d."workspaceId" = :ws_id OR d."workspaceId" IS NULL)
+                  AND dv.status = 'available'
+                  {document_filter}
+                ORDER BY d.id, dv."createdAt" DESC, dv."versionId" DESC
+            )
+        """
+
+    @staticmethod
+    def _latest_versions_params(
+        organization_id: uuid.UUID,
+        workspace_id: uuid.UUID | None,
+        document_ids: list[uuid.UUID] | None,
+    ) -> dict:
+        params = {
+            "org_id": str(organization_id),
+            "ws_id": str(workspace_id) if workspace_id else None,
+        }
+        if document_ids is not None:
+            params["document_ids"] = document_ids
+        return params
+
     def resolve_latest_available_versions(self, organization_id: uuid.UUID) -> dict[str, str]:
         """document_id -> latest version_id with status='available'."""
         with self.db_session_factory() as db:
@@ -87,7 +123,7 @@ class RetrievalService:
                     WHERE d."organizationId" = :org_id
                 )
                   AND dv.status = 'available'
-                ORDER BY dv."documentId", dv."createdAt" DESC
+                ORDER BY dv."documentId", dv."createdAt" DESC, dv."versionId" DESC
             """), {"org_id": str(organization_id)}).all()
         return {str(row.document_id): str(row.version_id) for row in rows}
 
@@ -105,36 +141,25 @@ class RetrievalService:
         org-global only. Only latest 'available' versions are listed (the
         same versions retrieval can actually search).
         """
-        latest = self.resolve_latest_available_versions(organization_id)
-        if document_ids is not None:
-            latest = {k: v for k, v in latest.items() if k in {str(d) for d in document_ids}}
-        if not latest:
-            return []
-        version_ids = list(latest.values())
-
+        latest_cte = self._latest_versions_cte(document_ids)
+        params = self._latest_versions_params(organization_id, workspace_id, document_ids)
         with self.db_session_factory() as db:
-            rows = db.execute(text("""
-                SELECT d.id AS document_id,
-                       d.document_name,
-                       dv."mediaType"::text AS media_type,
-                       dv."createdAt" AS version_created_at,
+            rows = db.execute(text(f"""
+                WITH {latest_cte}
+                SELECT lv.document_id,
+                       lv.document_name,
+                       lv.media_type,
+                       lv.version_created_at,
                        COUNT(c.chunk_id) AS chunk_count,
                        (SELECT c2.content FROM document_chunks c2
-                        WHERE c2.version_id = dv."versionId"
-                        ORDER BY c2.chunk_index LIMIT 1) AS first_chunk
-                FROM documents d
-                JOIN document_versions dv ON dv."versionId" = ANY(:version_ids)
-                     AND dv."documentId" = d.id
-                LEFT JOIN document_chunks c ON c.version_id = dv."versionId"
-                WHERE d."organizationId" = :org_id
-                  AND (d."workspaceId" = :ws_id OR d."workspaceId" IS NULL)
-                GROUP BY d.id, d.document_name, dv."mediaType", dv."createdAt", dv."versionId"
-                ORDER BY d.document_name ASC
-            """), {
-                "org_id": str(organization_id),
-                "ws_id": str(workspace_id) if workspace_id else None,
-                "version_ids": version_ids,
-            }).mappings().all()
+                        WHERE c2.version_id = lv.version_id
+                        ORDER BY c2.chunk_index, c2.chunk_id LIMIT 1) AS first_chunk
+                FROM latest_versions lv
+                LEFT JOIN document_chunks c ON c.version_id = lv.version_id
+                GROUP BY lv.document_id, lv.document_name, lv.media_type,
+                         lv.version_created_at, lv.version_id
+                ORDER BY lv.document_name ASC, lv.document_id ASC
+            """), params).mappings().all()
 
         out: list[dict] = []
         for row in rows:
@@ -176,32 +201,37 @@ class RetrievalService:
         min_chunk_chars: noise floor — chunks shorter than this are excluded
         (figure placeholder captions, table-header fragments, page refs embed
         near-identically and otherwise crowd out real content)."""
-        latest = self.resolve_latest_available_versions(organization_id)
-        if document_ids is not None:
-            latest = {k: v for k, v in latest.items() if k in {str(d) for d in document_ids}}
-        if not latest:
-            return RetrievalResult()
-
         top_k = max(1, min(int(top_k), 50))
         max_per_doc = max(1, int(max_per_doc))
         vector_literal = "[" + ",".join(f"{v:.7f}" for v in query_embedding) + "]"
+        latest_cte = self._latest_versions_cte(document_ids)
+        common_params = self._latest_versions_params(
+            organization_id, workspace_id, document_ids
+        )
+        common_params["query_vec"] = vector_literal
+        common_params["max_distance"] = max_distance
+        common_params["per_doc"] = max_per_doc
+        common_params["top_k"] = top_k
+        common_params["min_chars"] = max(0, int(min_chunk_chars))
 
         with self.db_session_factory() as db:
-            vector_rows = db.execute(text("""
-                WITH scoped AS (
+            vector_rows = db.execute(text(f"""
+                WITH {latest_cte},
+                scoped AS (
                     SELECT c.chunk_id, c.document_id, c.version_id, c.content,
                            c.metadata_json, c.source_engine,
                            d.document_name,
                            c.embedding <=> CAST(:query_vec AS vector) AS distance,
                            ROW_NUMBER() OVER (
                                PARTITION BY c.document_id
-                               ORDER BY c.embedding <=> CAST(:query_vec AS vector)
+                               ORDER BY c.embedding <=> CAST(:query_vec AS vector),
+                                        c.chunk_id
                            ) AS doc_rank
                     FROM document_chunks c
                     JOIN documents d ON d.id = c.document_id
+                    JOIN latest_versions lv ON lv.version_id = c.version_id
                     WHERE c.organization_id = :org_id
                       AND (c.workspace_id = :ws_id OR c.workspace_id IS NULL)
-                      AND c.version_id = ANY(:version_ids)
                       -- Filter BEFORE ranking: short chunks must not consume
                       -- per-document rank slots that relevant longer chunks
                       -- below them in the ordering would otherwise lose.
@@ -211,24 +241,16 @@ class RetrievalService:
                        source_engine, document_name, distance
                 FROM scoped
                 WHERE distance <= :max_distance AND doc_rank <= :per_doc
-                ORDER BY distance ASC
+                ORDER BY distance ASC, chunk_id ASC
                 LIMIT :top_k
-            """), {
-                "query_vec": vector_literal,
-                "org_id": str(organization_id),
-                "ws_id": str(workspace_id) if workspace_id else None,
-                "version_ids": list(latest.values()),
-                "max_distance": max_distance,
-                "per_doc": max_per_doc,
-                "top_k": top_k,
-                "min_chars": max(0, int(min_chunk_chars)),
-            }).mappings().all()
+            """), common_params).mappings().all()
 
             keyword_rows = []
             if keyword_query and keyword_query.strip():
                 try:
-                    keyword_rows = db.execute(text("""
-                        WITH scoped AS (
+                    keyword_rows = db.execute(text(f"""
+                        WITH {latest_cte},
+                        scoped AS (
                             SELECT c.chunk_id, c.document_id, c.version_id, c.content,
                                    c.metadata_json, c.source_engine,
                                    d.document_name,
@@ -237,13 +259,14 @@ class RetrievalService:
                                    ROW_NUMBER() OVER (
                                        PARTITION BY c.document_id
                                        ORDER BY ts_rank(c.search_tsv,
-                                                        websearch_to_tsquery('english', :kw)) DESC
+                                                        websearch_to_tsquery('english', :kw)) DESC,
+                                                c.chunk_id
                                    ) AS doc_rank
                             FROM document_chunks c
                             JOIN documents d ON d.id = c.document_id
+                            JOIN latest_versions lv ON lv.version_id = c.version_id
                             WHERE c.organization_id = :org_id
                               AND (c.workspace_id = :ws_id OR c.workspace_id IS NULL)
-                              AND c.version_id = ANY(:version_ids)
                               AND c.search_tsv @@ websearch_to_tsquery('english', :kw)
                               AND length(c.content) >= :min_chars
                         )
@@ -251,16 +274,11 @@ class RetrievalService:
                                source_engine, document_name, text_score
                         FROM scoped
                         WHERE doc_rank <= :per_doc
-                        ORDER BY text_score DESC
+                        ORDER BY text_score DESC, chunk_id ASC
                         LIMIT :top_k
                     """), {
+                        **common_params,
                         "kw": keyword_query.strip(),
-                        "org_id": str(organization_id),
-                        "ws_id": str(workspace_id) if workspace_id else None,
-                        "version_ids": list(latest.values()),
-                        "per_doc": max_per_doc,
-                        "top_k": top_k,
-                        "min_chars": max(0, int(min_chunk_chars)),
                     }).mappings().all()
                 except Exception as exc:
                     # Degradation: a missing search_tsv column (migration not
@@ -283,7 +301,11 @@ class RetrievalService:
                 rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (_RRF_K + rank + 1)
                 if cid not in by_id:
                     by_id[cid] = (row, False)
-            fused_ids = [cid for cid, _ in sorted(rrf.items(), key=lambda kv: kv[1], reverse=True)[:top_k]]
+            fused_ids = [
+                cid for cid, _ in sorted(
+                    rrf.items(), key=lambda item: (-item[1], item[0])
+                )[:top_k]
+            ]
         else:
             fused_ids = [str(row["chunk_id"]) for row in vector_rows]
             by_id = {str(row["chunk_id"]): (row, True) for row in vector_rows}
@@ -305,8 +327,8 @@ class RetrievalService:
             ))
         logger.info(
             "Retrieval: org=%s workspace=%s top_k=%d → %d chunks "
-            "(vector=%d keyword=%d, eligible docs: %d)",
+            "(vector=%d keyword=%d)",
             organization_id, workspace_id, top_k, len(chunks),
-            len(vector_rows), len(keyword_rows), len(latest),
+            len(vector_rows), len(keyword_rows),
         )
         return RetrievalResult(chunks=chunks)
