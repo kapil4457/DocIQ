@@ -126,7 +126,8 @@ class PolicyGateway(BaseGateway):
     def complete(self, *, system: str, messages: list[dict[str, str]],
                  max_tokens: int, temperature: float, timeout: float,
                  model: str | None, tools: list[dict[str, Any]] | None = None,
-                 tool_choice: Any = None, task: str = "generation") -> GenerationResult:
+                 tool_choice: Any = None, task: str = "generation",
+                 on_delta: Callable[[dict[str, Any]], None] | None = None) -> GenerationResult:
         ctx = ai_context.get_ai_request_context()
         from services.ai.config import get_ai_config
         is_mock = get_ai_config().gateway_mode == "mock"
@@ -195,12 +196,22 @@ class PolicyGateway(BaseGateway):
                     reservation_id = None
                 raise GatewayError("Total gateway deadline exceeded before provider attempt")
             try:
-                result = gateway.complete(
-                    system=system, messages=messages, max_tokens=max_tokens,
-                    temperature=temperature, timeout=min(timeout, remaining),
-                    model=chosen_model, tools=tools, tool_choice=tool_choice,
-                )
+                call_kwargs = {
+                    "system": system,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "timeout": min(timeout, remaining),
+                    "model": chosen_model,
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                }
+                if on_delta is not None:
+                    call_kwargs["on_delta"] = on_delta
+                result = gateway.complete(**call_kwargs)
             except GatewayError as exc:
+                if on_delta is not None:
+                    on_delta({"type": "reset"})
                 if track_usage:
                     if not self._record_usage(
                         task=task, provider=provider, model=chosen_model,
@@ -213,6 +224,8 @@ class PolicyGateway(BaseGateway):
                         },
                     ):
                         accounting_failed = True
+                        if on_delta is not None:
+                            on_delta({"type": "reset"})
                         raise AiUsageAccountingError(
                             "Failed to persist usage for an unsuccessful provider attempt"
                         ) from exc
@@ -228,6 +241,8 @@ class PolicyGateway(BaseGateway):
                         failed=False, reservation_id=reservation_id,
                     ):
                         accounting_failed = True
+                        if on_delta is not None:
+                            on_delta({"type": "reset"})
                         raise AiUsageAccountingError(
                             "Failed to persist usage for a successful provider response"
                         )

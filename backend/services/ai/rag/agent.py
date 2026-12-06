@@ -59,6 +59,7 @@ from services.ai.rag.answer import (
     with_greeting,
     _NOT_FOUND_RE as _NOT_FOUND_RE_PLAIN,
 )
+from services.ai.guardrails.provisional import ProvisionalTextEmitter
 from services.ai.tokens import PromptBudget
 
 logger = logging.getLogger("app.ai.rag.agent")
@@ -99,6 +100,63 @@ def _parse_tool_args(tc: dict) -> tuple[dict, bool]:
     if not isinstance(parsed, dict):
         return {}, False
     return parsed, True
+
+
+def _partial_json_string(raw: str, key: str) -> str:
+    """Decode the available prefix of a JSON string value without its closing quote."""
+    marker = json.dumps(key) + ":"
+    marker_pos = raw.find(marker)
+    if marker_pos < 0:
+        return ""
+    pos = marker_pos + len(marker)
+    while pos < len(raw) and raw[pos].isspace():
+        pos += 1
+    if pos >= len(raw) or raw[pos] != '"':
+        return ""
+    pos += 1
+    decoded: list[str] = []
+    escapes = {
+        '"': '"', "\\": "\\", "/": "/", "b": "\b",
+        "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+    }
+    while pos < len(raw):
+        char = raw[pos]
+        pos += 1
+        if char == '"':
+            break
+        if char != "\\":
+            decoded.append(char)
+            continue
+        if pos >= len(raw):
+            break
+        escape = raw[pos]
+        pos += 1
+        if escape in escapes:
+            decoded.append(escapes[escape])
+            continue
+        if escape != "u" or len(raw) - pos < 4:
+            break
+        digits = raw[pos:pos + 4]
+        try:
+            codepoint = int(digits, 16)
+        except ValueError:
+            break
+        pos += 4
+        if 0xD800 <= codepoint <= 0xDBFF:
+            if raw[pos:pos + 2] != "\\u" or len(raw) - pos < 6:
+                break
+            try:
+                low = int(raw[pos + 2:pos + 6], 16)
+            except ValueError:
+                break
+            if not 0xDC00 <= low <= 0xDFFF:
+                break
+            codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00)
+            pos += 6
+        elif 0xDC00 <= codepoint <= 0xDFFF:
+            break
+        decoded.append(chr(codepoint))
+    return "".join(decoded)
 
 
 def _repair_truncated_json(raw: str) -> dict | None:
@@ -623,6 +681,7 @@ class AgenticRagService:
         followup_hint: str | None = None,
         mcp_bridge=None,
         on_event=None,
+        on_token=None,
     ) -> AgentTurnResult:
         """One bounded tool loop. Always terminates with an AgentTurnResult —
         every failure mode degrades to an answer row, never an exception leak
@@ -739,6 +798,43 @@ class AgenticRagService:
         while iteration < max_iters:
             iteration += 1
             force_submit = iteration >= max_iters
+            if iteration > 1 and on_token is not None:
+                on_token({"type": "reset"})
+
+            streamed_args: dict[int, str] = {}
+            streamed_names: dict[int, str] = {}
+            streamed_partial_answers: dict[int, str] = {}
+            draft_emitter = ProvisionalTextEmitter(
+                lambda text: on_token({"type": "delta", "content": text})
+            ) if on_token is not None else None
+
+            def _on_model_delta(delta: dict[str, Any]) -> None:
+                if draft_emitter is None:
+                    return
+                if delta.get("type") == "reset":
+                    draft_emitter.reset()
+                    streamed_args.clear()
+                    streamed_names.clear()
+                    streamed_partial_answers.clear()
+                    on_token({"type": "reset"})
+                    return
+                if delta.get("type") == "text":
+                    if not pool._order and self._conversational_ok(query):
+                        draft_emitter.push(str(delta.get("content") or ""))
+                    return
+                if delta.get("type") != "tool_call":
+                    return
+                index = int(delta.get("index", 0))
+                streamed_names[index] = str(delta.get("name") or streamed_names.get(index, ""))
+                streamed_args[index] = (
+                    streamed_args.get(index, "") + str(delta.get("arguments") or "")
+                )
+                if streamed_names[index] == "submit_answer":
+                    partial = _partial_json_string(streamed_args[index], "answer")
+                    previous = streamed_partial_answers.get(index, "")
+                    if len(partial) > len(previous):
+                        streamed_partial_answers[index] = partial
+                        draft_emitter.push(partial[len(previous):])
 
             # Rebuilt every iteration: the MCP bridge circuit-breaks servers
             # whose calls fail repeatedly, so their tools must disappear from
@@ -758,7 +854,10 @@ class AgenticRagService:
                     task="generation",
                     tools=all_tools,
                     tool_choice="auto" if not force_submit else _FORCE_SUBMIT_CHOICE,
+                    **({"on_delta": _on_model_delta} if on_token is not None else {}),
                 )
+                if draft_emitter is not None:
+                    draft_emitter.finish()
             except GatewayError as exc:
                 if pool._order:
                     # Mid-loop gateway failure (output cap, provider outage,
@@ -1539,6 +1638,8 @@ class AgenticRagService:
 
         # cap reached without a terminal call: last resort
         if final_answer is None:
+            if on_token is not None:
+                on_token({"type": "reset"})
             if asked_question:
                 # should not happen (ask_user terminates) but stay safe
                 final_answer = ""

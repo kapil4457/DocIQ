@@ -67,6 +67,17 @@ export interface SendMessageResponse {
   message: string;
 }
 
+export class ChatStreamError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly statusCode?: number,
+  ) {
+    super(message);
+    this.name = "ChatStreamError";
+  }
+}
+
 // ---- API calls ----
 
 export function createConversation(workspaceId: string | null, title: string) {
@@ -110,14 +121,14 @@ export interface AgentStep {
   detail?: string | null;
 }
 
-/** Streaming variant: consumes the SSE progress stream and resolves with the
- * SAME payload as sendMessage. `onStep` fires for each realtime agentic
- * event ("Searching your documents…", "Using the deepwiki integration…"). */
+/** Streaming variant: consumes progress events and provisional answer drafts,
+ * then resolves with the authoritative payload returned by the server. */
 export async function streamChatMessage(
   conversationId: string,
   query: string,
   documentIds: string[] | undefined,
   onStep: (step: AgentStep) => void,
+  onDraft: (content: string | null) => void,
 ): Promise<SendMessageResponse> {
   const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
   const user = getUser();
@@ -165,13 +176,18 @@ export async function streamChatMessage(
   const decoder = new TextDecoder();
   let buffer = "";
   let done: SendMessageResponse | null = null;
-  let failure: string | null = null;
+  const failureState: {
+    value: { code: string; detail: string; statusCode?: number } | null;
+  } = { value: null };
 
   const handleFrame = (eventType: string, data: string) => {
     try {
       const parsed = JSON.parse(data);
       if (eventType === "step") {
         onStep({ label: parsed.label, detail: parsed.detail });
+      } else if (eventType === "draft") {
+        if (parsed.reset) onDraft(null);
+        else if (typeof parsed.content === "string") onDraft(parsed.content);
       } else if (eventType === "done") {
         // The SSE done payload uses `assistant`; the REST response uses
         // `answer` — normalize so both match SendMessageResponse.
@@ -185,7 +201,16 @@ export async function streamChatMessage(
           message: "",
         };
       } else if (eventType === "error") {
-        failure = typeof parsed.detail === "string" ? parsed.detail : "Request failed";
+        if (parsed.status_code === 402 && typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("dociq:credits-exhausted"));
+        }
+        failureState.value = {
+          code: typeof parsed.code === "string" ? parsed.code : "request_failed",
+          detail: typeof parsed.detail === "string"
+            ? parsed.detail
+            : "We couldn't complete your request. Please try again.",
+          statusCode: typeof parsed.status_code === "number" ? parsed.status_code : undefined,
+        };
       }
     } catch {
       // malformed frame — ignore
@@ -210,7 +235,10 @@ export async function streamChatMessage(
     }
   }
 
-  if (failure) throw new Error(failure);
+  if (failureState.value) {
+    const failure = failureState.value;
+    throw new ChatStreamError(failure.detail, failure.code, failure.statusCode);
+  }
   if (!done) throw new Error("Stream ended without a response");
   return done;
 }

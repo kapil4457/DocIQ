@@ -61,6 +61,55 @@ class TestCacheGating(unittest.TestCase):
             self.assertIsNone(hit)
 
 
+class TestProvisionalTextEmitter(unittest.TestCase):
+    def test_complete_words_are_emitted_before_finish(self):
+        from services.ai.guardrails.provisional import ProvisionalTextEmitter
+
+        emitted = []
+        emitter = ProvisionalTextEmitter(emitted.append)
+        emitter.push("The answer is still arriving")
+
+        self.assertIn("The answer is still ", "".join(emitted))
+        self.assertNotIn("arriving", "".join(emitted))
+
+        emitter.finish()
+        self.assertIn("arriving", "".join(emitted))
+
+    def test_email_is_masked_before_provisional_text_is_emitted(self):
+        from services.ai.guardrails.provisional import ProvisionalTextEmitter
+
+        emitted = []
+        emitter = ProvisionalTextEmitter(emitted.append)
+        with patch.dict("os.environ", {
+            "RAG_GUARDRAILS_ENABLED": "true",
+            "RAG_GUARDRAILS_OUTPUT_PII": "true",
+            "RAG_GUARDRAILS_OUTPUT_PII_ACTION": "mask",
+        }):
+            emitter.push("Safe content before email user@example.com " + "extra words " * 8)
+
+        streamed = "".join(emitted)
+        self.assertNotIn("user@example.com", streamed)
+        self.assertIn("[redacted]", streamed)
+
+    def test_card_number_is_held_until_it_can_be_screened(self):
+        from services.ai.guardrails.provisional import ProvisionalTextEmitter
+
+        emitted = []
+        emitter = ProvisionalTextEmitter(emitted.append)
+        with patch.dict("os.environ", {
+            "RAG_GUARDRAILS_ENABLED": "true",
+            "RAG_GUARDRAILS_OUTPUT_PII": "true",
+            "RAG_GUARDRAILS_OUTPUT_PII_ACTION": "mask",
+        }):
+            emitter.push("Card 4111 1111 1111 1111")
+            self.assertNotIn("4111 1111 1111 1111", "".join(emitted))
+            emitter.finish()
+
+        streamed = "".join(emitted)
+        self.assertNotIn("4111 1111 1111 1111", streamed)
+        self.assertIn("[redacted]", streamed)
+
+
 class TestResponseCacheEligibility(unittest.TestCase):
     def setUp(self):
         from services.ai.rag.orchestrator import RagOrchestrator

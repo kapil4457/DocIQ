@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any
+from typing import Any, Callable
 
 from services.ai.gateways.base import BaseGateway, GatewayError, GenerationResult
 
@@ -47,12 +47,21 @@ class DatabaseDefaultGateway(BaseGateway):
     def complete(self, *, system: str, messages: list[dict[str, str]],
                  max_tokens: int, temperature: float, timeout: float,
                  model: str, tools: list[dict[str, Any]] | None = None,
-                 tool_choice: Any = None) -> GenerationResult:
-        return _resolve_default_gateway().complete(
-            system=system, messages=messages, max_tokens=max_tokens,
-            temperature=temperature, timeout=timeout, model=model,
-            tools=tools, tool_choice=tool_choice,
-        )
+                 tool_choice: Any = None,
+                 on_delta: Callable[[dict[str, Any]], None] | None = None) -> GenerationResult:
+        call_kwargs = {
+            "system": system,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "timeout": timeout,
+            "model": model,
+            "tools": tools,
+            "tool_choice": tool_choice,
+        }
+        if on_delta is not None:
+            call_kwargs["on_delta"] = on_delta
+        return _resolve_default_gateway().complete(**call_kwargs)
 
     def embed_query(self, text: str, model: str | None, timeout: float,
                     dimensions: int | None = None) -> list[float]:

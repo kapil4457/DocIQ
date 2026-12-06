@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from services.ai.rag.retrieval import RetrievalResult, RetrievedChunk
+from services.ai.guardrails.provisional import ProvisionalTextEmitter
 from services.ai.tokens import estimate_tokens, PromptBudget
 
 logger = logging.getLogger("app.ai.rag.answer")
@@ -129,6 +130,7 @@ class AnswerService:
         retrieval: RetrievalResult,
         budget: PromptBudget,
         timeout: float,
+        on_token=None,
     ) -> AnswerResult:
         user_content, included = self.build_prompt(
             query=query,
@@ -138,15 +140,33 @@ class AnswerService:
             budget=budget,
         )
 
-        result = self.gateway.complete(
-            system=_SYSTEM_TEMPLATE.format(style_note=""),
-            messages=[{"role": "user", "content": user_content}],
-            max_tokens=self.config.max_output_tokens,
-            temperature=self.config.temperature,
-            timeout=timeout,
-            model=None,
-            task="generation",
-        )
+        provisional = ProvisionalTextEmitter(
+            lambda text: on_token({"type": "delta", "content": text})
+        ) if on_token is not None else None
+
+        def _on_delta(delta: dict) -> None:
+            if provisional is None:
+                return
+            if delta.get("type") == "reset":
+                provisional.reset()
+                on_token({"type": "reset"})
+            elif delta.get("type") == "text":
+                provisional.push(str(delta.get("content") or ""))
+
+        call_kwargs = {
+            "system": _SYSTEM_TEMPLATE.format(style_note=""),
+            "messages": [{"role": "user", "content": user_content}],
+            "max_tokens": self.config.max_output_tokens,
+            "temperature": self.config.temperature,
+            "timeout": timeout,
+            "model": None,
+            "task": "generation",
+        }
+        if on_token is not None:
+            call_kwargs["on_delta"] = _on_delta
+        result = self.gateway.complete(**call_kwargs)
+        if provisional is not None:
+            provisional.finish()
 
         answer, cited_numbers, complete = _extract_citations(result.text, len(included))
 
@@ -348,6 +368,7 @@ def synthesize_answers(
     original_query: str,
     sub_answers: list[dict],
     timeout: float,
+    on_token=None,
 ) -> SynthesisResult:
     """Merge ≥2 sub-answers into one response.
 
@@ -390,15 +411,33 @@ def synthesize_answers(
         + "\n\nMerge the draft answers above into one response to the original "
           "question, citing the combined [n] sources."
     )
-    result = gateway.complete(
-        system=_SYNTHESIS_SYSTEM,
-        messages=[{"role": "user", "content": user_content}],
-        max_tokens=config.max_output_tokens,
-        temperature=config.temperature,
-        timeout=timeout,
-        model=None,
-        task="generation",
-    )
+    provisional = ProvisionalTextEmitter(
+        lambda text: on_token({"type": "delta", "content": text})
+    ) if on_token is not None else None
+
+    def _on_delta(delta: dict) -> None:
+        if provisional is None:
+            return
+        if delta.get("type") == "reset":
+            provisional.reset()
+            on_token({"type": "reset"})
+        elif delta.get("type") == "text":
+            provisional.push(str(delta.get("content") or ""))
+
+    call_kwargs = {
+        "system": _SYNTHESIS_SYSTEM,
+        "messages": [{"role": "user", "content": user_content}],
+        "max_tokens": config.max_output_tokens,
+        "temperature": config.temperature,
+        "timeout": timeout,
+        "model": None,
+        "task": "generation",
+    }
+    if on_token is not None:
+        call_kwargs["on_delta"] = _on_delta
+    result = gateway.complete(**call_kwargs)
+    if provisional is not None:
+        provisional.finish()
 
     answer, cited, complete = _extract_citations(result.text, len(combined))
     # "Not found" guardrail (same as the single-answer path): a merged answer

@@ -17,6 +17,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -28,6 +29,7 @@ from services.ai.rag.answer import (
     _is_pure_not_found,
 )
 from services.ai.rag.agent import AgenticRagService
+from services.ai.rag.agent import _partial_json_string
 from services.ai.rag.retrieval import RetrievalResult, RetrievedChunk
 from services.ai.tokens import PromptBudget
 
@@ -146,6 +148,15 @@ class TestIsPureNotFound(unittest.TestCase):
     def test_long_not_found_is_not_pure(self):
         self.assertFalse(_is_pure_not_found("not found in the sources. " + "x" * 400))
 
+    def test_partial_json_answer_decodes_streamed_escapes(self):
+        self.assertEqual(
+            _partial_json_string(
+                '{"answer":"Line one\\nLine two \\"quoted\\"',
+                "answer",
+            ),
+            'Line one\nLine two "quoted"',
+        )
+
     def test_unrelated_answer_is_not_pure(self):
         self.assertFalse(_is_pure_not_found("The notice period is 30 days."))
 
@@ -154,6 +165,59 @@ class TestIsPureNotFound(unittest.TestCase):
 
 
 class TestAgenticLoop(unittest.TestCase):
+    def test_submit_answer_streams_screened_provisional_text(self):
+        class StreamingGateway(FakeGateway):
+            def complete(self, **kwargs):
+                result = super().complete(**kwargs)
+                on_delta = kwargs.get("on_delta")
+                if on_delta is not None:
+                    for index, tool_call in enumerate(result.tool_calls or []):
+                        function = tool_call["function"]
+                        arguments = function["arguments"]
+                        for offset in range(0, len(arguments), 9):
+                            on_delta({
+                                "type": "tool_call",
+                                "index": index,
+                                "name": function["name"],
+                                "arguments": arguments[offset:offset + 9],
+                            })
+                return result
+
+        answer = (
+            "The notice period is thirty days [1]. Contact user@example.com "
+            "for details about the policy and its application."
+        )
+        gateway = StreamingGateway([
+            _result(tool_calls=[_tool_call("search_documents", {"query": "notice period"})]),
+            _result(tool_calls=[_tool_call("submit_answer", {"answer": answer})]),
+        ])
+        streamed = []
+        config = AIConfig()
+        with patch.dict("os.environ", {
+            "RAG_GUARDRAILS_ENABLED": "true",
+            "RAG_GUARDRAILS_OUTPUT_PII": "true",
+            "RAG_GUARDRAILS_OUTPUT_PII_ACTION": "mask",
+        }):
+            result = AgenticRagService(
+                config=config, gateway=gateway,
+                retrieval=StubRetrieval(results=[[_chunk(1)]]),
+                history=SimpleNamespace(),
+            ).run_turn(
+                conversation=SimpleNamespace(organization_id="org", workspace_id=None),
+                recent_turns=[], older_summary="", standalone="What is the notice period?",
+                budget=PromptBudget.resolve(config), document_ids=None,
+                query="What is the notice period?",
+                on_token=streamed.append,
+            )
+
+        provisional = "".join(
+            item.get("content", "") for item in streamed if item["type"] == "delta"
+        )
+        self.assertIn("The notice period is thirty days", provisional)
+        self.assertNotIn("user@example.com", provisional)
+        self.assertIn("[redacted]", provisional)
+        self.assertIn("thirty days", result.answer)
+
     def test_empty_submit_rejected_then_real_answer_lands(self):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("submit_answer", {"answer": ""})]),
@@ -321,6 +385,42 @@ class TestAnswerService(unittest.TestCase):
         result = self._generate("The notice period is 30 days.")
         self.assertEqual(len(result.citations), 2)
         self.assertFalse(result.citations_complete)
+
+    def test_generate_streams_provisional_answer_text(self):
+        class StreamingGateway(FakeGateway):
+            def complete(self, **kwargs):
+                result = super().complete(**kwargs)
+                on_delta = kwargs.get("on_delta")
+                if on_delta is not None:
+                    for offset in range(0, len(result.text), 10):
+                        on_delta({
+                            "type": "text",
+                            "content": result.text[offset:offset + 10],
+                        })
+                return result
+
+        text = (
+            "The notice period is thirty days [1]. More details are stated below "
+            "with the relevant terms, conditions, and exceptions."
+        )
+        gateway = StreamingGateway([_result(text=text)])
+        streamed = []
+        service = AnswerService(gateway, AIConfig())
+        result = service.generate(
+            query="q",
+            history=[],
+            older_summary="",
+            retrieval=RetrievalResult(chunks=[_chunk(1)]),
+            budget=PromptBudget.resolve(AIConfig()),
+            timeout=5.0,
+            on_token=streamed.append,
+        )
+
+        provisional = "".join(
+            item.get("content", "") for item in streamed if item["type"] == "delta"
+        )
+        self.assertIn("The notice period is thirty days", provisional)
+        self.assertIn("thirty days", result.answer)
 
 
 # --- 4. Acknowledgment gate (orchestrator) --------------------------------------

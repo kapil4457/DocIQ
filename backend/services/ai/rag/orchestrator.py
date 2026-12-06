@@ -45,6 +45,7 @@ from services.ai import guardrails
 from services.ai.rag.history import HistoryService
 from services.ai.rag.answer import AnswerService, synthesize_answers, with_greeting
 from services.ai.rag.history import _FOLLOWUP_REWRITE_NOTE
+from services.ai.guardrails.provisional import ProvisionalTextEmitter
 from services.ai.tokens import PromptBudget
 from services.ai.classifiers.registry import get_intent_classifier_service
 from services.ai.classifiers.base import (
@@ -172,6 +173,7 @@ class RagOrchestrator:
         query: str,
         document_ids: list[uuid.UUID] | None = None,
         on_event=None,
+        on_token=None,
     ) -> ChatMessage:
         """Full RAG turn. Returns the persisted assistant ChatMessage."""
         config = self.config
@@ -262,6 +264,7 @@ class RagOrchestrator:
                     history_context=history_context,
                     retrieval_metadata=retrieval_metadata,
                     started=started,
+                    on_token=on_token,
                 )
 
             # 3b. Deterministic capability short-circuit: "what can you do?"
@@ -287,6 +290,7 @@ class RagOrchestrator:
                     history_context=history_context,
                     retrieval_metadata=retrieval_metadata,
                     started=started,
+                    on_token=on_token,
                 )
 
             # 4. History presentation: verbatim recent turns + older-turn
@@ -372,6 +376,7 @@ class RagOrchestrator:
                     budget=budget,
                     started=started,
                     document_ids=document_ids,
+                    on_token=on_token,
                 )
 
             # 6b. Chit-chat reroutes (pipeline only) — the deterministic
@@ -406,6 +411,7 @@ class RagOrchestrator:
                         history_context=history_context,
                         retrieval_metadata=retrieval_metadata,
                         started=started,
+                        on_token=on_token,
                     )
 
             # 5. Embed the standalone question (dimension-guarded).
@@ -476,6 +482,7 @@ class RagOrchestrator:
                 retrieval=retrieval,
                 budget=budget,
                 timeout=config.generation_timeout,
+                on_token=on_token,
             )
 
             # 8b. OUTPUT guardrail: PII egress filter + leak detection on the
@@ -574,7 +581,7 @@ class RagOrchestrator:
                 status="failed",
                 model=None,
                 provider=gateway_provider,
-                metadata_json={"error": str(exc)[:500]},
+                metadata_json={"error": "generation_failed", "error_type": type(exc).__name__},
             )
             db.add(assistant)
             db.commit()
@@ -750,6 +757,7 @@ class RagOrchestrator:
         budget: PromptBudget,
         started: float,
         document_ids: list[uuid.UUID] | None,
+        on_token=None,
         followup_hint: str | None = None,
         cache_embedding: list[float] | None = None,
         on_event=None,
@@ -801,6 +809,7 @@ class RagOrchestrator:
                 followup_hint=followup_hint,
                 mcp_bridge=mcp_bridge,
                 on_event=on_event,
+                on_token=on_token,
             )
         finally:
             if mcp_bridge is not None:
@@ -963,6 +972,7 @@ class RagOrchestrator:
         history_context,
         retrieval_metadata: dict,
         started: float,
+        on_token=None,
     ) -> ChatMessage:
         """Conversational reply for greetings/small talk: no retrieval, no citations.
 
@@ -994,15 +1004,33 @@ class RagOrchestrator:
         ]
         messages.append({"role": "user", "content": query})
 
-        result = gateway.complete(
-            system=system,
-            messages=messages,
-            max_tokens=min(256, config.max_output_tokens),
-            temperature=0.5,
-            timeout=config.generation_timeout,
-            model=None,
-            task="light",
-        )
+        provisional = ProvisionalTextEmitter(
+            lambda text: on_token({"type": "delta", "content": text})
+        ) if on_token is not None else None
+
+        def _on_delta(delta: dict) -> None:
+            if provisional is None:
+                return
+            if delta.get("type") == "reset":
+                provisional.reset()
+                on_token({"type": "reset"})
+            elif delta.get("type") == "text":
+                provisional.push(str(delta.get("content") or ""))
+
+        call_kwargs = {
+            "system": system,
+            "messages": messages,
+            "max_tokens": min(256, config.max_output_tokens),
+            "temperature": 0.5,
+            "timeout": config.generation_timeout,
+            "model": None,
+            "task": "light",
+        }
+        if on_token is not None:
+            call_kwargs["on_delta"] = _on_delta
+        result = gateway.complete(**call_kwargs)
+        if provisional is not None:
+            provisional.finish()
 
         # OUTPUT guardrail applies to conversational replies too.
         chit_screen = guardrails.screen_output(result.text)
@@ -1046,6 +1074,7 @@ class RagOrchestrator:
         budget: PromptBudget,
         started: float,
         document_ids: list[uuid.UUID] | None,
+        on_token=None,
     ) -> ChatMessage:
         """Depth-1 fan-out: decompose → run each sub-query through its intent
         flow → synthesize. Sub-queries never re-classify (termination guard).
@@ -1066,7 +1095,9 @@ class RagOrchestrator:
         per_sub_sources = max(budget.sources_budget // n, 500)
 
         drafts: list[dict] = []
-        for sub in sub_queries:
+        for index, sub in enumerate(sub_queries):
+            if index > 0 and on_token is not None:
+                on_token({"type": "reset"})
             # version_comparison sub-queries fall through to document_qa
             # handling (latest versions) until the comparison flow lands.
             effective_intent = (
@@ -1137,7 +1168,16 @@ class RagOrchestrator:
                     retrieval=retrieval,
                     budget=sub_budget,
                     timeout=config.generation_timeout,
+                    on_token=on_token,
                 )
+                output_screen = guardrails.screen_output(answer_result.answer)
+                if output_screen.text is not None:
+                    answer_result.answer = output_screen.text
+                if output_screen.violations:
+                    retrieval_metadata["guardrails"] = {
+                        "input": "clean",
+                        "output": {"violations": output_screen.violations},
+                    }
                 drafts.append({
                     "sub_query": sub.sub_query,
                     "intent": effective_intent,
@@ -1193,13 +1233,24 @@ class RagOrchestrator:
             return assistant
 
         # Synthesis: renumber combined sources, one merge call.
+        if on_token is not None:
+            on_token({"type": "reset"})
         synthesis = synthesize_answers(
             gateway,
             config,
             original_query=original_query,
             sub_answers=drafts,
             timeout=config.generation_timeout,
+            on_token=on_token,
         )
+        output_screen = guardrails.screen_output(synthesis.answer)
+        if output_screen.text is not None:
+            synthesis.answer = output_screen.text
+        if output_screen.violations:
+            retrieval_metadata["guardrails"] = {
+                "input": "clean",
+                "output": {"violations": output_screen.violations},
+            }
         needs_info = next(
             (draft["answer_result"].needs_info for draft in drafts
              if draft.get("answer_result") is not None

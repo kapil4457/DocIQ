@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import time
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -27,7 +28,8 @@ class OpenAICompatGateway(BaseGateway):
     def complete(self, *, system: str, messages: list[dict[str, str]], max_tokens: int,
                  temperature: float, timeout: float, model: str,
                  tools: list[dict[str, Any]] | None = None,
-                 tool_choice: Any = None) -> GenerationResult:
+                 tool_choice: Any = None,
+                 on_delta: Callable[[dict[str, Any]], None] | None = None) -> GenerationResult:
         body: dict[str, Any] = {
             "model": model,
             "messages": ([{"role": "system", "content": system}] if system else []) + messages,
@@ -38,15 +40,36 @@ class OpenAICompatGateway(BaseGateway):
             body["tools"] = tools
         if tool_choice is not None:
             body["tool_choice"] = tool_choice
+        if on_delta is not None:
+            body["stream"] = True
+            body["stream_options"] = {"include_usage": True}
         started = time.perf_counter()
         try:
-            res = self._session.post(f"{self.base_url}/chat/completions", json=body,
-                                     timeout=timeout)
+            res = self._session.post(
+                f"{self.base_url}/chat/completions", json=body,
+                timeout=timeout, stream=on_delta is not None,
+            )
         except requests.RequestException as exc:
             raise GatewayError(f"{self.provider_name} request failed: {exc}") from exc
         elapsed = int((time.perf_counter() - started) * 1000)
         if res.status_code != 200:
             raise _response_error(res, self.provider_name)
+        if on_delta is not None:
+            try:
+                body = _collect_stream(res, on_delta)
+            except requests.RequestException as exc:
+                raise GatewayError(
+                    f"{self.provider_name} streaming request failed: {exc}"
+                ) from exc
+            except (ValueError, KeyError, TypeError) as exc:
+                raise GatewayError(
+                    f"{self.provider_name} returned an invalid streaming response"
+                ) from exc
+            elapsed = int((time.perf_counter() - started) * 1000)
+            return _parse(
+                body, elapsed_ms=elapsed, provider=self.provider_name,
+                requested_model=model,
+            )
         try:
             response_body = res.json()
         except ValueError as exc:
@@ -109,6 +132,73 @@ def _response_error(response: requests.Response, provider: str) -> GatewayError:
         prompt_tokens=usage.get("prompt_tokens"),
         completion_tokens=usage.get("completion_tokens"),
     )
+
+
+def _collect_stream(response, on_delta: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    """Collect an OpenAI-compatible SSE completion while forwarding draft deltas."""
+    content: list[str] = []
+    tool_calls: dict[int, dict[str, Any]] = {}
+    finish_reason = None
+    usage: dict[str, Any] = {}
+
+    try:
+        for line in response.iter_lines(decode_unicode=True, chunk_size=1):
+            if isinstance(line, bytes):
+                line = line.decode("utf-8")
+            if not line or not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            event = json.loads(payload)
+            if not isinstance(event, dict):
+                continue
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+            choices = event.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason") or finish_reason
+            delta = choice.get("delta") or {}
+            text = delta.get("content")
+            if isinstance(text, str) and text:
+                content.append(text)
+                on_delta({"type": "text", "content": text})
+            for tool_delta in delta.get("tool_calls") or []:
+                if not isinstance(tool_delta, dict):
+                    continue
+                index = int(tool_delta.get("index", 0))
+                current = tool_calls.setdefault(index, {
+                    "id": "", "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if tool_delta.get("id"):
+                    current["id"] = tool_delta["id"]
+                function = tool_delta.get("function") or {}
+                name = function.get("name")
+                arguments = function.get("arguments")
+                if isinstance(name, str) and name:
+                    current["function"]["name"] += name
+                if isinstance(arguments, str) and arguments:
+                    current["function"]["arguments"] += arguments
+                if name or arguments:
+                    on_delta({
+                        "type": "tool_call",
+                        "index": index,
+                        "name": current["function"]["name"],
+                        "arguments": arguments if isinstance(arguments, str) else "",
+                    })
+    finally:
+        response.close()
+
+    message: dict[str, Any] = {"content": "".join(content)}
+    if tool_calls:
+        message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
+    return {
+        "choices": [{"message": message, "finish_reason": finish_reason}],
+        "usage": usage,
+    }
 
 
 def _parse(body: Any, *, elapsed_ms: int, provider: str,

@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger("app.ai.gateways")
 
@@ -64,6 +64,7 @@ class BaseGateway(ABC):
         model: str,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        on_delta: Callable[[dict[str, Any]], None] | None = None,
     ) -> GenerationResult:
         """Generate one assistant response.
 

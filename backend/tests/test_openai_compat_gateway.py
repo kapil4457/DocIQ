@@ -13,6 +13,50 @@ from services.ai.gateways import registry
 
 
 class TestOpenAICompatibleGateway(unittest.TestCase):
+    def test_completion_streams_text_tool_arguments_and_usage(self):
+        response = MagicMock()
+        response.status_code = 200
+        response.iter_lines.return_value = [
+            b'data: {"choices":[{"delta":{"content":"draft "},"finish_reason":null}]}',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"submit_answer","arguments":"{\\"answer\\":\\"A long "}}]},"finish_reason":null}]}',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"answer text [1]\\"}"}}]},"finish_reason":"tool_calls"}]}',
+            b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}',
+            b"data: [DONE]",
+        ]
+        gateway = OpenAICompatGateway(
+            provider_name="custom-provider",
+            base_url="https://gateway.invalid/v1",
+            api_key="test-key",
+        )
+        gateway._session.post = MagicMock(return_value=response)
+        deltas = []
+
+        result = gateway.complete(
+            system="", messages=[], max_tokens=8, temperature=0,
+            timeout=1, model="model-1", on_delta=deltas.append,
+        )
+
+        self.assertEqual(result.text, "draft")
+        self.assertEqual(result.prompt_tokens, 12)
+        self.assertEqual(result.completion_tokens, 8)
+        self.assertEqual(result.tool_calls[0]["function"]["name"], "submit_answer")
+        self.assertEqual(
+            result.tool_calls[0]["function"]["arguments"],
+            '{"answer":"A long answer text [1]"}',
+        )
+        self.assertEqual(deltas[0], {"type": "text", "content": "draft "})
+        self.assertEqual(
+            "".join(d["arguments"] for d in deltas if d["type"] == "tool_call"),
+            '{"answer":"A long answer text [1]"}',
+        )
+        request = gateway._session.post.call_args
+        self.assertTrue(request.kwargs["json"]["stream"])
+        self.assertTrue(request.kwargs["json"]["stream_options"]["include_usage"])
+        response.iter_lines.assert_called_once_with(
+            decode_unicode=True, chunk_size=1,
+        )
+        response.close.assert_called_once()
+
     def test_completion_http_error_preserves_provider_usage(self):
         response = MagicMock()
         response.status_code = 503

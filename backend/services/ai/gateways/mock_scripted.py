@@ -15,6 +15,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import Any, Callable
 
 import requests
 
@@ -64,7 +65,7 @@ class MockScriptedGateway(BaseGateway):
         return entry
 
     def complete(self, *, system, messages, max_tokens, temperature, timeout, model,
-                 tools=None, tool_choice=None):
+                 tools=None, tool_choice=None, on_delta: Callable[[dict[str, Any]], None] | None = None):
         entry = self._pop()
         tool_calls = [
             {
@@ -74,8 +75,20 @@ class MockScriptedGateway(BaseGateway):
             }
             for i, tc in enumerate(entry.get("tool_calls") or [])
         ]
+        text = entry.get("text") or ""
+        if on_delta is not None:
+            if text:
+                on_delta({"type": "text", "content": text})
+            for index, tool_call in enumerate(tool_calls):
+                function = tool_call["function"]
+                on_delta({
+                    "type": "tool_call",
+                    "index": index,
+                    "name": function["name"],
+                    "arguments": function["arguments"],
+                })
         return GenerationResult(
-            text=entry.get("text") or "",
+            text=text,
             model="mock_scripted",
             prompt_tokens=0,
             completion_tokens=0,

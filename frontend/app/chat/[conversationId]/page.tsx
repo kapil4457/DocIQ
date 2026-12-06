@@ -31,6 +31,7 @@ import {
   listGlobalDocuments,
   listWorkspaceDocuments,
   streamChatMessage,
+  ChatStreamError,
   type AgentStep,
   type ChatMessageDTO,
   type DocumentOption,
@@ -80,6 +81,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
   const stepsRef = useRef<AgentStep[]>([]);
   const [liveSteps, setLiveSteps] = useState<AgentStep[]>([]);
   const [liveThinkingOpen, setLiveThinkingOpen] = useState(false);
+  const [liveAnswer, setLiveAnswer] = useState("");
   const [stepsByMessage, setStepsByMessage] = useState<Record<string, AgentStep[]>>({});
   const [openThinking, setOpenThinking] = useState<Record<string, boolean>>({});
   const { success, error: toastError } = useToastHelpers();
@@ -182,6 +184,11 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
     }
   }, [messages, scrollToBottom]);
 
+  useEffect(() => {
+    if (!liveAnswer || !stickToBottomRef.current) return;
+    requestAnimationFrame(() => scrollToBottom(false));
+  }, [liveAnswer, scrollToBottom]);
+
   const handleSend = async () => {
     const query = input.trim();
     if (!query || pending) return;
@@ -227,6 +234,9 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
           stepsRef.current = [...stepsRef.current, step];
           setLiveSteps(stepsRef.current);
         },
+        (content) => {
+          setLiveAnswer((current) => content === null ? "" : current + content);
+        },
       );
       // Local optimistic user message is replaced by the server history on
       // next load; append the retrieval + answer messages from the response.
@@ -267,6 +277,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
       }
       setLiveSteps([]);
       setLiveThinkingOpen(false);
+      setLiveAnswer("");
       if (stickToBottomRef.current) {
         scrollToBottom();
       } else {
@@ -280,7 +291,10 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
       const msg = err instanceof Error ? err.message : "Failed to send";
       setLiveSteps([]);
       setLiveThinkingOpen(false);
-      toastError("Generation failed", msg);
+      setLiveAnswer("");
+      if (!(err instanceof ChatStreamError && err.code === "generation_unavailable")) {
+        toastError("Generation failed", msg);
+      }
       try {
         const res = await getMessages(conversationId);
         setMessages(res.messages);
@@ -292,6 +306,7 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
       setPending(false);
       setLiveSteps([]);
       setLiveThinkingOpen(false);
+      setLiveAnswer("");
       inputRef.current?.focus();
     }
   };
@@ -562,6 +577,14 @@ function ConversationInner({ params }: { params: Promise<{ conversationId: strin
                   <ThinkingTimeline steps={liveSteps} active />
                 </div>
               )}
+            </div>
+          </div>
+        )}
+        {pending && liveAnswer && (
+          <div className="flex justify-start">
+            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-2.5 text-sm leading-relaxed break-words dark:border-zinc-800 dark:bg-zinc-900">
+              <p className="mb-1 text-[10px] text-zinc-400">Draft · validating</p>
+              <Markdown>{stripCitationMarkers(liveAnswer)}</Markdown>
             </div>
           </div>
         )}

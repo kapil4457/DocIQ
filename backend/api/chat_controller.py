@@ -4,10 +4,11 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from core.exception_handler import AppError
 from database.db_engine import get_db
 from database.models.chat import ChatMessage
 from dto.request.chat import CreateConversationRequest, SendMessageRequest
@@ -26,6 +27,7 @@ from services import chat_service
 from core.auth_dependencies import CurrentUser
 from middlewares.rate_limiting import chat_limit_string, limiter
 from middlewares.stream_concurrency import acquire_stream_slot, release_stream_slot
+from services.ai.gateways.base import GatewayError
 
 logger = logging.getLogger("app.controllers.chat")
 
@@ -128,10 +130,9 @@ def send_message_stream(
     db: Annotated[Session, Depends(get_db)],
     stream_slot: str = Depends(acquire_stream_slot),
 ):
-    """SSE stream of one RAG turn: realtime `step` events (high-level agentic
-    progress) followed by a final `done` event carrying the SAME payload as
-    the non-streaming endpoint. Runs the turn in a worker thread; the DB
-    session lives there (the request session is used only for auth)."""
+    """SSE stream of one RAG turn: realtime progress and provisional draft
+    events followed by a final `done` event carrying the same payload as the
+    non-streaming endpoint. The worker thread owns its DB session."""
     import json
     import queue
     import threading
@@ -145,6 +146,11 @@ def send_message_stream(
                 result = chat_service.send_message_handler(
                     worker_db, conversation_id, user, payload.query, payload.documentIds,
                     on_event=lambda label, detail=None: events.put({"type": "step", "label": label, "detail": detail}),
+                    on_token=lambda item: events.put({
+                        "type": "draft",
+                        "content": item.get("content", ""),
+                        "reset": item.get("type") == "reset",
+                    }),
                 )
                 events.put({
                     "type": "done",
@@ -157,7 +163,9 @@ def send_message_stream(
                     },
                 })
             except Exception as exc:
-                events.put({"type": "error", "detail": _exc_detail(exc)})
+                if not isinstance(exc, AppError):
+                    logger.exception("Chat stream worker failed")
+                events.put({"type": "error", **_stream_error_payload(exc)})
             finally:
                 worker_db.close()
 
@@ -179,9 +187,30 @@ def send_message_stream(
     })
 
 
-def _exc_detail(exc: Exception) -> str:
-    detail = getattr(exc, "detail", None)
-    return str(detail) if detail else str(exc)
+def _stream_error_payload(exc: Exception) -> dict:
+    if isinstance(exc, GatewayError):
+        return {
+            "code": "generation_unavailable",
+            "status_code": 503,
+            "detail": "We couldn't generate a response right now. Please try again shortly.",
+        }
+    if isinstance(exc, AppError):
+        status_code = exc.status_code
+        detail = (
+            exc.detail
+            if status_code < status.HTTP_500_INTERNAL_SERVER_ERROR
+            else "We couldn't complete your request. Please try again."
+        )
+        return {
+            "code": "application_error",
+            "status_code": status_code,
+            "detail": detail,
+        }
+    return {
+        "code": "internal_error",
+        "status_code": status.HTTP_500_INTERNAL_SERVER_ERROR,
+        "detail": "We couldn't complete your request. Please try again.",
+    }
 
 
 @router.delete("/conversations/{conversation_id}", response_model=DeleteConversationResponse)
