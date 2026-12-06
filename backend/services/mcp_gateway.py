@@ -52,6 +52,60 @@ _QUERY_ALIASES = {
     "repos": {"repositories"},
 }
 
+# Tokens that carry no tool-selection signal on their own ("can you help me
+# with this?" has no specific topic). When every remaining query token is
+# generic, the semantic fallback must NOT run — embedding similarity would
+# pick an arbitrary server for an arbitrary request.
+_GENERIC_REQUEST_TOKENS = frozenset({
+    "help", "assist", "support", "anything", "something", "everything",
+    "stuff", "things", "work", "works", "using", "use", "you", "your",
+    "give", "need", "want", "know", "sure", "okay",
+})
+
+# Tool-description embeddings, cached at module level: descriptions are
+# stable across turns, so each is embedded once per catalog lifetime, not
+# once per request. Bounded LRU keyed by (tool name, description hash).
+_TOOL_EMBEDDING_CACHE: OrderedDict[
+    tuple[str, str], list[float] | None
+] = OrderedDict()
+_TOOL_EMBEDDING_CACHE_LIMIT = 512
+_TOOL_EMBEDDING_LOCK = threading.RLock()
+
+
+def _tool_description_embedding(
+    entry: dict[str, Any], embed_fn
+) -> list[float] | None:
+    """Embedding of a tool's name+description, memoized. None on failure."""
+    key = (entry["openai_name"], hashlib.sha256(
+        entry["description"].encode("utf-8")).hexdigest())
+    with _TOOL_EMBEDDING_LOCK:
+        if key in _TOOL_EMBEDDING_CACHE:
+            _TOOL_EMBEDDING_CACHE.move_to_end(key)
+            return _TOOL_EMBEDDING_CACHE[key]
+    try:
+        vector = embed_fn(f"{entry['tool']}: {entry['description']}")
+    except Exception:  # noqa: BLE001 — semantic fallback is best-effort
+        vector = None
+    with _TOOL_EMBEDDING_LOCK:
+        _TOOL_EMBEDDING_CACHE[key] = vector
+        _TOOL_EMBEDDING_CACHE.move_to_end(key)
+        while len(_TOOL_EMBEDDING_CACHE) > _TOOL_EMBEDDING_CACHE_LIMIT:
+            _TOOL_EMBEDDING_CACHE.popitem(last=False)
+    return vector
+
+
+def _cosine_distance(a: list[float], b: list[float]) -> float | None:
+    if not a or not b or len(a) != len(b):
+        return None
+    dot = norm_a = norm_b = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return None
+    return 1.0 - (dot / ((norm_a ** 0.5) * (norm_b ** 0.5)))
+
 
 def _tokens(text: str) -> set[str]:
     return {
@@ -110,14 +164,21 @@ def _cached_catalog(key: tuple[str, str]) -> list[dict[str, Any]] | None:
         return deepcopy(cached[1])
 
 
-def _store_catalog(key: tuple[str, str], entries: list[dict[str, Any]]) -> None:
+def _store_catalog(
+    key: tuple[str, str],
+    entries: list[dict[str, Any]],
+    ttl_seconds: float,
+) -> None:
     catalog = [
         {name: deepcopy(value) for name, value in entry.items() if name != "client"}
         for entry in entries
     ]
     with _TOOL_CATALOG_LOCK:
+        # No lower clamp: a non-positive TTL means "already expired"
+        # (tests / explicit invalidation). Production values come from
+        # AIConfig.mcp_catalog_ttl_seconds, which clamps to >= 1 itself.
         _TOOL_CATALOG_CACHE[key] = (
-            time.monotonic() + _TOOL_CATALOG_TTL_SECONDS,
+            time.monotonic() + float(ttl_seconds),
             catalog,
         )
         _TOOL_CATALOG_CACHE.move_to_end(key)
@@ -179,7 +240,9 @@ class McpToolBridge:
         policy: str = "read_only",
         discovered_tools: set[str] | None = None,
         read_only_tool_allowlist: frozenset[str] = frozenset(),
-        read_only_unannotated_tool_allowlist: frozenset[str] = frozenset(), 
+        read_only_unannotated_tool_allowlist: frozenset[str] = frozenset(),
+        embed_fn=None,
+        semantic_distance: float = 0.72,
     ) -> None:
         # entries: [{"openai_name", "server", "tool", "description", "input_schema"}]
         self.entries = entries
@@ -202,6 +265,8 @@ class McpToolBridge:
         self._server_call_failures: dict[str, int] = {}
         self._disabled_tools: set[str] = set()
         self._offered_tools: set[str] | None = None
+        self._embed_fn = embed_fn
+        self._semantic_distance = max(0.0, min(1.0, float(semantic_distance)))
         self._read_only_tool_allowlist = read_only_tool_allowlist
         self._read_only_unannotated_tool_allowlist = (
             read_only_unannotated_tool_allowlist
@@ -244,60 +309,89 @@ class McpToolBridge:
             )
         ]
 
+    def relevant_catalog(self, query: str | None = None) -> list[dict[str, str]]:
+        """routing_catalog filtered by the same strong-match rule that
+        openai_tools applies. The router must never route to a tool the
+        agent will not be offered — routing to an uncallable tool makes the
+        turn degrade to built-ins despite the router's mcp decision."""
+        catalog = self.routing_catalog()
+        if not (query and query.strip()):
+            return catalog
+        query_terms = _query_tokens(query)
+        if not query_terms:
+            return catalog
+        ranked: list[tuple[int, str, dict[str, str]]] = []
+        for item in catalog:
+            name_terms = _tokens(item["name"])
+            description_terms = _tokens(item["description"])
+            score = (
+                4 * len(query_terms & name_terms)
+                + 2 * len(query_terms & description_terms)
+            )
+            if score >= 4:
+                ranked.append((score, item["name"], item))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return [item for _, _, item in ranked[:_MAX_RELEVANT_TOOLS]]
+
     def openai_tools(self, query: str | None = None) -> list[dict]:
-        """OpenAI function-calling schemas for every discovered MCP tool on
-        healthy servers. When the catalogue is large, a strong lexical match
-        narrows schemas; ambiguous queries retain the full surface."""
         entries = [
-            e for e in self.entries
+            entry
+            for entry in self.entries
             if (
-                self._server_call_failures.get(e["server"], 0) < self._FAILURE_LIMIT
-                and e["openai_name"] not in self._disabled_tools
+                self._server_call_failures.get(entry["server"], 0) < self._FAILURE_LIMIT
+                and entry["openai_name"] not in self._disabled_tools
             )
         ]
-        if query and len(entries) > _MAX_RELEVANT_TOOLS:
+
+        if query and query.strip():
             query_terms = _query_tokens(query)
-            if len(query_terms) < 2:
-                query_terms = set()
-            ranked: list[tuple[int, str, dict[str, Any]]] = []
             if query_terms:
+                ranked: list[tuple[int, str, dict[str, Any]]] = []
                 for entry in entries:
-                    name_terms = _tokens(
-                        f"{entry['tool']} {entry['openai_name']}"
-                    )
+                    name_terms = _tokens(entry["tool"])
                     description_terms = _tokens(entry["description"])
-                    properties = entry["input_schema"].get("properties") or {}
-                    schema_terms = _tokens(" ".join(str(key) for key in properties))
-                    name_hits = query_terms & name_terms
-                    description_hits = query_terms & description_terms
+                    schema_terms = _tokens(
+                        json.dumps(entry.get("input_schema") or {}, sort_keys=True)
+                    )
                     score = (
-                        4 * len(name_hits)
-                        + 2 * len(description_hits)
+                        4 * len(query_terms & name_terms)
+                        + 2 * len(query_terms & description_terms)
                         + len(query_terms & schema_terms)
                     )
-                    ranked.append((score, entry["openai_name"], entry))
-
+                    # Strong matches only: a weak lexical overlap is how
+                    # irrelevant tool schemas get offered and the model picks
+                    # the wrong tool. A query with no strong match offers no
+                    # MCP tools at all (the agent falls back to built-ins).
+                    if score >= 4:
+                        ranked.append((score, entry["openai_name"], entry))
                 ranked.sort(key=lambda item: (-item[0], item[1]))
-            strong_matches = [
-                (score, entry) for score, _, entry in ranked if score >= 4
-            ]
-            selected = strong_matches[:_MAX_RELEVANT_TOOLS]
-            boundary_is_clear = (
-                len(strong_matches) <= _MAX_RELEVANT_TOOLS
-                or (
-                    len(ranked) > _MAX_RELEVANT_TOOLS
-                    and ranked[_MAX_RELEVANT_TOOLS - 1][0]
-                    > ranked[_MAX_RELEVANT_TOOLS][0]
-                )
-            )
-            if selected and boundary_is_clear:
-                entries = [entry for _, entry in selected]
-                logger.debug(
-                    "Filtered MCP tool schemas from %d to %d for a strong query match",
-                    len(ranked), len(entries),
-                )
+                strong = [entry for _, _, entry in ranked[:_MAX_RELEVANT_TOOLS]]
+                if strong:
+                    entries = strong
+                else:
+                    # Semantic fallback: lexical matching cannot bridge
+                    # technical queries ("what is cdn?", "what is azure?")
+                    # whose tokens never appear in a tool's name or
+                    # description — yet those are exactly the questions a
+                    # connected documentation server answers. Rank by
+                    # embedding similarity (descriptions embedded once and
+                    # memoized; the query embedding is one call, the same
+                    # one retrieval pays). No embed_fn → no fallback.
+                    entries = self._semantic_tool_fallback(query, entries)
+            else:
+                entries = entries[:_MAX_RELEVANT_TOOLS]
+        else:
+            entries = entries[:_MAX_RELEVANT_TOOLS]
 
-        self._offered_tools = {entry["openai_name"] for entry in entries}
+        # Union, not overwrite: each loop iteration filters schemas against
+        # the current query, but a tool offered earlier in the turn must
+        # remain callable when the model re-issues it (otherwise a re-call
+        # raises "Unknown or unavailable MCP tool" as a spurious failure).
+        offered = {entry["openai_name"] for entry in entries}
+        if self._offered_tools is None:
+            self._offered_tools = offered
+        else:
+            self._offered_tools |= offered
         return [
             {
                 "type": "function",
@@ -309,6 +403,31 @@ class McpToolBridge:
             }
             for entry in entries
         ]
+    def _semantic_tool_fallback(
+        self, query: str, entries: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if self._embed_fn is None or not entries:
+            return []
+        specific = _query_tokens(query) - _GENERIC_REQUEST_TOKENS
+        if not specific:
+            # No tool-selection signal in the query — offering tools by
+            # embedding similarity would pick an arbitrary server.
+            return []
+        try:
+            query_vector = self._embed_fn(query)
+        except Exception:  # noqa: BLE001 — best-effort surface, never fail the turn
+            logger.warning("MCP semantic tool fallback embed failed", exc_info=True)
+            return []
+        scored: list[tuple[float, str, dict[str, Any]]] = []
+        for entry in entries:
+            vector = _tool_description_embedding(entry, self._embed_fn)
+            distance = (
+                _cosine_distance(query_vector, vector) if vector else None
+            )
+            if distance is not None and distance <= self._semantic_distance:
+                scored.append((distance, entry["openai_name"], entry))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return [entry for _, _, entry in scored[:_MAX_RELEVANT_TOOLS]]
 
     def knows(self, openai_name: str) -> bool:
         entry = self._by_name.get(openai_name)
@@ -339,15 +458,19 @@ class McpToolBridge:
             if self._policy == "read_only" and openai_name not in self._validated_tools:
                 self._refresh_cached_tool(entry, client)
             return client.call_tool(entry["tool"], arguments)
+        except McpToolError:
+            # Tool-level failure (the server executed the tool and reported
+            # isError): pass the tool's REAL error text through to the model
+            # — never replace it with a generic wrapper — while still
+            # counting the failure against the server circuit breaker.
+            self._record_server_failure(entry["server"])
+            raise
         except (McpError, OSError) as exc:
             self._record_server_failure(entry["server"])
             raise McpToolError(
                 f"MCP server {entry['server']!r} could not execute the selected tool: "
                 f"{str(exc)[:200]}"
             ) from exc
-        except McpToolError:
-            self._record_server_failure(entry["server"])
-            raise
 
     def _record_server_failure(self, server: str) -> None:
         self._server_call_failures[server] = self._server_call_failures.get(server, 0) + 1
@@ -432,11 +555,19 @@ def _openai_tool_name(server: str, tool: str) -> str:
 def _tool_definition(tool: dict[str, Any], server_name: str) -> tuple[str, dict[str, Any]]:
     description = tool.get("description")
     if not isinstance(description, str) or not description.strip():
-        description = f"MCP tool {tool['name']!r} from server {server_name!r}"
+        description = f"MCP tool {tool['name']!r}"
+
+    scope = (
+        "This tool supports only the operation described by its tool name, "
+        "description, and input schema."
+    )
+    if "deepwiki" in server_name.casefold():
+        scope += " DeepWiki tools provide repository documentation and codebase research only."
+
     schema = tool.get("inputSchema")
     if not isinstance(schema, dict) or schema.get("type") != "object":
         schema = {"type": "object", "properties": {}}
-    return description.strip()[:500], deepcopy(schema)
+    return f"{description.strip()} {scope}"[:500], deepcopy(schema)
 
 
 def _read_only_allowlist_id(spec: McpServerSpec, tool_name: str) -> str:
@@ -509,7 +640,10 @@ def build_mcp_bridge(
     policy: str = "read_only",
     cache_key: str | None = None,
     read_only_tool_allowlist: frozenset[str] | set[str] = frozenset(),
-    read_only_unannotated_tool_allowlist: frozenset[str] = frozenset()
+    read_only_unannotated_tool_allowlist: frozenset[str] = frozenset(),
+    catalog_ttl_seconds: float | None = None,
+    embed_fn=None,
+    semantic_distance: float = 0.72,
 ) -> McpToolBridge:
     """Load cached per-server tool catalogues and discover uncached servers.
 
@@ -676,7 +810,15 @@ def build_mcp_bridge(
                 )
 
             if key is not None:
-                _store_catalog(key, server_entries[:max_tools])
+                _store_catalog(
+                    key,
+                    server_entries[:max_tools],
+                    (
+                        _TOOL_CATALOG_TTL_SECONDS
+                        if catalog_ttl_seconds is None
+                        else catalog_ttl_seconds
+                    ),
+                )
                 with _TOOL_CATALOG_LOCK:
                     _TOOL_DISCOVERY_FAILURES.pop(key, None)
 
@@ -717,4 +859,6 @@ def build_mcp_bridge(
     policy=policy,
     read_only_tool_allowlist=normalized_allowlist,
     read_only_unannotated_tool_allowlist=normalized_unannotated_allowlist,
+    embed_fn=embed_fn,
+    semantic_distance=semantic_distance,
     )

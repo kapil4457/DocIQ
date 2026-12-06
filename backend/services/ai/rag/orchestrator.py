@@ -23,7 +23,7 @@ not-found protocol.
 """
 
 from __future__ import annotations
-
+import hashlib
 import logging
 import time
 import uuid
@@ -43,9 +43,9 @@ from services.ai.rag.retrieval import RetrievalService
 from services.ai.rag import semantic_cache
 from services.ai import guardrails
 from services.ai.rag.history import HistoryService
+from services.ai.rag import answer as answer_module
 from services.ai.rag.answer import AnswerService, synthesize_answers, with_greeting
 from services.ai.rag.history import _FOLLOWUP_REWRITE_NOTE
-from services.ai.guardrails.provisional import ProvisionalTextEmitter
 from services.ai.tokens import PromptBudget
 from services.ai.classifiers.registry import get_intent_classifier_service
 from services.ai.classifiers.base import (
@@ -55,8 +55,12 @@ from services.ai.classifiers.base import (
 )
 from services.ai.rag.guards import (
     SMALL_TALK_QUESTION_RE as _SMALL_TALK_QUESTION_RE,
+    CAPABILITY_RE as _CAPABILITY_RE,
     contains_substantive_question as _contains_substantive_question,
+    is_capability_question as _is_capability_question,
     is_pure_acknowledgment as _is_pure_acknowledgment,
+    is_short_meta_question as _is_short_meta_question,
+    is_short_nonquestion as _is_short_nonquestion,
 )
 
 logger = logging.getLogger("app.ai.rag.orchestrator")
@@ -65,6 +69,24 @@ NO_CONTEXT_ANSWER = (
     "I couldn't find anything related to your question in the available "
     "documents. Try rephrasing the question, or check whether the right "
     "documents are uploaded and processed."
+)
+
+# Deterministic capability answer (provider-free short-circuit): assistant-
+# capability questions never need retrieval or a model round-trip, and never
+# carry citations.
+_CAPABILITY_ANSWER = (
+    "You're talking to DocuMate, DocIQ's document assistant. Here's what I "
+    "can do in this workspace:\n"
+    "- search your uploaded documents and answer questions about them with "
+    "cited sources\n"
+    "- list the documents available in this workspace\n"
+    "- compare document versions to find what changed between them\n"
+    "- run read-only queries over workspace records (documents, versions, "
+    "workspaces, your profile)\n"
+    "- use your connected MCP integrations to reach external systems, when "
+    "any are connected\n"
+    "Ask me anything about your documents and I'll search them with cited "
+    "sources."
 )
 
 
@@ -85,6 +107,12 @@ def _has_verified_citations(citations: object, sources: object) -> bool:
             cited_chunk_ids.update(str(chunk_id) for chunk_id in chunk_ids if chunk_id)
     return bool(available_chunk_ids and cited_chunk_ids
                 and cited_chunk_ids.issubset(available_chunk_ids))
+
+def _document_scope_key(document_ids: list[uuid.UUID] | None) -> str:
+    if not document_ids:
+        return "all"
+    normalized = ",".join(sorted(str(document_id) for document_id in document_ids))
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 class RagOrchestrator:
@@ -249,10 +277,14 @@ class RagOrchestrator:
 
             budget = PromptBudget.resolve(config)
 
-            # 3a. Deterministic greeting short-circuit: a pure greeting is
-            # ALWAYS answered conversationally — no rewrite, no classification
-            # call, no retrieval. Works even with every AI provider down.
-            if is_greeting(query):
+            # 3a. Deterministic greeting/non-question short-circuit: a pure
+            # greeting — or a ≤5-token message with no question mark and no
+            # interrogative vocabulary ("Yo gnnng!", "sup dawg") — is ALWAYS
+            # answered conversationally. Retrieval on such a message can
+            # only produce the canned not-found reply, which reads as broken.
+            # No rewrite, no classification call, no retrieval; works even
+            # with every AI provider down.
+            if is_greeting(query) or _is_short_nonquestion(query):
                 intent_label = INTENT_CHIT_CHAT
                 retrieval_metadata["intent"] = {
                     "label": INTENT_CHIT_CHAT,
@@ -273,6 +305,40 @@ class RagOrchestrator:
                     on_token=on_token,
                 )
 
+            # 3b. Deterministic capability short-circuit: assistant-capability
+            # questions ("what can you do?", "what tools do you have access
+            # to?") are answered provider-free from the fixed capability
+            # text — no rewrite, no classification, no retrieval, no model
+            # round-trip, and no get_runtime_context call. This removes the
+            # spurious "Inspecting runtime capabilities" detour on ordinary
+            # content questions too: the loop only ever sees get_runtime_
+            # context when the message plausibly concerns the assistant's own
+            # runtime (see guards.mentions_runtime_capabilities).
+            if _is_capability_question(query) or _is_short_meta_question(query):
+                intent_label = INTENT_CHIT_CHAT
+                retrieval_metadata["intent"] = {
+                    "label": INTENT_CHIT_CHAT,
+                    "confidence": 1.0,
+                    "classifier": "rule",
+                    "short_circuit": "capability",
+                }
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=_CAPABILITY_ANSWER,
+                    citations={"sources": []},
+                    intent=intent_label,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=None,
+                    provider=gateway_provider,
+                    status="complete",
+                    metadata_json={"small_talk": True, **retrieval_metadata},
+                )
+                db.add(assistant)
+                db.commit()
+                return assistant
+
             # 4. History presentation: verbatim recent turns + older-turn
             # summary (cached). Shared by both modes.
             pending_needs_info = self._pending_needs_info(db, conversation.id)
@@ -282,20 +348,8 @@ class RagOrchestrator:
             )
             db.commit()  # persist cached history summary if rebuilt
 
-            # 4b. Semantic cache probe (BEFORE routing): a repeated question in
-            # the same workspace is served from the response cache — exact
-            # text match first, then cosine similarity over the query
-            # embedding, tenant-scoped unconditionally and watermark-staled by
-            # document versioning. A hit replays the stored answer with its
-            # original citations + sources (persisted as a normal audit turn,
-            # flagged cache_hit, so downstream consumers see an honest trace).
-            # Conversational-looking messages skip the probe (no embed call).
-            cache_hit, cache_embedding = self._cache_probe(
-                db, conversation=conversation, query=query, started=started,
-                retrieval_metadata=retrieval_metadata,
-            )
-            if cache_hit is not None:
-                return cache_hit
+            cache_hit = None
+            cache_embedding = None
 
             # 5. Agentic mode: the LOOP is the router. No rewrite call, no
             # classifier call, no compound gate — the agent decides routing,
@@ -308,6 +362,24 @@ class RagOrchestrator:
                 config.rag_mode,
             )
             if config.rag_mode == "agentic":
+                # Semantic cache probe (BEFORE the loop): a repeated grounded
+                # question in the same workspace/scope replays the stored
+                # answer with its original citations — no embedding of the
+                # search, no model round-trips. The probe skips conversational
+                # traffic internally and is bypassed while a clarifying
+                # question is pending. cache_embedding is passed through so
+                # the completed turn can be cached for future turns.
+                if not pending_needs_info:
+                    cache_hit, cache_embedding = self._cache_probe(
+                        db,
+                        conversation=conversation,
+                        query=query,
+                        document_ids=document_ids,
+                        started=started,
+                        retrieval_metadata=retrieval_metadata,
+                    )
+                    if cache_hit is not None:
+                        return cache_hit
                 return self._answer_agentic(
                     db,
                     conversation=conversation,
@@ -321,6 +393,7 @@ class RagOrchestrator:
                     followup_hint=pending_needs_info,
                     cache_embedding=cache_embedding,
                     on_event=on_event,
+                    on_token=on_token,
                 )
 
             # 6. Pipeline mode: source-aware unified routing keeps document
@@ -333,6 +406,7 @@ class RagOrchestrator:
             followup_note = (
                 _FOLLOWUP_REWRITE_NOTE if pending_needs_info else None
             )
+            mcp_bridge = None
             available_mcp_tools = []
             from database.models.user import User
             from services.mcp_service import get_active_mcp_config
@@ -353,12 +427,21 @@ class RagOrchestrator:
                     read_only_unannotated_tool_allowlist=(
                         config.mcp_read_only_unannotated_tool_allowlist
                     ),
+                    catalog_ttl_seconds=config.mcp_catalog_ttl_seconds,
+                    embed_fn=(
+                        lambda text: gateway.embed_query(
+                            text,
+                            model=None,
+                            timeout=config.embedding_timeout,
+                            dimensions=config.embedding_dimensions,
+                        )
+                    )
+                    if config.mcp_semantic_tools_enabled
+                    else None,
+                    semantic_distance=config.mcp_semantic_distance,
                 )
-                try:
-                    if mcp_bridge.healthy:
-                        available_mcp_tools = mcp_bridge.routing_catalog()
-                finally:
-                    mcp_bridge.close()
+                if mcp_bridge.healthy:
+                    available_mcp_tools = mcp_bridge.routing_catalog()
 
             decision = self._route(
                 query,
@@ -379,26 +462,57 @@ class RagOrchestrator:
                 "source": decision.source,
             }
 
+            if decision.source == "documents" and mcp_bridge is not None:
+                mcp_bridge.close()
+                mcp_bridge = None
+
             if (
-                available_mcp_tools
-                and decision.source in {"mcp", "hybrid", "uncertain"}
+                decision.source == "documents"
+                and intent_label != INTENT_CHIT_CHAT
+                and not pending_needs_info
             ):
-                retrieval_metadata["intent"]["execution_path"] = "agentic_mcp"
-                return self._answer_agentic(
+                cache_hit, cache_embedding = self._cache_probe(
                     db,
                     conversation=conversation,
                     query=query,
-                    standalone=standalone,
-                    history_context=history_context,
-                    retrieval_metadata=retrieval_metadata,
-                    budget=budget,
-                    started=started,
                     document_ids=document_ids,
-                    followup_hint=pending_needs_info,
-                    cache_embedding=cache_embedding,
-                    on_event=on_event,
-                    on_token=on_token,
+                    started=started,
+                    retrieval_metadata=retrieval_metadata,
                 )
+                if cache_hit is not None:
+                    return cache_hit
+
+            if decision.source in {"mcp", "hybrid", "uncertain", "runtime"}:
+                retrieval_metadata["intent"]["execution_path"] = "agentic_mcp"
+                try:
+                    return self._answer_agentic(
+                        db,
+                        conversation=conversation,
+                        query=query,
+                        standalone=standalone,
+                        history_context=history_context,
+                        retrieval_metadata=retrieval_metadata,
+                        budget=budget,
+                        started=started,
+                        document_ids=document_ids,
+                        followup_hint=pending_needs_info,
+                        cache_embedding=cache_embedding,
+                        on_event=on_event,
+                        on_token=on_token,
+                        mcp_bridge=mcp_bridge,
+                        # The router already escalated this turn to external
+                        # tools — offer the full MCP surface in the loop.
+                        # Lexical schema filtering stays for agentic-mode
+                        # tool selection, where there is no router decision.
+                        mcp_tool_query=None,
+                    )
+                finally:
+                    if mcp_bridge is not None:
+                        mcp_bridge.close()
+
+            if mcp_bridge is not None:
+                mcp_bridge.close()
+                mcp_bridge = None
 
             # 6a. Compound gate (pipeline only): decompose into fixed-intent
             # sub-queries, execute each once (depth-1 fan-out — sub-queries
@@ -595,6 +709,7 @@ class RagOrchestrator:
                 query=query, assistant=assistant,
                 query_embedding=cache_embedding,
                 output_guardrail_passed=not output_screen.violations,
+                document_ids=document_ids,
                 sources=[
                     {
                         "source_no": i,
@@ -656,9 +771,16 @@ class RagOrchestrator:
             dimensions=config.embedding_dimensions,
         )
 
-    def _cache_probe(self, db: Session, *, conversation: ChatConversation,
-                     query: str, started: float, retrieval_metadata: dict
-                     ) -> tuple[ChatMessage | None, list[float] | None]:
+    def _cache_probe(
+        self,
+        db: Session,
+        *,
+        conversation: ChatConversation,
+        query: str,
+        document_ids: list[uuid.UUID] | None = None,
+        started: float,
+        retrieval_metadata: dict,
+    ) -> tuple[ChatMessage | None, list[float] | None]:
         """Return a cache hit and its query vector, or a miss with the vector.
 
         Cache failures fall through to the normal RAG path except for credit
@@ -691,6 +813,7 @@ class RagOrchestrator:
                 workspace_id=conversation.workspace_id,
                 query=query,
                 query_embedding=embedding,
+                document_scope=_document_scope_key(document_ids),
             )
         except Exception as exc:  # noqa: BLE001 — cache misses must never break a turn
             if isinstance(exc, (AiCreditsExhaustedError, GatewayCancelled)):
@@ -710,6 +833,12 @@ class RagOrchestrator:
                 or payload.get("status") != "complete"
                 or payload.get("needs_info")
                 or not _has_verified_citations(citations, sources)):
+            return None, embedding
+        # Defense in depth: a not-found/canned reply must never replay from
+        # the cache even if a buggy writer stored it — it carries no
+        # citations, and serving it would look like a broken turn with no
+        # thinking trail at all.
+        if answer_module._is_pure_not_found(content):
             return None, embedding
         retrieval_row = ChatMessage(
             conversation_id=conversation.id,
@@ -752,11 +881,19 @@ class RagOrchestrator:
         logger.info("Semantic cache hit (%.3f) for conversation %s", similarity or 0.0, conversation.id)
         return assistant, embedding
 
-    def _cache_maybe_store(self, db: Session, *, conversation: ChatConversation,
-                           user_id, query: str,
-                           assistant: ChatMessage, sources: list[dict],
-                           query_embedding: list[float] | None,
-                           output_guardrail_passed: bool) -> None:
+    def _cache_maybe_store(
+        self,
+        db: Session,
+        *,
+        conversation: ChatConversation,
+        user_id,
+        query: str,
+        assistant: ChatMessage,
+        sources: list[dict],
+        query_embedding: list[float] | None,
+        output_guardrail_passed: bool,
+        document_ids: list[uuid.UUID] | None = None,
+    ) -> None:
         """Cache a grounded answer for future lookups. Best-effort; a failure
         here must never surface to the user."""
         config = self.config
@@ -782,6 +919,7 @@ class RagOrchestrator:
             user_id=user_id,
             query=query,
             query_embedding=query_embedding,
+            document_scope=_document_scope_key(document_ids),
             payload={
                 "content": assistant.content,
                 "citations": citations,
@@ -811,6 +949,8 @@ class RagOrchestrator:
         followup_hint: str | None = None,
         cache_embedding: list[float] | None = None,
         on_event=None,
+        mcp_bridge=None,
+        mcp_tool_query: str | None = None,
     ) -> ChatMessage:
         """Bounded tool-calling loop (RAG_MODE=agentic). The loop is the
         router: the model decides search / re-search / ask-user /
@@ -831,26 +971,38 @@ class RagOrchestrator:
             retrieval=self.retrieval, history=self.history,
         )
 
-        # Per-user MCP surface: connect to the user's enabled servers and
-        # enumerate their tools. Fault-isolated — server failures shrink the
-        # tool surface, never fail the turn. Closed in `finally` below.
-        owner = db.get(User, conversation.user_id)
-        mcp_bridge = None
-        if owner is not None:
-            mcp_config = get_active_mcp_config(owner)
-            if mcp_config is not None:
-                mcp_bridge = build_mcp_bridge(
-                    mcp_config,
-                    connect_timeout=config.mcp_connect_timeout,
-                    tool_timeout=config.mcp_tool_timeout,
-                    max_tools=config.mcp_max_tools,
-                    policy=config.mcp_tool_policy,
-                    cache_key=str(conversation.user_id),
-                    read_only_tool_allowlist=config.mcp_read_only_tool_allowlist,
-                    read_only_unannotated_tool_allowlist=(
-                        config.mcp_read_only_unannotated_tool_allowlist
-                    ),
-                )
+        # Reuse a bridge opened by pipeline routing. Agentic-only callers
+        # create and own their bridge here.
+        owns_mcp_bridge = mcp_bridge is None
+        if mcp_bridge is None:
+            owner = db.get(User, conversation.user_id)
+            if owner is not None:
+                mcp_config = get_active_mcp_config(owner)
+                if mcp_config is not None:
+                    mcp_bridge = build_mcp_bridge(
+                        mcp_config,
+                        connect_timeout=config.mcp_connect_timeout,
+                        tool_timeout=config.mcp_tool_timeout,
+                        max_tools=config.mcp_max_tools,
+                        policy=config.mcp_tool_policy,
+                        cache_key=str(conversation.user_id),
+                        read_only_tool_allowlist=config.mcp_read_only_tool_allowlist,
+                        read_only_unannotated_tool_allowlist=(
+                            config.mcp_read_only_unannotated_tool_allowlist
+                        ),
+                        catalog_ttl_seconds=config.mcp_catalog_ttl_seconds,
+                        embed_fn=(
+                            lambda text: gateway.embed_query(
+                                text,
+                                model=None,
+                                timeout=config.embedding_timeout,
+                                dimensions=config.embedding_dimensions,
+                            )
+                        )
+                        if config.mcp_semantic_tools_enabled
+                        else None,
+                        semantic_distance=config.mcp_semantic_distance,
+                    )
 
         try:
             result = agent.run_turn(
@@ -863,11 +1015,12 @@ class RagOrchestrator:
                 query=query,
                 followup_hint=followup_hint,
                 mcp_bridge=mcp_bridge,
+                mcp_tool_query=mcp_tool_query,
                 on_event=on_event,
                 on_token=on_token,
             )
         finally:
-            if mcp_bridge is not None:
+            if owns_mcp_bridge and mcp_bridge is not None:
                 mcp_bridge.close()
 
         retrieval_metadata["intent"] = {
@@ -953,8 +1106,14 @@ class RagOrchestrator:
                 # timeline from this after a reload (no extra fetch).
                 **({"agent_steps": result.progress_events} if result.progress_events else {}),
                 # MCP attribution: which external tools contributed to this answer
-                **({"mcp_tools": sorted({step["metadata"].get("tool", "") for step in result.steps if step.get("metadata", {}).get("tool", "").startswith("mcp_")})}
-                   if any(step.get("metadata", {}).get("tool", "").startswith("mcp_") for step in result.steps) else {}),
+                "mcp_tools": sorted({
+                    f"{metadata.get('mcp_server')}/{metadata.get('mcp_tool')}"
+                    for step in result.steps
+                    for metadata in [step.get("metadata") or {}]
+                    if metadata.get("tool") == "mcp"
+                    and metadata.get("mcp_server")
+                    and metadata.get("mcp_tool")
+                }),
                 "agentic": {
                     "iterations": result.model_iterations,
                     "tool_calls": sum(
@@ -974,6 +1133,7 @@ class RagOrchestrator:
             query=query, assistant=assistant, sources=result.turn_sources,
             query_embedding=cache_embedding,
             output_guardrail_passed=not output_screen.violations,
+            document_ids=document_ids,
         )
         return assistant
 
@@ -1069,19 +1229,6 @@ class RagOrchestrator:
         ]
         messages.append({"role": "user", "content": query})
 
-        provisional = ProvisionalTextEmitter(
-            lambda text: on_token({"type": "delta", "content": text})
-        ) if on_token is not None else None
-
-        def _on_delta(delta: dict) -> None:
-            if provisional is None:
-                return
-            if delta.get("type") == "reset":
-                provisional.reset()
-                on_token({"type": "reset"})
-            elif delta.get("type") == "text":
-                provisional.push(str(delta.get("content") or ""))
-
         call_kwargs = {
             "system": system,
             "messages": messages,
@@ -1091,11 +1238,7 @@ class RagOrchestrator:
             "model": None,
             "task": "light",
         }
-        if on_token is not None:
-            call_kwargs["on_delta"] = _on_delta
         result = gateway.complete(**call_kwargs)
-        if provisional is not None:
-            provisional.finish()
 
         # OUTPUT guardrail applies to conversational replies too.
         chit_screen = guardrails.screen_output(result.text)
@@ -1161,8 +1304,6 @@ class RagOrchestrator:
 
         drafts: list[dict] = []
         for index, sub in enumerate(sub_queries):
-            if index > 0 and on_token is not None:
-                on_token({"type": "reset"})
             # version_comparison sub-queries fall through to document_qa
             # handling (latest versions) until the comparison flow lands.
             effective_intent = (
@@ -1300,8 +1441,6 @@ class RagOrchestrator:
             return assistant
 
         # Synthesis: renumber combined sources, one merge call.
-        if on_token is not None:
-            on_token({"type": "reset"})
         synthesis = synthesize_answers(
             gateway,
             config,

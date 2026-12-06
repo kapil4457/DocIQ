@@ -22,7 +22,10 @@ import re
 _INTERROGATIVE_RE = re.compile(
     r"\b(what|why|when|where|who|whom|whose|which|how much|how many|"
     r"can|could|should|would|will|does|do|did|is|are|was|were|"
-    r"define|explain|describe|summar\w*|tell me about|list|compare)\b",
+    r"define|explain|describe|summar\w*|tell me|give me|show me|all about|"
+    r"list|compare|"
+    r"review|analyse|analyze|extract|find|identify|locate|check|verify|"
+    r"audit|classify|rewrite|translate)\b",
     re.IGNORECASE,
 )
 
@@ -67,7 +70,8 @@ _CAPABILITY_RE = re.compile(
 # retrieval (which would produce a not-found reply to "thanks").
 _ACKNOWLEDGMENT_RE = re.compile(
     r"^(thanks|thank you|ok|okay|sure|got it|alright|cool|great|nice|perfect|"
-    r"sounds good|understood|will do|noted|yep|yup|nah|no thanks)\W*$",
+    r"sounds good|understood|will do|noted|yep|yup|nah|no thanks|"
+    r"anything else|anything more|what else|is that all)\W*$",
     re.IGNORECASE,
 )
 
@@ -79,7 +83,87 @@ ACKNOWLEDGMENT_RE = _ACKNOWLEDGMENT_RE
 
 
 def is_capability_question(query: str) -> bool:
-    return bool(_CAPABILITY_RE.match((query or "").strip()))
+    return bool(_CAPABILITY_RE.match(_normalize_loose_typing(query or "").strip()))
+
+
+# Fuzzy meta-question catch-all (regex cannot be typo-proof): a SHORT message
+# that talks about the assistant's help/capabilities and contains NO document
+# vocabulary is treated as capability-shaped regardless of exact wording
+# ("what all can you help me wih ?"). The failure mode of a false positive is
+# a conversational deflection inviting the user to ask about their documents —
+# never parametric content. Document vocabulary keeps real questions routed
+# to search (safe direction).
+_META_HINT_RE = re.compile(
+    r"\b(help(?:ful)?|capabilit\w*|assist\w*|what do you do|what are you|"
+    r"your (?:job|purpose|role here)|what can)\b",
+    re.IGNORECASE,
+)
+# Vague follow-ups: short questions whose every word is function vocabulary
+# or a demonstrative pronoun ("so u can tell me anything about these ?",
+# "what about it?", "can you show more?"). No concrete topic noun → nothing
+# to retrieve; answering conversationally (deflect to a concrete question)
+# is always safe. A message naming ANY topic ("tell me all about travel
+# expenses") never matches and flows to retrieval.
+_FOLLOWUP_ALLOWED_WORDS = frozenset({
+    "so", "and", "or", "can", "could", "do", "did", "will", "would", "u",
+    "you", "i", "me", "my", "tell", "say", "show", "give", "know", "help",
+    "what", "which", "anything", "else", "more", "all", "about", "these",
+    "those", "this", "that", "them", "they", "it", "is", "are", "there",
+    "then", "ok", "okay", "now", "hey",
+})
+# A vague follow-up must contain an actual indefinite reference. "me"/"my"
+# do NOT qualify: "what do you know about me?" is a specific question about
+# the user's profile (answered from scoped_users), not a vague reference.
+_FOLLOWUP_INDICATOR_WORDS = frozenset({
+    "these", "those", "this", "that", "them", "they", "it", "anything",
+    "else", "more",
+})
+
+
+def is_vague_followup(query: str) -> bool:
+    text = (query or "").strip()
+    if not text or "?" not in text:
+        return False
+    tokens = re.findall(r"[A-Za-z']+", text)
+    if not tokens or len(tokens) > 12:
+        return False
+    lowered = [token.lower() for token in tokens]
+    return (
+        all(token in _FOLLOWUP_ALLOWED_WORDS for token in lowered)
+        and any(token in _FOLLOWUP_INDICATOR_WORDS for token in lowered)
+    )
+_DOC_VOCAB_RE = re.compile(
+    r"\b(clause|policy|policies|agreement|contract|payroll|payslip|invoice|"
+    r"reimbursement|terminat\w*|notice|benefit\w*|asset|procurement|vendor|"
+    r"deadline|renewal|employee|onboarding|handbook|guide\b|pdf|docx|"
+    r"spreadsheet|report|budget|fiscal|quarter|section\s*\d|\d+\.\d+|"
+    r"my documents?|the documents?|uploaded|workspace)\b",
+    re.IGNORECASE,
+)
+
+
+def is_short_meta_question(query: str) -> bool:
+    text = (query or "").strip()
+    if not text or len(text.split()) > 10:
+        return False
+    return bool(_META_HINT_RE.search(text)) and not _DOC_VOCAB_RE.search(text)
+
+
+def is_short_nonquestion(query: str) -> bool:
+    """True for a very short message (≤5 tokens) that carries NO question
+    mark and NO interrogative/content-request vocabulary ("Yo gnnng!",
+    "sup dawg"). Such a message cannot be a document question — answering it
+    through retrieval produces the canned not-found reply, which reads as
+    broken. Treated conversationally instead (safe: the chit-chat prompt
+    forbids answering any substantive content, and by construction there is
+    none — anything substantive is ≥6 words or carries a question signal)."""
+    text = (query or "").strip()
+    tokens = re.findall(r"\S+", text)
+    if not tokens or len(tokens) > 5:
+        return False
+    if "?" in text or _INTERROGATIVE_RE.search(text):
+        return False
+    return True
 
 
 def is_pure_acknowledgment(query: str) -> bool:
@@ -95,33 +179,27 @@ def is_small_talk_question(query: str) -> bool:
 # message built from greeting/small-talk vocabulary is never a realistic
 # document question, so it is safe to treat conversationally.
 _GREETINGISH_TOKEN_RE = re.compile(
-    r"\b(hi|hello|hey|heya|hiya|hola|yo|sup|wad|wassup|wat.?s\s*up|what.?s\s*up|"
-    r"thanks|thank\s*you|thankyou|namaste|greetings|"
-    r"good\s*(?:morning|afternoon|evening|day))\b",
+    r"^(?:hi|hello|hey|heya|hiya|hola|yo|sup|wad|wassup|what's|what|"
+    r"up|thanks|thank|you|thankyou|namaste|greetings|good|morning|"
+    r"afternoon|evening|day|there|amigos|how|are|things|it|going"
+    r"|doing|been)[\s.!?,]*$",
     re.IGNORECASE,
 )
 
 
 def is_greetingish_short(query: str) -> bool:
-    """True for short (≤4-word) messages built from greeting/small-talk
-    vocabulary — catches typo'd greetings the anchored whitelists miss.
-    Longer messages never match, so real questions keep flowing to search."""
+    """True for short (≤4-word) messages built ONLY from greeting/small-talk
+    vocabulary ("wad up ?", "hey how are things", "good morning"). A message
+    carrying any non-greeting word ("hey explain this clause") never matches,
+    so real questions keep flowing to search (safe direction)."""
     text = (query or "").strip()
-    if not text or len(text.split()) > 4:
+    tokens = re.findall(r"[A-Za-z']+", text)
+    if not tokens or len(tokens) > 4:
         return False
-    return bool(_GREETINGISH_TOKEN_RE.search(text))
+    return all(_GREETINGISH_TOKEN_RE.fullmatch(token) for token in tokens)
 
 
 def contains_substantive_question(query: str) -> bool:
-    """True when the message asks anything beyond greeting/small talk.
-
-    Deterministic (no model call): question mark, a whitelisted small-talk
-    pattern miss, or any interrogative/content-request word. Used ONLY as a
-    safety net against conversational answers to real questions — a false
-    positive sends the message through retrieval (safe direction); a false
-    negative would leak parametric knowledge into a conversational reply
-    (unsafe).
-    """
     text = (query or "").strip()
     if not text:
         return False
@@ -129,4 +207,67 @@ def contains_substantive_question(query: str) -> bool:
         return False
     if is_greetingish_short(text):
         return False
+    # Assistant-capability questions are meta-questions about the assistant,
+    # never document content — they are answered by the deterministic
+    # capability short-circuit, not by retrieval.
+    if is_capability_question(text) or is_short_meta_question(text):
+        return False
+    # Vague follow-ups ("so u can tell me anything about these ?") carry no
+    # retrievable topic — they are answered conversationally.
+    if is_vague_followup(text):
+        return False
     return "?" in text or bool(_INTERROGATIVE_RE.search(text))
+
+
+def _normalize_loose_typing(query: str) -> str:
+    """Normalize the two most common typing shortcuts before deterministic
+    matching ("what can u help me with" → "...you..."). Word-boundary only,
+    so embedded words are untouched."""
+    return re.sub(r"\bu\b", "you", re.sub(r"\bur\b", "your", query, flags=re.IGNORECASE), flags=re.IGNORECASE)
+
+
+# Vocabulary that indicates the user is asking about DocIQ/DocuMate itself
+# (its capabilities, tools, integrations, configuration) rather than about
+# document content. Used as a tripwire on get_runtime_context tool calls:
+# the tool is only executable when the user's message plausibly concerns the
+# assistant's own runtime — a content question that pulls the model into the
+# runtime tool is rejected and pulled toward the evidence tools.
+_RUNTIME_QUESTION_RE = re.compile(
+    r"\b(?:dociq|documate|yourself"
+    r"|your (?:tools?|integrations?|capabilities|config\w*|mcp)"
+    r"|the (?:tools?|integrations?|capabilities) you"
+    r"|what (?:tools?|integrations?|capabilities)(?:\b|\s)"
+    r"|what (?:all\s+|mcp\s+)*(?:tools?|integrations?|mcp servers?|capabilities)"
+    r"|what (?:model|version|llm) (?:are you|do you use|runs?)"
+    r"|which model (?:are you|do you)"
+    r"|which (?:tools?|integrations?|mcp servers?)"
+    r"|(?:any|the|which|what) (?:mcp servers?|integrations?)"
+    r"|(?:mcp servers?|integrations?) (?:connected|available|configured)"
+    r"|external (?:mcp\s+)?integrations?"
+    r"|external (?:sources?|systems?|services?)"
+    r"|what sources?"
+    r"|available (?:tools?|integrations?|mcp)"
+    r"|configured (?:tools?|integrations?|servers?)"
+    r"|tool (?:policy|restrictions|limits))"
+    r"\b",
+    re.IGNORECASE,
+)
+
+
+# Bare-noun queries ("MCP ?", "integrations?", "tools?") — a one-word message
+# naming the assistant's own surface is always a runtime question.
+_BARE_RUNTIME_RE = re.compile(
+    r"^\s*(?:mcp|integrations?|tools?|connectors?|capabilities)\s*[?.!]*$",
+    re.IGNORECASE,
+)
+
+
+def mentions_runtime_capabilities(query: str | None) -> bool:
+    if not query:
+        return False
+    text = _normalize_loose_typing(query.strip())
+    return bool(
+        is_capability_question(text)
+        or _RUNTIME_QUESTION_RE.search(text)
+        or _BARE_RUNTIME_RE.match(text)
+    )

@@ -21,9 +21,10 @@ import logging
 import re
 import uuid
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
+from database.models.document import Document
 from database.models.document_version import DocumentVersion
 from database.models.semantic_cache import SemanticCache
 from services.ai.config import get_ai_config
@@ -40,16 +41,31 @@ def normalize_query(query: str) -> str:
     return value.rstrip("?.!;")
 
 
-def current_watermark(db: Session, workspace_id) -> str:
-    """Fingerprint of the workspace's available document set. Any ingestion
-    (new version) or deletion changes this string, staling every cache row
-    that predates it."""
+def current_watermark(db: Session, organization_id, workspace_id) -> str:
+    """Fingerprint of the conversation-scope's available document set: the
+    workspace's own versions PLUS org-global documents (workspaceId IS NULL),
+    matching the visibility rule the retrieval SQL applies (which scopes on
+    the DOCUMENT's workspace/org, not the version's). Any ingestion (new
+    version) or deletion in either set changes this string, staling every
+    cache row that predates it. Without the org-global arm, a cached answer
+    grounded in an org-global document would outlive that document's new
+    version."""
+    if workspace_id is not None:
+        doc_conditions = or_(
+            Document.workspaceId == workspace_id,
+            Document.workspaceId.is_(None),
+        )
+    else:
+        doc_conditions = Document.workspaceId.is_(None)
     row = db.execute(
         select(
             func.count(DocumentVersion.versionId),
             func.max(DocumentVersion.createdAt),
-        ).where(
-            DocumentVersion.workspaceId == workspace_id,
+        )
+        .join(Document, Document.id == DocumentVersion.documentId)
+        .where(
+            Document.organizationId == organization_id,
+            doc_conditions,
             DocumentVersion.status == "available",
         )
     ).one()
@@ -64,6 +80,7 @@ def lookup(
     workspace_id: uuid.UUID | None,
     query: str,
     query_embedding: list[float],
+    document_scope: str = "all",
 ) -> tuple[SemanticCache | None, float | None]:
     """Find a cacheable answer for this query within the tenant scope.
 
@@ -73,7 +90,7 @@ def lookup(
     if not config.semantic_cache_enabled or config.semantic_cache_bypass:
         return None, None
 
-    watermark = current_watermark(db, workspace_id)
+    watermark = current_watermark(db, organization_id, workspace_id)
     normalized = normalize_query(query)
 
     # 1. Exact text match.
@@ -84,6 +101,7 @@ def lookup(
             SemanticCache.workspace_id == workspace_id,
             SemanticCache.query_text == normalized,
             SemanticCache.watermark == watermark,
+            SemanticCache.response_payload["document_scope"].as_string() == document_scope,
         )
         .order_by(SemanticCache.created_at.desc())
         .limit(1)
@@ -103,6 +121,7 @@ def lookup(
             SemanticCache.organization_id == organization_id,
             SemanticCache.workspace_id == workspace_id,
             SemanticCache.watermark == watermark,
+            SemanticCache.response_payload["document_scope"].as_string() == document_scope,
         )
         .order_by(distance.asc())
         .limit(1)
@@ -124,6 +143,7 @@ def store(
     query: str,
     query_embedding: list[float],
     payload: dict,
+    document_scope: str = "all",
 ) -> SemanticCache | None:
     """Persist a grounded answer for future lookups. Best-effort: a cache
     write failure must never fail the user's turn."""
@@ -131,13 +151,13 @@ def store(
     if not config.semantic_cache_enabled or config.semantic_cache_bypass:
         return None
     try:
-        watermark = current_watermark(db, workspace_id)
+        watermark = current_watermark(db, organization_id, workspace_id)
         entry = SemanticCache(
             organization_id=organization_id,
             workspace_id=workspace_id,
             query_text=normalize_query(query),
             embedding=query_embedding,
-            response_payload=payload,
+            response_payload={**payload, "document_scope": document_scope},
             watermark=watermark,
             createdBy=user_id,
             modifiedBy=user_id,

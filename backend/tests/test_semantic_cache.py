@@ -167,6 +167,10 @@ class TestResponseCacheEligibility(unittest.TestCase):
                 query_embedding=embedding, output_guardrail_passed=True)
         self.assertEqual(store.call_args.kwargs["query_embedding"], embedding)
         self.assertTrue(store.call_args.kwargs["payload"]["grounded"])
+        self.assertEqual(
+            store.call_args.kwargs["document_scope"],
+            "all",
+        )
 
     def test_retrieval_reuses_cache_embedding_only_for_identical_query(self):
         class _Gateway:
@@ -274,7 +278,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
             self.db.rollback()
             self.db.close()
 
-        def _store(self, query, embedding, org=None, ws=None):
+        def _store(self, query, embedding, org=None, ws=None, payload_scope="all"):
             return sc.store(
                 self.db,
                 organization_id=(org or self.org).id,
@@ -282,6 +286,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 user_id=self.uid,
                 query=query,
                 query_embedding=embedding,
+                document_scope=payload_scope,
                 payload={"content": f"answer for {query}", "citations": [], "sources": []},
             )
 
@@ -330,6 +335,23 @@ if os.getenv("RUN_DB_TESTS") == "1":
             hit, _ = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
                 query="How many vacation days?", query_embedding=distant)
+            self.assertIsNone(hit)
+
+        def test_selected_document_scope_isolation(self):
+            self._seed_document(self.ws)
+            self._store(
+                "What is the notice period?",
+                _vector([1.0, 0.0]),
+                payload_scope="scope-a",
+            )
+            hit, _ = sc.lookup(
+                self.db,
+                organization_id=self.org.id,
+                workspace_id=self.ws.id,
+                query="What is the notice period?",
+                query_embedding=_vector([1.0, 0.0]),
+                document_scope="scope-b",
+            )
             self.assertIsNone(hit)
 
         def test_other_tenant_cannot_read_cache(self):

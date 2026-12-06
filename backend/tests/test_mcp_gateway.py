@@ -540,11 +540,12 @@ class TestToolSchemaFiltering(unittest.TestCase):
         self.assertTrue(bridge.knows("mcp_github_get_pull_request_0"))
         self.assertFalse(bridge.knows("mcp_jira_get_issue_0"))
 
-    def test_ambiguous_query_keeps_full_tool_surface(self):
+    def test_ambiguous_query_offers_no_mcp_tools(self):
         bridge = self._bridge()
-        self.assertEqual(len(bridge.openai_tools("Can you help me with this?")), 20)
+        self.assertEqual(bridge.openai_tools("Can you help me with this?"), [])
+        self.assertFalse(bridge.knows("mcp_github_get_pull_request_0"))
 
-    def test_too_many_strong_matches_keep_full_tool_surface(self):
+    def test_too_many_strong_matches_are_capped(self):
         entries = [
             {
                 "openai_name": f"mcp_github_get_pull_request_{index}",
@@ -556,8 +557,13 @@ class TestToolSchemaFiltering(unittest.TestCase):
             for index in range(13)
         ]
         bridge = McpToolBridge(entries=entries, clients=[], failures=[], tool_timeout=30.0)
-        self.assertEqual(len(bridge.openai_tools("PR status in GitHub")), 13)
-
+        tools = bridge.openai_tools("PR status in GitHub")
+        self.assertLessEqual(len(tools), 12)
+        self.assertTrue(all(
+            tool["function"]["name"].startswith("mcp_github_")
+            for tool in tools
+        ))
+        
     def test_single_server_catalog_filters_by_tool_not_server_name(self):
         entries = []
         for index in range(10):
@@ -585,7 +591,7 @@ class TestToolSchemaFiltering(unittest.TestCase):
             for tool in tools
         ))
 
-    def test_mentioning_server_alone_does_not_narrow_tool_surface(self):
+    def test_mentioning_server_alone_offers_no_mcp_tools(self):
         entries = [
             {
                 "openai_name": f"mcp_github_read_item_{index}",
@@ -598,7 +604,48 @@ class TestToolSchemaFiltering(unittest.TestCase):
         ]
         bridge = McpToolBridge(entries=entries, clients=[], failures=[], tool_timeout=30.0)
 
-        self.assertEqual(len(bridge.openai_tools("GitHub")), 20)
+        self.assertEqual(bridge.openai_tools("GitHub"), [])
+        self.assertFalse(bridge.knows("mcp_github_read_item_0"))
+
+    def test_github_account_creation_does_not_offer_deepwiki_repository_tools(self):
+        entries = [
+            {
+                "openai_name": "mcp_deepwiki_ask_wiki_question",
+                "server": "deepwiki",
+                "tool": "ask_wiki_question",
+                "description": "Ask questions about a repository's documentation and codebase",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"question": {"type": "string"}},
+                },
+            },
+            {
+                "openai_name": "mcp_deepwiki_read_wiki_contents",
+                "server": "deepwiki",
+                "tool": "read_wiki_contents",
+                "description": "Read documentation contents for a software repository",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"repo": {"type": "string"}},
+                },
+            },
+            {
+                "openai_name": "mcp_deepwiki_read_wiki_structure",
+                "server": "deepwiki",
+                "tool": "read_wiki_structure",
+                "description": "Read the documentation structure for a software repository",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"repo": {"type": "string"}},
+                },
+            },
+        ]
+        bridge = McpToolBridge(entries=entries, clients=[], failures=[], tool_timeout=30.0)
+
+        self.assertEqual(bridge.openai_tools("How can I create a GitHub account?"), [])
+        self.assertFalse(bridge.knows("mcp_deepwiki_ask_wiki_question"))
+        self.assertFalse(bridge.knows("mcp_deepwiki_read_wiki_contents"))
+        self.assertFalse(bridge.knows("mcp_deepwiki_read_wiki_structure"))
 
     def test_ticket_synonym_matches_issue_tool(self):
         entries = [

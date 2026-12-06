@@ -120,6 +120,22 @@ def validate_sql(raw_sql: str) -> str:
     tree = statements[0]
     alias_to_view: dict[str, str] = {}
     _check_functions(tree)
+    # UUID idiom guard: every id column is a UUID, and MAX/MIN have no UUID
+    # overload in PostgreSQL — a common model slip that fails at execution
+    # time and costs a retry round-trip. Reject it up front with the exact
+    # correct idiom.
+    for node in tree.walk():
+        if isinstance(node, (exp.Max, exp.Min)):
+            arg = node.this
+            if isinstance(arg, exp.Column) and (arg.name or "").strip('"').lower() in {
+                "id", "user_id", "organization_id", "workspace_id", "document_id",
+                "version_id", "conversation_id",
+            }:
+                raise SqlToolError(
+                    "id columns are UUIDs - MAX/MIN do not work on UUID. To "
+                    "get the latest row use: ORDER BY id DESC LIMIT 1 (or "
+                    "ORDER BY created_at DESC LIMIT 1)."
+                )
     for node in tree.walk():
         if isinstance(node, _BLOCKED_STATEMENT_TYPES):
             raise SqlToolError(

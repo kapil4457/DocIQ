@@ -49,7 +49,7 @@ class AIConfig:
     gateway_mode: str = os.getenv("AI_GATEWAY_PROVIDER", "database")
     generation_timeout: float = _env_float("RAG_GENERATION_TIMEOUT", 120.0)
     max_output_tokens: int = _env_int("RAG_MAX_OUTPUT_TOKENS", 2000)
-    temperature: float = _env_float("RAG_TEMPERATURE", 0.2)
+    temperature: float = _env_float("RAG_TEMPERATURE", 0.1)
 
     # --- RAG orchestration mode ---
     # "pipeline" → fixed rewrite→retrieve→generate flow (legacy fallback).
@@ -59,8 +59,8 @@ class AIConfig:
     # in the agent loop — a pipeline default would silently drop them for
     # fresh installs.
     rag_mode: str = os.getenv("RAG_MODE", "agentic")
-    # Hard cap on agent model/tool-loop iterations; the final iteration
-    # reserves submit_answer so a turn always terminates.
+    # Maximum evidence-tool iterations. The agent receives one additional
+    # model iteration for final answer submission.
     agent_max_tool_iterations: int = _env_int("RAG_AGENT_MAX_TOOL_ITERATIONS", 6)
     # Documents returned per list_documents tool page (paginated so a large
     # workspace cannot blow the prompt budget).
@@ -92,6 +92,16 @@ class AIConfig:
     mcp_read_only_unannotated_tool_allowlist: frozenset[str] = _env_csv_set(
     "RAG_MCP_READ_ONLY_UNANNOTATED_TOOLS"
     )
+
+    mcp_catalog_ttl_seconds: int = max(
+    1, _env_int("RAG_MCP_CATALOG_TTL_SECONDS", 1800)
+    )
+    # Semantic MCP tool selection: when lexical matching yields no tool
+    # (technical queries like "what is cdn?"), rank tool descriptions by
+    # embedding similarity and offer the closest ones. Description embeddings
+    # are memoized per catalog; the query embed is one call.
+    mcp_semantic_tools_enabled: bool = _env_bool("RAG_MCP_SEMANTIC_TOOLS", "true")
+    mcp_semantic_distance: float = _env_float("RAG_MCP_SEMANTIC_DISTANCE", 0.72)
 
     # --- Retrieval guardrails ---
     top_k: int = _env_int("RAG_TOP_K", 10)

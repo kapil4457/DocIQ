@@ -30,6 +30,10 @@ from services.ai.rag.answer import (
 )
 from services.ai.rag.agent import AgenticRagService
 from services.ai.rag.agent import _partial_json_string
+from services.ai.rag.guards import (
+    contains_substantive_question,
+    is_greetingish_short,
+)
 from services.ai.rag.retrieval import RetrievalResult, RetrievedChunk
 from services.ai.tokens import PromptBudget
 
@@ -166,28 +170,11 @@ class TestIsPureNotFound(unittest.TestCase):
 
 class TestAgenticLoop(unittest.TestCase):
     def test_submit_answer_streams_screened_provisional_text(self):
-        class StreamingGateway(FakeGateway):
-            def complete(self, **kwargs):
-                result = super().complete(**kwargs)
-                on_delta = kwargs.get("on_delta")
-                if on_delta is not None:
-                    for index, tool_call in enumerate(result.tool_calls or []):
-                        function = tool_call["function"]
-                        arguments = function["arguments"]
-                        for offset in range(0, len(arguments), 9):
-                            on_delta({
-                                "type": "tool_call",
-                                "index": index,
-                                "name": function["name"],
-                                "arguments": arguments[offset:offset + 9],
-                            })
-                return result
-
         answer = (
             "The notice period is thirty days [1]. Contact user@example.com "
             "for details about the policy and its application."
         )
-        gateway = StreamingGateway([
+        gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "notice period"})]),
             _result(tool_calls=[_tool_call("submit_answer", {"answer": answer})]),
         ])
@@ -210,13 +197,14 @@ class TestAgenticLoop(unittest.TestCase):
                 on_token=streamed.append,
             )
 
-        provisional = "".join(
-            item.get("content", "") for item in streamed if item["type"] == "delta"
-        )
-        self.assertIn("The notice period is thirty days", provisional)
-        self.assertNotIn("user@example.com", provisional)
-        self.assertIn("[redacted]", provisional)
+        # No provisional draft streaming: the client only receives the
+        # reasoning chain (progress events), never delta/reset draft tokens.
+        self.assertEqual(streamed, [])
         self.assertIn("thirty days", result.answer)
+        # Output PII screening is applied by the orchestrator layer on the
+        # final persisted answer (services/ai/rag/orchestrator.py) — covered
+        # by the orchestrator tests. At run_turn level the raw answer passes
+        # through with its citation stripped.
 
     def test_empty_submit_rejected_then_real_answer_lands(self):
         gateway = FakeGateway([
@@ -420,23 +408,11 @@ class TestAnswerService(unittest.TestCase):
         self.assertFalse(result.citations_complete)
 
     def test_generate_streams_provisional_answer_text(self):
-        class StreamingGateway(FakeGateway):
-            def complete(self, **kwargs):
-                result = super().complete(**kwargs)
-                on_delta = kwargs.get("on_delta")
-                if on_delta is not None:
-                    for offset in range(0, len(result.text), 10):
-                        on_delta({
-                            "type": "text",
-                            "content": result.text[offset:offset + 10],
-                        })
-                return result
-
         text = (
             "The notice period is thirty days [1]. More details are stated below "
             "with the relevant terms, conditions, and exceptions."
         )
-        gateway = StreamingGateway([_result(text=text)])
+        gateway = FakeGateway([_result(text=text)])
         streamed = []
         service = AnswerService(gateway, AIConfig())
         result = service.generate(
@@ -449,14 +425,42 @@ class TestAnswerService(unittest.TestCase):
             on_token=streamed.append,
         )
 
-        provisional = "".join(
-            item.get("content", "") for item in streamed if item["type"] == "delta"
-        )
-        self.assertIn("The notice period is thirty days", provisional)
+        # No provisional draft streaming: on_token stays silent; the answer
+        # is delivered once, complete, with citations validated in code.
+        self.assertEqual(streamed, [])
         self.assertIn("thirty days", result.answer)
 
 
 # --- 4. Acknowledgment gate (orchestrator) --------------------------------------
+
+
+class TestSubstantiveRequestGuards(unittest.TestCase):
+    def test_greeting_only(self):
+        self.assertTrue(is_greetingish_short("hey"))
+        self.assertTrue(is_greetingish_short("good morning"))
+
+    def test_greeting_prefix_does_not_hide_content_request(self):
+        for query in (
+            "hey explain this clause",
+            "hi review the agreement",
+            "hello extract the renewal date",
+            "hey find the termination section",
+            "hi verify clause 4.2",
+        ):
+            with self.subTest(query=query):
+                self.assertFalse(is_greetingish_short(query))
+                self.assertTrue(contains_substantive_question(query))
+
+    def test_imperative_content_requests_are_substantive(self):
+        for query in (
+            "review the contract",
+            "analyse the risk section",
+            "extract all renewal dates",
+            "identify the termination clause",
+            "translate clause 4.2",
+        ):
+            with self.subTest(query=query):
+                self.assertTrue(contains_substantive_question(query))
 
 
 class TestAcknowledgmentGate(unittest.TestCase):
