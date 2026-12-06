@@ -89,6 +89,9 @@ class AIConfig:
     mcp_read_only_tool_allowlist: frozenset[str] = _env_csv_set(
         "RAG_MCP_READ_ONLY_TOOLS"
     )
+    mcp_read_only_unannotated_tool_allowlist: frozenset[str] = _env_csv_set(
+    "RAG_MCP_READ_ONLY_UNANNOTATED_TOOLS"
+    )
 
     # --- Retrieval guardrails ---
     top_k: int = _env_int("RAG_TOP_K", 10)

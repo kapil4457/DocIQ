@@ -54,7 +54,6 @@ from services.ai.classifiers.base import (
     is_greeting,
 )
 from services.ai.rag.guards import (
-    CAPABILITY_RE as _CAPABILITY_RE,
     SMALL_TALK_QUESTION_RE as _SMALL_TALK_QUESTION_RE,
     contains_substantive_question as _contains_substantive_question,
     is_pure_acknowledgment as _is_pure_acknowledgment,
@@ -274,45 +273,6 @@ class RagOrchestrator:
                     on_token=on_token,
                 )
 
-            # 3b. Deterministic capability short-circuit: "what can you do?"
-            # / "what can you help me with?" are meta-questions about the
-            # assistant — never answerable from documents, never a parametric
-            # leak risk. Answered conversationally without classification or
-            # retrieval (works with every AI provider down).
-            if _CAPABILITY_RE.match(query.strip()):
-                intent_label = INTENT_CHIT_CHAT
-                retrieval_metadata["intent"] = {
-                    "label": INTENT_CHIT_CHAT,
-                    "confidence": 1.0,
-                    "classifier": "rule:capability",
-                }
-                answer = (
-                    "I can search your workspace documents and cite results, "
-                    "list documents, query authorized workspace records, and "
-                    "compare document versions. If approved MCP integrations "
-                    "are enabled, I can also use their available tools. I "
-                    "cannot use tools outside DocIQ's configured integrations."
-                )
-                assistant = ChatMessage(
-                    conversation_id=conversation.id,
-                    role=MessageRole.ASSISTANT,
-                    category=MessageCategory.ANSWER,
-                    content=answer,
-                    citations={"sources": []},
-                    intent=INTENT_CHIT_CHAT,
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    model=None,
-                    provider=gateway_provider,
-                    status="complete",
-                    metadata_json={
-                        "small_talk": True,
-                        **retrieval_metadata,
-                    },
-                )
-                db.add(assistant)
-                db.commit()
-                return assistant
-
             # 4. History presentation: verbatim recent turns + older-turn
             # summary (cached). Shared by both modes.
             pending_needs_info = self._pending_needs_info(db, conversation.id)
@@ -343,6 +303,10 @@ class RagOrchestrator:
             # covers non-document turns (validated by the guards safety net);
             # multi-part questions are absorbed by its natural multi-search
             # behavior. RAG_MODE=pipeline keeps the conservative routed flow.
+            logger.warning(
+                "RAG DISPATCH: mode=%r",
+                config.rag_mode,
+            )
             if config.rag_mode == "agentic":
                 return self._answer_agentic(
                     db,
@@ -386,6 +350,9 @@ class RagOrchestrator:
                     policy=config.mcp_tool_policy,
                     cache_key=str(conversation.user_id),
                     read_only_tool_allowlist=config.mcp_read_only_tool_allowlist,
+                    read_only_unannotated_tool_allowlist=(
+                        config.mcp_read_only_unannotated_tool_allowlist
+                    ),
                 )
                 try:
                     if mcp_bridge.healthy:
@@ -880,6 +847,9 @@ class RagOrchestrator:
                     policy=config.mcp_tool_policy,
                     cache_key=str(conversation.user_id),
                     read_only_tool_allowlist=config.mcp_read_only_tool_allowlist,
+                    read_only_unannotated_tool_allowlist=(
+                        config.mcp_read_only_unannotated_tool_allowlist
+                    ),
                 )
 
         try:

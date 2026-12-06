@@ -30,7 +30,7 @@ _INTERROGATIVE_RE = re.compile(
 # contain question words ("how are you?", "what's up?").
 _SMALL_TALK_QUESTION_RE = re.compile(
     r"^(how are you|how('s| is) it going|how do you do|what('s| is) up|"
-    r"who are you|what('s| is) your name|what can you do|what do you do|"
+    r"who are you|what('s| is) your name|"
     r"how are things|how('s| is) your day)\b.*[!.? ]*$",
     re.IGNORECASE,
 )
@@ -124,8 +124,6 @@ def contains_substantive_question(query: str) -> bool:
     """
     text = (query or "").strip()
     if not text:
-        return False
-    if _CAPABILITY_RE.match(text):
         return False
     if _SMALL_TALK_QUESTION_RE.match(text):
         return False

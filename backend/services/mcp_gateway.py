@@ -73,6 +73,7 @@ def _catalog_key(
     policy: str,
     max_tools: int,
     read_only_tool_allowlist: frozenset[str],
+    read_only_unannotated_tool_allowlist: frozenset[str],
 ) -> tuple[str, str]:
     headers_hash = hashlib.sha256(
         json.dumps(sorted(spec.headers.items()), separators=(",", ":")).encode()
@@ -86,6 +87,7 @@ def _catalog_key(
             "policy": policy,
             "max_tools": max_tools,
             "read_only_tool_allowlist": sorted(read_only_tool_allowlist),
+            "read_only_unannotated_tool_allowlist": sorted(read_only_unannotated_tool_allowlist),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -176,6 +178,8 @@ class McpToolBridge:
         connect_timeout: float = 6.0,
         policy: str = "read_only",
         discovered_tools: set[str] | None = None,
+        read_only_tool_allowlist: frozenset[str] = frozenset(),
+        read_only_unannotated_tool_allowlist: frozenset[str] = frozenset(), 
     ) -> None:
         # entries: [{"openai_name", "server", "tool", "description", "input_schema"}]
         self.entries = entries
@@ -198,6 +202,10 @@ class McpToolBridge:
         self._server_call_failures: dict[str, int] = {}
         self._disabled_tools: set[str] = set()
         self._offered_tools: set[str] | None = None
+        self._read_only_tool_allowlist = read_only_tool_allowlist
+        self._read_only_unannotated_tool_allowlist = (
+            read_only_unannotated_tool_allowlist
+        )
 
     # -- surface for the agent loop -----------------------------------------
 
@@ -207,10 +215,21 @@ class McpToolBridge:
 
     @property
     def server_names(self) -> list[str]:
+        """Servers contributing tools to the current exposed MCP surface."""
         return sorted({e["server"] for e in self.entries})
 
+    @property
+    def configured_server_names(self) -> list[str]:
+        """All servers in the active MCP configuration."""
+        return sorted(self._server_specs)
+
+    @property
+    def policy(self) -> str:
+        """The MCP tool exposure policy currently applied."""
+        return self._policy
+
     def routing_catalog(self) -> list[dict[str, str]]:
-        """Compact tool descriptions for source-aware pipeline routing."""
+        """Return tools currently available on the exposed MCP surface."""
         return [
             {
                 "server": entry["server"],
@@ -218,6 +237,11 @@ class McpToolBridge:
                 "description": entry["description"][:160],
             }
             for entry in self.entries
+            if (
+                self._server_call_failures.get(entry["server"], 0)
+                < self._FAILURE_LIMIT
+                and entry["openai_name"] not in self._disabled_tools
+            )
         ]
 
     def openai_tools(self, query: str | None = None) -> list[dict]:
@@ -354,7 +378,18 @@ class McpToolBridge:
         tools = client.list_tools()
         current = next((tool for tool in tools if tool.get("name") == entry["tool"]), None)
         annotations = (current or {}).get("annotations") or {}
-        if current is None or not annotations.get("readOnlyHint"):
+        spec = self._server_specs.get(entry["server"])
+
+        if (
+            current is None
+            or spec is None
+            or not _is_read_only_tool_allowed(
+                spec,
+                current,
+                self._read_only_tool_allowlist,
+                self._read_only_unannotated_tool_allowlist,
+            )
+        ):
             self._disabled_tools.add(entry["openai_name"])
             raise McpToolError(
                 f"MCP tool {entry['tool']!r} is no longer available as read-only"
@@ -434,6 +469,37 @@ def _normalize_read_only_allowlist_id(value: str) -> str:
     return f"{normalized_endpoint}::{tool_name}"
 
 
+def _is_read_only_tool_allowed(
+    spec: McpServerSpec,
+    tool: dict[str, Any],
+    allowlist: frozenset[str],
+    unannotated_allowlist: frozenset[str],
+) -> bool:
+    tool_name = str(tool["name"])
+    allowlist_id = _read_only_allowlist_id(spec, tool_name)
+
+    # Every tool must be explicitly approved.
+    if allowlist_id not in allowlist:
+        return False
+
+    annotations = tool.get("annotations") or {}
+
+    # Never expose destructive tools under read_only.
+    if annotations.get("destructiveHint") is True:
+        return False
+
+    hint = annotations.get("readOnlyHint")
+
+    # Normal case: server explicitly confirms read-only.
+    if hint is True:
+        return True
+
+    # Exception: manually reviewed tools with missing annotations.
+    return (
+        hint is None
+        and allowlist_id in unannotated_allowlist
+    )
+
 def build_mcp_bridge(
     config: McpConfig | None,
     *,
@@ -443,6 +509,7 @@ def build_mcp_bridge(
     policy: str = "read_only",
     cache_key: str | None = None,
     read_only_tool_allowlist: frozenset[str] | set[str] = frozenset(),
+    read_only_unannotated_tool_allowlist: frozenset[str] = frozenset()
 ) -> McpToolBridge:
     """Load cached per-server tool catalogues and discover uncached servers.
 
@@ -454,7 +521,7 @@ def build_mcp_bridge(
     if policy not in {"read_only", "all"}:
         raise ValueError(f"Unsupported MCP tool policy {policy!r}")
     if not config or not config.servers:
-        return McpToolBridge(entries=[], clients=[], failures=[], tool_timeout=tool_timeout)
+        return McpToolBridge(entries=[], clients=[], failures=[], tool_timeout=tool_timeout,policy=policy)
 
     normalized_allowlist = frozenset(
         normalized
@@ -464,6 +531,16 @@ def build_mcp_bridge(
         )
         if normalized
     )
+    normalized_unannotated_allowlist = frozenset(
+        normalized
+        for normalized in (
+            _normalize_read_only_allowlist_id(value)
+            for value in read_only_unannotated_tool_allowlist
+        )
+        if normalized
+    )
+    server_specs = {spec.name: spec for spec in config.servers}
+
     if policy == "read_only" and not normalized_allowlist:
         logger.info("MCP read_only policy has no application allowlist; exposing no tools")
         return McpToolBridge(
@@ -471,6 +548,8 @@ def build_mcp_bridge(
             clients=[],
             failures=[],
             tool_timeout=tool_timeout,
+            server_specs=server_specs,
+            policy=policy,
         )
 
     server_specs = {spec.name: spec for spec in config.servers}
@@ -488,6 +567,7 @@ def build_mcp_bridge(
                 policy,
                 max_tools,
                 normalized_allowlist,
+                normalized_unannotated_allowlist,
             )
             if cache_key
             else None
@@ -572,11 +652,11 @@ def build_mcp_bridge(
             skipped_tools = 0
             for tool in sorted(tools, key=lambda item: str(item["name"]).casefold()):
                 if policy == "read_only":
-                    annotations = tool.get("annotations") or {}
-                    allowlist_id = _read_only_allowlist_id(spec, str(tool["name"]))
-                    if (
-                        allowlist_id not in normalized_allowlist
-                        or not annotations.get("readOnlyHint")
+                    if not _is_read_only_tool_allowed(
+                        spec,
+                        tool,
+                        normalized_allowlist,
+                        normalized_unannotated_allowlist,
                     ):
                         skipped_tools += 1
                         continue
@@ -628,11 +708,13 @@ def build_mcp_bridge(
         )
 
     return McpToolBridge(
-        entries=entries,
-        clients=clients,
-        failures=failures,
-        tool_timeout=tool_timeout,
-        server_specs=server_specs,
-        connect_timeout=connect_timeout,
-        policy=policy,
+    entries=entries,
+    clients=clients,
+    failures=failures,
+    tool_timeout=tool_timeout,
+    server_specs=server_specs,
+    connect_timeout=connect_timeout,
+    policy=policy,
+    read_only_tool_allowlist=normalized_allowlist,
+    read_only_unannotated_tool_allowlist=normalized_unannotated_allowlist,
     )
