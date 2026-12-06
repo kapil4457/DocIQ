@@ -134,11 +134,22 @@ class McpServerClient:
             headers["Mcp-Session-Id"] = self.session_id
 
         url = self.url
-        for _hop in range(4):  # bounded redirect chain
-            resp = self._http.post(url, json=payload, headers=headers, timeout=timeout,
-                                   allow_redirects=False)
+        for _ in range(4):  # bounded redirect chain
+            try:
+                resp = self._http.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                raise McpError(
+                    f"MCP HTTP request failed ({type(exc).__name__})"
+                ) from exc
             if resp.status_code in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location")
+                resp.close()
                 if not location:
                     raise McpError("MCP server redirect without a Location header")
                 from urllib.parse import urljoin
@@ -155,7 +166,12 @@ class McpServerClient:
                     if sid:
                         self.session_id = sid
                 return resp, "id" not in payload
-            raise McpError(f"HTTP {resp.status_code} from MCP server: {resp.text[:200]}")
+            status_code = resp.status_code
+            try:
+                    body = resp.text[:200]
+            finally:
+                    resp.close()
+            raise McpError(f"HTTP {status_code} from MCP server: {body}")
         raise McpError("MCP server redirect loop (more than 3 hops)")
 
     def _request(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
@@ -167,15 +183,24 @@ class McpServerClient:
         if params is not None:
             payload["params"] = params
         resp, _ = self._post(payload, timeout or self.call_timeout)
-
-        ctype = resp.headers.get("Content-Type", "")
-        if "text/event-stream" in ctype:
-            msg = _parse_sse_stream(resp, want_id=rid)
-        else:
-            try:
-                msg = resp.json()
-            except ValueError as exc:
-                raise McpError(f"MCP server returned a non-JSON body: {str(exc)[:120]}") from exc
+        try:
+            ctype = resp.headers.get("Content-Type", "")
+            if "text/event-stream" in ctype:
+                try:
+                    msg = _parse_sse_stream(resp, want_id=rid)
+                except requests.RequestException as exc:
+                    raise McpError(
+                        f"MCP response stream failed ({type(exc).__name__})"
+                    ) from exc
+            else:
+                try:
+                    msg = resp.json()
+                except ValueError as exc:
+                    raise McpError(
+                        f"MCP server returned a non-JSON body: {str(exc)[:120]}"
+                    ) from exc
+        finally:
+            resp.close()
 
         if not isinstance(msg, dict):
             raise McpError("MCP server returned an unexpected response shape")
@@ -202,10 +227,11 @@ class McpServerClient:
             timeout=self.connect_timeout,
         )
         # Server may negotiate a different protocol version — accept it.
-        self._post(
+        initialized_response, _ = self._post(
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             timeout=self.connect_timeout,
         )
+        initialized_response.close()
         logger.debug("MCP initialize to %s in %.2fs", self.url, time.perf_counter() - started)
         return result
 

@@ -815,6 +815,12 @@ class AgenticRagService:
         # against flaky not-found misfires on answerable questions).
         not_found_verified = False
         max_iters = max(1, config.agent_max_tool_iterations)
+        recent_user_queries = [
+            str(turn["content"])
+            for turn in recent_turns[-4:]
+            if turn.get("role") == "user" and turn.get("content")
+        ]
+        tool_query = " ".join([*recent_user_queries, query or standalone])
 
         iteration = 0
         _emit("Analyzing your question", (query or standalone)[:100])
@@ -865,7 +871,7 @@ class AgenticRagService:
             # what the model is offered.
             all_tools = list(TOOLS)
             if mcp_healthy:
-                all_tools.extend(mcp_bridge.openai_tools())
+                all_tools.extend(mcp_bridge.openai_tools(tool_query))
 
             try:
                 result = self.gateway.complete(

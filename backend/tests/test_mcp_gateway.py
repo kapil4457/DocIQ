@@ -1,6 +1,7 @@
 """Unit tests for the MCP tool bridge and its agent-loop integration."""
 
 import json
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -76,6 +77,14 @@ class TestOpenaiToolName(unittest.TestCase):
 
 
 class TestBuildBridge(unittest.TestCase):
+    def setUp(self):
+        import services.mcp_gateway as gw
+        gw._clear_tool_catalog_cache()
+
+    def tearDown(self):
+        import services.mcp_gateway as gw
+        gw._clear_tool_catalog_cache()
+
     def test_none_config(self):
         bridge = build_mcp_bridge(None)
         self.assertFalse(bridge.healthy)
@@ -129,6 +138,284 @@ class TestBuildBridge(unittest.TestCase):
         # "all" policy exposes write tools too
         self.assertEqual(len(bridge_all.entries), 2)
 
+    def test_server_discovery_is_parallel_but_tool_order_is_deterministic(self):
+        from services.mcp_service import McpConfig, McpServerSpec
+        import services.mcp_gateway as gw
+
+        concurrent_connects = threading.Barrier(2, timeout=2)
+
+        class FakeClient:
+            def __init__(self, url, **kwargs):
+                self.server = url.rsplit("/", 1)[-1]
+
+            def connect(self):
+                concurrent_connects.wait()
+
+            def list_tools(self):
+                return [{
+                    "name": f"read_{self.server}",
+                    "description": "Read a record",
+                    "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": True},
+                }]
+
+            def close(self):
+                pass
+
+        config = McpConfig(servers=[
+            McpServerSpec(name="beta", url="https://tools.example.com/beta"),
+            McpServerSpec(name="alpha", url="https://tools.example.com/alpha"),
+        ])
+        original = gw.McpServerClient
+        gw.McpServerClient = FakeClient
+        try:
+            bridge = build_mcp_bridge(config)
+            bridge.close()
+        finally:
+            gw.McpServerClient = original
+
+        self.assertEqual(
+            [entry["server"] for entry in bridge.entries],
+            ["alpha", "beta"],
+        )
+
+    def test_catalog_cache_avoids_discovery_and_connects_only_selected_server(self):
+        from services.mcp_service import McpConfig, McpServerSpec
+        import services.mcp_gateway as gw
+
+        calls = {"connect": [], "list": [], "tool": []}
+
+        class FakeClient:
+            def __init__(self, url, **kwargs):
+                self.server = url.rsplit("/", 1)[-1]
+
+            def connect(self):
+                calls["connect"].append(self.server)
+
+            def list_tools(self):
+                calls["list"].append(self.server)
+                return [{
+                    "name": f"get_{self.server}_record",
+                    "description": f"Read a {self.server} record",
+                    "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": True},
+                }]
+
+            def call_tool(self, name, args):
+                calls["tool"].append((self.server, name))
+                return "record found"
+
+            def close(self):
+                pass
+
+        config = McpConfig(servers=[
+            McpServerSpec(name="alpha", url="https://tools.example.com/alpha"),
+            McpServerSpec(name="beta", url="https://tools.example.com/beta"),
+        ])
+        original = gw.McpServerClient
+        gw.McpServerClient = FakeClient
+        try:
+            first = build_mcp_bridge(config, cache_key="user-1")
+            first.close()
+            self.assertEqual(calls["connect"], ["alpha", "beta"])
+            self.assertEqual(calls["list"], ["alpha", "beta"])
+
+            cached = build_mcp_bridge(config, cache_key="user-1")
+            self.assertEqual(calls["connect"], ["alpha", "beta"])
+            self.assertEqual(cached.call("mcp_alpha_get_alpha_record", {}), "record found")
+            cached.close()
+        finally:
+            gw.McpServerClient = original
+
+        self.assertEqual(calls["connect"], ["alpha", "beta", "alpha"])
+        self.assertEqual(calls["list"], ["alpha", "beta", "alpha"])
+        self.assertEqual(calls["tool"], [("alpha", "get_alpha_record")])
+
+    def test_catalog_cache_isolated_by_user_and_invalidated_by_config(self):
+        from services.mcp_service import McpConfig, McpServerSpec
+        import services.mcp_gateway as gw
+
+        calls = {"connect": 0}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def connect(self):
+                calls["connect"] += 1
+
+            def list_tools(self):
+                return [{"name": "read", "annotations": {"readOnlyHint": True}}]
+
+            def close(self):
+                pass
+
+        config = McpConfig(servers=[
+            McpServerSpec(name="store", url="https://tools.example.com/store"),
+        ])
+        changed_config = McpConfig(servers=[
+            McpServerSpec(
+                name="store",
+                url="https://tools.example.com/store",
+                headers={"Authorization": "Bearer changed"},
+            ),
+        ])
+        original = gw.McpServerClient
+        gw.McpServerClient = FakeClient
+        try:
+            for key, current in (
+                ("user-1", config),
+                ("user-1", config),
+                ("user-2", config),
+                ("user-1", changed_config),
+            ):
+                bridge = build_mcp_bridge(current, cache_key=key)
+                bridge.close()
+        finally:
+            gw.McpServerClient = original
+
+        self.assertEqual(calls["connect"], 3)
+
+    def test_expired_catalog_is_discovered_again(self):
+        from services.mcp_service import McpConfig, McpServerSpec
+        import services.mcp_gateway as gw
+
+        calls = {"connect": 0}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def connect(self):
+                calls["connect"] += 1
+
+            def list_tools(self):
+                return [{"name": "read", "annotations": {"readOnlyHint": True}}]
+
+            def close(self):
+                pass
+
+        config = McpConfig(servers=[
+            McpServerSpec(name="store", url="https://tools.example.com/store"),
+        ])
+        original_client = gw.McpServerClient
+        original_ttl = gw._TOOL_CATALOG_TTL_SECONDS
+        gw.McpServerClient = FakeClient
+        gw._TOOL_CATALOG_TTL_SECONDS = -1
+        try:
+            for _ in range(2):
+                bridge = build_mcp_bridge(config, cache_key="user-1")
+                bridge.close()
+        finally:
+            gw.McpServerClient = original_client
+            gw._TOOL_CATALOG_TTL_SECONDS = original_ttl
+
+        self.assertEqual(calls["connect"], 2)
+
+    def test_cached_read_only_annotation_is_revalidated_before_call(self):
+        from services.mcp_service import McpConfig, McpServerSpec
+        import services.mcp_gateway as gw
+
+        state = {"other_read_only": True, "tool_calls": 0}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def connect(self):
+                pass
+
+            def list_tools(self):
+                return [
+                    {
+                        "name": "read",
+                        "description": "Read a record",
+                        "inputSchema": {"type": "object", "properties": {}},
+                        "annotations": {"readOnlyHint": True},
+                    },
+                    {
+                        "name": "other",
+                        "description": "Read another record",
+                        "inputSchema": {"type": "object", "properties": {}},
+                        "annotations": {"readOnlyHint": state["other_read_only"]},
+                    },
+                ]
+
+            def call_tool(self, name, args):
+                state["tool_calls"] += 1
+                return "unexpected"
+
+            def close(self):
+                pass
+
+        config = McpConfig(servers=[
+            McpServerSpec(name="store", url="https://tools.example.com/store"),
+        ])
+        original = gw.McpServerClient
+        gw.McpServerClient = FakeClient
+        try:
+            discovered = build_mcp_bridge(config, cache_key="user-1")
+            discovered.close()
+            cached = build_mcp_bridge(config, cache_key="user-1")
+            self.assertEqual(cached.call("mcp_store_read", {}), "unexpected")
+            state["other_read_only"] = False
+            with self.assertRaises(McpToolError):
+                cached.call("mcp_store_other", {})
+            self.assertFalse(cached.knows("mcp_store_other"))
+            cached.close()
+        finally:
+            gw.McpServerClient = original
+
+        self.assertEqual(state["tool_calls"], 1)
+
+
+class TestToolSchemaFiltering(unittest.TestCase):
+    def _bridge(self):
+        entries = []
+        for index in range(10):
+            entries.append({
+                "openai_name": f"mcp_github_get_pull_request_{index}",
+                "server": "github",
+                "tool": f"get_pull_request_{index}",
+                "description": "Fetch pull request title, state, author, and status",
+                "input_schema": {"type": "object", "properties": {"number": {"type": "integer"}}},
+            })
+            entries.append({
+                "openai_name": f"mcp_jira_get_issue_{index}",
+                "server": "jira",
+                "tool": f"get_issue_{index}",
+                "description": "Fetch issue key, summary, assignee, and status",
+                "input_schema": {"type": "object", "properties": {"key": {"type": "string"}}},
+            })
+        return McpToolBridge(entries=entries, clients=[], failures=[], tool_timeout=30.0)
+
+    def test_strong_source_match_limits_schemas_without_an_extra_router(self):
+        bridge = self._bridge()
+        tools = bridge.openai_tools("What is the current status of PR 142 in GitHub?")
+        names = {tool["function"]["name"] for tool in tools}
+        self.assertEqual(len(tools), 10)
+        self.assertTrue(all(name.startswith("mcp_github_") for name in names))
+        self.assertTrue(bridge.knows("mcp_github_get_pull_request_0"))
+        self.assertFalse(bridge.knows("mcp_jira_get_issue_0"))
+
+    def test_ambiguous_query_keeps_full_tool_surface(self):
+        bridge = self._bridge()
+        self.assertEqual(len(bridge.openai_tools("Can you help me with this?")), 20)
+
+    def test_too_many_strong_matches_keep_full_tool_surface(self):
+        entries = [
+            {
+                "openai_name": f"mcp_github_get_pull_request_{index}",
+                "server": "github",
+                "tool": f"get_pull_request_{index}",
+                "description": "Fetch pull request status",
+                "input_schema": {"type": "object", "properties": {}},
+            }
+            for index in range(13)
+        ]
+        bridge = McpToolBridge(entries=entries, clients=[], failures=[], tool_timeout=30.0)
+        self.assertEqual(len(bridge.openai_tools("PR status in GitHub")), 13)
+
 
 class TestCircuitBreaker(unittest.TestCase):
     def _flaky_bridge(self):
@@ -178,6 +465,14 @@ class TestCircuitBreaker(unittest.TestCase):
 class TestAgentMcpIntegration(unittest.TestCase):
     def test_mcp_tool_call_flows_through_loop(self):
         bridge = _bridge()
+        tool_queries = []
+        original_openai_tools = bridge.openai_tools
+
+        def capture_tool_query(query=None):
+            tool_queries.append(query)
+            return original_openai_tools(query)
+
+        bridge.openai_tools = capture_tool_query
         gateway = _FakeRecordingGateway([
             _result(tool_calls=[_tool_call("mcp_github_list_prs", {})]),
             _result(tool_calls=[_tool_call("submit_answer", {"answer": "PR #12 is open [1]"})]),
@@ -188,10 +483,13 @@ class TestAgentMcpIntegration(unittest.TestCase):
             config=config, gateway=gateway, retrieval=retrieval, history=SimpleNamespace(),
         ).run_turn(
             conversation=SimpleNamespace(organization_id="o", workspace_id=None, user_id="u"),
-            recent_turns=[], older_summary="", standalone="any open PRs?",
+            recent_turns=[{"role": "user", "content": "in the GitHub repo"}],
+            older_summary="", standalone="any open PRs?",
             budget=PromptBudget.resolve(config), document_ids=None,
             query="any open PRs?", mcp_bridge=bridge,
         )
+        self.assertIn("in the GitHub repo", tool_queries[0])
+        self.assertIn("any open PRs?", tool_queries[0])
         self.assertIn("PR #12", result.answer)
         # MCP attribution footer is appended for MCP-grounded answers
         self.assertIn("generated using MCP data from github", result.answer)
@@ -215,7 +513,7 @@ class TestAgentMcpIntegration(unittest.TestCase):
             server_names = ["github"]
             entries = [{"openai_name": "mcp_github_x", "server": "github", "tool": "x"}]
 
-            def openai_tools(self):
+            def openai_tools(self, query=None):
                 return [{"type": "function", "function": {
                     "name": "mcp_github_x", "description": "x",
                     "parameters": {"type": "object", "properties": {}}}}]

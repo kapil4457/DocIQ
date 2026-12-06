@@ -807,6 +807,7 @@ class RagOrchestrator:
                     tool_timeout=config.mcp_tool_timeout,
                     max_tools=config.mcp_max_tools,
                     policy=config.mcp_tool_policy,
+                    cache_key=str(conversation.user_id),
                 )
 
         try:
