@@ -529,7 +529,7 @@ the database. Each service loads its own `.env` (copy the `.env.example`):
 | Embeddings | `services/ai/config.py`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `VECTOR_DIMENSION` | — |
 | Routing | `RAG_MODE` (agentic/pipeline), `RAG_ROUTER` | — | recorded in `run_meta` |
 | Storage | `R2_*` (or `R2_ENDPOINT_URL` for any S3-compatible store) | shares the same store | — |
-| MCP | `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |
+| MCP | `RAG_MCP_TOOL_POLICY`, `RAG_MCP_READ_ONLY_TOOLS`, `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |
 | Noise floor | `RAG_MIN_CHUNK_CHARS` | `MIN_CHUNK_CHARS` (keep in sync) | — |
 | Rate limiting | `RATE_LIMIT_*` (slowapi; `RATE_LIMIT_STORAGE_URI=redis://...` for multi-instance) | — | — |
 | Guardrails | `RAG_GUARDRAILS_*` (input injection, output PII mask/flag) | — | — |

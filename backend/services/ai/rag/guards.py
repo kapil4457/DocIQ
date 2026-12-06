@@ -45,6 +45,9 @@ _SMALL_TALK_QUESTION_RE = re.compile(
 _CAPABILITY_RE = re.compile(
     r"^(?:(?:why|how come|ok(?:ay)?|so|well|hmm+|umm*|hey|hi|hello|excuse me|sorry)\b[\s?.,!]+)?"
     r"(?:what can you (?:do|help(?: me)?(?: with)?)"
+    r"|what (?:about )?(?:the )?tools? (?:do you have access to|you have access to|can you access|you can use|are available to you)"
+    r"|which (?:tools?|integrations?) (?:can you access|can you use|are available to you)"
+    r"|what (?:about )?(?:the )?integrations? (?:do you have access to|you have access to|can you access|you can use|are available to you)"
     r"|how can you help(?: me)?(?: with(?: anything)?)?"
     r"|what do you do"
     r"|what are you (?:for|able to do|capable of)"

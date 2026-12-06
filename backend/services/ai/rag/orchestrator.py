@@ -107,16 +107,20 @@ class RagOrchestrator:
             self.answer.gateway = self._gateway
         return self._gateway
 
-    def _route(self, query, recent_turns, history_snippet, followup_note):
+    def _route(
+        self, query, recent_turns, history_snippet, followup_note,
+        available_mcp_tools=None,
+    ):
         """One routing decision for pipeline mode.
 
         RAG_ROUTER=unified (default): a single structured LLM call produces
         the standalone question AND the intent/compound decision — one
         round-trip instead of two. RAG_ROUTER=legacy: the original
-        rewrite_standalone_question + intent classifier two-step, unchanged.
-        Both fail open to document_qa; the guards re-vet chit_chat decisions
-        downstream."""
-        if self.config.rag_router == "unified":
+        rewrite_standalone_question + intent classifier two-step when no MCP
+        catalogue is available. If MCP tools are available, the unified
+        source-aware call replaces that legacy two-step route rather than
+        adding a model call."""
+        if self.config.rag_router == "unified" or available_mcp_tools:
             if self._router is None:
                 from services.ai.rag.router import RouterService
                 self._router = RouterService(self._gateway, self.config)
@@ -125,6 +129,7 @@ class RagOrchestrator:
                 recent_turns,
                 followup_note=followup_note,
                 timeout=self.config.intent_timeout,
+                available_mcp_tools=available_mcp_tools,
             )
 
         standalone = self.history.rewrite_standalone_question(
@@ -281,19 +286,32 @@ class RagOrchestrator:
                     "confidence": 1.0,
                     "classifier": "rule:capability",
                 }
-                history_context = self.history.build_history_context(
-                    db, conversation, recent_turns, budget,
-                    gateway_timeout=config.generation_timeout,
+                answer = (
+                    "I can search your workspace documents and cite results, "
+                    "list documents, query authorized workspace records, and "
+                    "compare document versions. If approved MCP integrations "
+                    "are enabled, I can also use their available tools. I "
+                    "cannot use tools outside DocIQ's configured integrations."
                 )
-                return self._answer_chit_chat(
-                    db,
-                    conversation=conversation,
-                    query=query,
-                    history_context=history_context,
-                    retrieval_metadata=retrieval_metadata,
-                    started=started,
-                    on_token=on_token,
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=answer,
+                    citations={"sources": []},
+                    intent=INTENT_CHIT_CHAT,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=None,
+                    provider=gateway_provider,
+                    status="complete",
+                    metadata_json={
+                        "small_talk": True,
+                        **retrieval_metadata,
+                    },
                 )
+                db.add(assistant)
+                db.commit()
+                return assistant
 
             # 4. History presentation: verbatim recent turns + older-turn
             # summary (cached). Shared by both modes.
@@ -341,8 +359,9 @@ class RagOrchestrator:
                     on_event=on_event,
                 )
 
-            # 6. Pipeline mode: one routing decision (RAG_ROUTER=unified)
-            # or the legacy two-step rewrite + classifier (RAG_ROUTER=legacy).
+            # 6. Pipeline mode: source-aware unified routing keeps document
+            # questions on the fast path and escalates MCP/hybrid/uncertain
+            # questions to the existing agentic tool loop.
             history_snippet = "\n".join(
                 f"{'User' if t['role'] == 'user' else 'Assistant'}: {t['content'][:500]}"
                 for t in recent_turns[-4:]
@@ -350,7 +369,37 @@ class RagOrchestrator:
             followup_note = (
                 _FOLLOWUP_REWRITE_NOTE if pending_needs_info else None
             )
-            decision = self._route(query, recent_turns, history_snippet, followup_note)
+            available_mcp_tools = []
+            from database.models.user import User
+            from services.mcp_service import get_active_mcp_config
+
+            owner = db.get(User, conversation.user_id)
+            mcp_config = get_active_mcp_config(owner) if owner is not None else None
+            if mcp_config is not None:
+                from services.mcp_gateway import build_mcp_bridge
+
+                mcp_bridge = build_mcp_bridge(
+                    mcp_config,
+                    connect_timeout=config.mcp_connect_timeout,
+                    tool_timeout=config.mcp_tool_timeout,
+                    max_tools=config.mcp_max_tools,
+                    policy=config.mcp_tool_policy,
+                    cache_key=str(conversation.user_id),
+                    read_only_tool_allowlist=config.mcp_read_only_tool_allowlist,
+                )
+                try:
+                    if mcp_bridge.healthy:
+                        available_mcp_tools = mcp_bridge.routing_catalog()
+                finally:
+                    mcp_bridge.close()
+
+            decision = self._route(
+                query,
+                recent_turns,
+                history_snippet,
+                followup_note,
+                available_mcp_tools=available_mcp_tools or None,
+            )
             standalone = decision.standalone_question
             intent_label = decision.intent
             retrieval_metadata["intent"] = {
@@ -360,7 +409,29 @@ class RagOrchestrator:
                 "raw_query": query,
                 "standalone_question": standalone,
                 "is_compound": decision.is_compound,
+                "source": decision.source,
             }
+
+            if (
+                available_mcp_tools
+                and decision.source in {"mcp", "hybrid", "uncertain"}
+            ):
+                retrieval_metadata["intent"]["execution_path"] = "agentic_mcp"
+                return self._answer_agentic(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    standalone=standalone,
+                    history_context=history_context,
+                    retrieval_metadata=retrieval_metadata,
+                    budget=budget,
+                    started=started,
+                    document_ids=document_ids,
+                    followup_hint=pending_needs_info,
+                    cache_embedding=cache_embedding,
+                    on_event=on_event,
+                    on_token=on_token,
+                )
 
             # 6a. Compound gate (pipeline only): decompose into fixed-intent
             # sub-queries, execute each once (depth-1 fan-out — sub-queries
@@ -808,6 +879,7 @@ class RagOrchestrator:
                     max_tools=config.mcp_max_tools,
                     policy=config.mcp_tool_policy,
                     cache_key=str(conversation.user_id),
+                    read_only_tool_allowlist=config.mcp_read_only_tool_allowlist,
                 )
 
         try:
@@ -914,7 +986,13 @@ class RagOrchestrator:
                 **({"mcp_tools": sorted({step["metadata"].get("tool", "") for step in result.steps if step.get("metadata", {}).get("tool", "").startswith("mcp_")})}
                    if any(step.get("metadata", {}).get("tool", "").startswith("mcp_") for step in result.steps) else {}),
                 "agentic": {
-                    "iterations": len(result.steps),
+                    "iterations": result.model_iterations,
+                    "tool_calls": sum(
+                        step.get("category") == MessageCategory.TOOL_CALL
+                        for step in result.steps
+                    ),
+                    "iteration_limit": max(1, config.agent_max_tool_iterations),
+                    "iteration_limit_reached": result.iteration_limit_reached,
                     **retrieval_metadata,
                 },
             },

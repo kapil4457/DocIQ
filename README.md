@@ -535,7 +535,7 @@ the database. Each service loads its own `.env` (copy the `.env.example`):
 | Embeddings | `backend/services/ai/config.py`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `VECTOR_DIMENSION` | — |
 | Routing | `RAG_MODE` (agentic/pipeline), `RAG_ROUTER` | — | recorded in `run_meta` |
 | Storage | `R2_*` (or `R2_ENDPOINT_URL` for any S3-compatible store) | shares the same store | — |
-| MCP | `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |
+| MCP | `RAG_MCP_TOOL_POLICY`, `RAG_MCP_READ_ONLY_TOOLS`, `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |
 | Noise floor | `RAG_MIN_CHUNK_CHARS` | `MIN_CHUNK_CHARS` (keep in sync) | — |
 | Rate limiting | `RATE_LIMIT_*` (slowapi; `RATE_LIMIT_STORAGE_URI=redis://...` for multi-instance) | — | — |
 | Guardrails | `RAG_GUARDRAILS_*` (input injection, output PII mask/flag) | — | — |
@@ -583,6 +583,14 @@ Sample MCP config (as stored per user) — five real servers:
 
 - Transport: `http` (or `sse`); `stdio` servers are rejected.
 - Optional per-server `headers` carry auth (encrypted at rest).
+- `RAG_MCP_TOOL_POLICY=read_only` is fail-closed: tools are exposed only when
+  their exact endpoint and tool name are listed in
+  `RAG_MCP_READ_ONLY_TOOLS` (comma-separated
+  `https://server.example/path::tool_name` entries) and the server also marks
+  them `readOnlyHint=true`. That annotation alone is not permission.
+- `RAG_MCP_TOOL_POLICY=all` is an explicit operator opt-in that exposes every
+  tool, including side-effecting tools. Use it only when those actions are
+  intentionally authorized for all users of the service.
 - Local dev/eval: `MCP_ALLOW_LOOPBACK=true` permits plaintext `http://127.0.0.1:<port>/mcp`
   (e.g. the evaluation mock MCP server on port 8971).
 

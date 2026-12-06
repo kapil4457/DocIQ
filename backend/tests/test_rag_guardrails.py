@@ -532,6 +532,9 @@ class TestCapabilityGate(unittest.TestCase):
             "what's your purpose",
             "what capabilities do you have",
             "what do you offer",
+            "what about tool you have access to?",
+            "what tools do you have access to?",
+            "which integrations can you use?",
         ):
             self.assertTrue(_CAPABILITY_RE.match(q.strip()), q)
 
@@ -546,6 +549,50 @@ class TestCapabilityGate(unittest.TestCase):
             "what does the supplier agreement say about notice periods?",
         ):
             self.assertFalse(_CAPABILITY_RE.match(q.strip()), q)
+
+    def test_tool_capability_answer_skips_retrieval_and_model_generation(self):
+        from services.ai.rag.orchestrator import RagOrchestrator
+
+        class FakeDb:
+            def __init__(self):
+                self.messages = []
+
+            def add(self, message):
+                self.messages.append(message)
+
+            def commit(self):
+                pass
+
+        class FakeGateway:
+            provider_name = "unused"
+
+            def complete(self, **kwargs):
+                raise AssertionError("capability response should not call the model")
+
+        config = AIConfig()
+        orchestrator = RagOrchestrator(config, db_session_factory=None)
+        orchestrator._gateway_lazy = lambda: FakeGateway()
+        orchestrator.history.fetch_turns = lambda *args, **kwargs: []
+        orchestrator.history.build_history_context = lambda *args, **kwargs: (
+            self.fail("capability response should not build model history")
+        )
+        db = FakeDb()
+
+        answer = orchestrator.answer_query(
+            db,
+            conversation=SimpleNamespace(
+                id="conversation",
+                organization_id="org",
+                workspace_id=None,
+                user_id="user",
+            ),
+            query="what about tool you have access to?",
+        )
+
+        self.assertIn("MCP integrations", answer.content)
+        self.assertIn("compare document versions", answer.content)
+        self.assertEqual(answer.intent, "small_talk")
+        self.assertEqual(len(db.messages), 2)
 
     def test_typo_greetings_are_not_substantive(self):
         from services.ai.rag.guards import contains_substantive_question, is_greetingish_short
@@ -605,6 +652,27 @@ class TestUnifiedRouter(unittest.TestCase):
         self.assertTrue(decision.is_compound)
         self.assertEqual(decision.router, "unified")
 
+    def test_routes_external_state_to_mcp_with_available_tool_context(self):
+        router = self._router(
+            '{"standalone_question": "What is the current status of PR 142?",'
+            '"intent": "document_qa", "is_compound": false, "confidence": 0.9,'
+            '"source": "mcp"}'
+        )
+        tools = [{
+            "server": "github",
+            "name": "get_pull_request",
+            "description": "Get current pull request state and review status",
+        }]
+
+        decision = router.route(
+            "What is the current status of PR 142?",
+            [],
+            available_mcp_tools=tools,
+        )
+
+        self.assertEqual(decision.source, "mcp")
+        self.assertIn("github/get_pull_request", router.gateway.calls[0]["messages"][0]["content"])
+
     def test_unknown_intent_fails_open_to_document_qa(self):
         decision = self._router(
             '{"standalone_question": "x", "intent": "weird", "is_compound": false}'
@@ -624,6 +692,18 @@ class TestUnifiedRouter(unittest.TestCase):
         self.assertEqual(decision.intent, "document_qa")
         self.assertEqual(decision.router, "unified_fallback")
 
+    def test_provider_error_with_mcp_tools_escalates_source_to_uncertain(self):
+        decision = self._router("", raises=RuntimeError("boom")).route(
+            "current PR status?",
+            [],
+            available_mcp_tools=[{
+                "server": "github",
+                "name": "get_pull_request",
+                "description": "Current pull request state",
+            }],
+        )
+        self.assertEqual(decision.source, "uncertain")
+
     def test_cancellation_is_not_swallowed_by_fail_open(self):
         cancelled = GatewayCancelled("client disconnected")
         with self.assertRaises(GatewayCancelled) as raised:
@@ -635,6 +715,133 @@ class TestUnifiedRouter(unittest.TestCase):
             '{"standalone_question": "x", "intent": "document_qa", "confidence": 5}'
         ).route("x", [])
         self.assertEqual(decision.confidence, 1.0)
+
+
+class TestPipelineMcpRouting(unittest.TestCase):
+    def test_legacy_router_uses_source_aware_call_when_mcp_tools_exist(self):
+        from services.ai.rag.orchestrator import RagOrchestrator
+
+        class GW:
+            def __init__(self):
+                self.calls = []
+
+            def complete(self, **kwargs):
+                self.calls.append(kwargs)
+                return GenerationResult(
+                    text=(
+                        '{"standalone_question": "Current PR status?", '
+                        '"intent": "document_qa", "is_compound": false, '
+                        '"confidence": 0.9, "source": "mcp"}'
+                    ),
+                    model="m",
+                    provider="p",
+                )
+
+        config = SimpleNamespace(rag_router="legacy", intent_timeout=8.0)
+        orchestrator = RagOrchestrator(config, db_session_factory=None)
+        gateway = GW()
+        orchestrator._gateway = gateway
+
+        decision = orchestrator._route(
+            "Current PR status?",
+            [],
+            "",
+            None,
+            available_mcp_tools=[{
+                "server": "github",
+                "name": "get_pull_request",
+                "description": "Get current pull request state",
+            }],
+        )
+
+        self.assertEqual(decision.source, "mcp")
+        self.assertEqual(len(gateway.calls), 1)
+
+    def test_pipeline_mcp_decision_dispatches_to_agentic_loop(self):
+        from services.ai.rag.orchestrator import RagOrchestrator
+        from services.ai.rag.router import RoutingDecision
+
+        config = AIConfig(rag_mode="pipeline", rag_router="unified")
+        orchestrator = RagOrchestrator(config, db_session_factory=None)
+        gateway = SimpleNamespace(provider_name="test")
+        orchestrator._gateway_lazy = lambda: gateway
+        orchestrator.history.fetch_turns = lambda *args, **kwargs: []
+        orchestrator.history.build_history_context = lambda *args, **kwargs: SimpleNamespace(
+            recent_turns=[],
+            older_summary="",
+        )
+        orchestrator._pending_needs_info = lambda *args, **kwargs: None
+        orchestrator._cache_probe = lambda *args, **kwargs: (None, None)
+        decision = RoutingDecision(
+            standalone_question="What is the current status of PR 142?",
+            intent="document_qa",
+            is_compound=False,
+            confidence=0.9,
+            router="unified",
+            source="mcp",
+        )
+        routed = {}
+
+        def route(*args, **kwargs):
+            routed.update(kwargs)
+            return decision
+
+        answer = SimpleNamespace(content="mcp answer")
+
+        def answer_agentic(*args, **kwargs):
+            routed["agentic_query"] = kwargs["query"]
+            return answer
+
+        orchestrator._route = route
+        orchestrator._answer_agentic = answer_agentic
+
+        class FakeBridge:
+            healthy = True
+
+            def routing_catalog(self):
+                return [{
+                    "server": "github",
+                    "name": "get_pull_request",
+                    "description": "Get current pull request state",
+                }]
+
+            def close(self):
+                pass
+
+        class FakeDb:
+            def add(self, _message):
+                pass
+
+            def commit(self):
+                pass
+
+            def get(self, *_args):
+                return SimpleNamespace(id="user")
+
+        with patch(
+            "services.mcp_service.get_active_mcp_config",
+            return_value=object(),
+        ), patch(
+            "services.mcp_gateway.build_mcp_bridge",
+            return_value=FakeBridge(),
+        ):
+            result = orchestrator.answer_query(
+                FakeDb(),
+                conversation=SimpleNamespace(
+                    id="conversation",
+                    organization_id="org",
+                    workspace_id=None,
+                    user_id="user",
+                ),
+                query="What is the current status of PR 142?",
+            )
+
+        self.assertIs(result, answer)
+        self.assertEqual(routed["available_mcp_tools"][0]["server"], "github")
+        self.assertEqual(
+            routed["agentic_query"],
+            "What is the current status of PR 142?",
+        )
 
 
 # --- 8. Agentic conversational routing ------------------------------------------
@@ -713,6 +920,33 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         self.assertEqual(len(retrieval.calls), 1)  # forced search happened
         self.assertEqual(result.intent, "document_qa")
         self.assertNotIn("retirement plan", result.answer)
+
+    def test_submit_answer_without_evidence_is_rejected(self):
+        generic_response = (
+            "Understood — that's how I'll handle every question you send. "
+            "I'm ready when you are."
+        )
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "answer": generic_response,
+            })]),
+            _result(tool_calls=[_tool_call("search_documents", {
+                "query": "what about tools?",
+            })]),
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "answer": NOT_FOUND_ANSWER,
+            })]),
+        ])
+        retrieval = StubRetrieval()
+
+        result = _run(
+            _agent(gateway, retrieval),
+            standalone="what about tools ?",
+        )
+
+        self.assertEqual(len(retrieval.calls), 1)
+        self.assertEqual(result.answer, NOT_FOUND_ANSWER)
+        self.assertNotIn("Understood", result.answer)
 
     def test_plain_text_answer_with_sources_must_use_submit(self):
         # GROUNDING INVARIANT: a plain-text answer cannot be verified against

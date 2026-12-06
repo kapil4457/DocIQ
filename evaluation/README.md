@@ -74,6 +74,8 @@ report.html).
   ```bash
   .venv/Scripts/python -m runner.main mcp-setup
   # backend must run with MCP_ALLOW_LOOPBACK=true (documented dev exemption)
+  # and an operator-owned read-only allowlist, then be restarted:
+  # RAG_MCP_READ_ONLY_TOOLS=http://127.0.0.1:8971/mcp::mock_echo,http://127.0.0.1:8971/mcp::mock_lookup
   export EVAL_ENABLE_MCP_CASES=1
   ```
 - Judge-based metrics (ragas/G-Eval) need `EVAL_JUDGE_API_KEY`; without it

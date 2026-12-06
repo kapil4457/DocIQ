@@ -16,20 +16,25 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from services.mcp_client import McpError, McpServerClient, McpToolError
-from services.mcp_service import McpConfig, McpServerSpec, get_active_mcp_config
+from services.mcp_service import McpConfig, McpServerSpec
 
 logger = logging.getLogger("app.services.mcp_gateway")
 
 _OPENAI_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
 _MAX_OPENAI_NAME = 64
 _TOOL_CATALOG_TTL_SECONDS = 300.0
+_TOOL_DISCOVERY_FAILURE_COOLDOWN_SECONDS = 30.0
 _TOOL_CATALOG_CACHE_LIMIT = 512
 _MAX_RELEVANT_TOOLS = 12
 _MCP_DISCOVERY_WORKERS = 4
 _TOOL_CATALOG_CACHE: OrderedDict[
     tuple[str, str], tuple[float, list[dict[str, Any]]]
+] = OrderedDict()
+_TOOL_DISCOVERY_FAILURES: OrderedDict[
+    tuple[str, str], tuple[float, str]
 ] = OrderedDict()
 _TOOL_CATALOG_LOCK = threading.RLock()
 _QUERY_STOPWORDS = {
@@ -63,21 +68,25 @@ def _query_tokens(query: str) -> set[str]:
 
 
 def _catalog_key(
-    cache_key: str, config: McpConfig, policy: str, max_tools: int,
+    cache_key: str,
+    spec: McpServerSpec,
+    policy: str,
+    max_tools: int,
+    read_only_tool_allowlist: frozenset[str],
 ) -> tuple[str, str]:
-    servers = []
-    for spec in sorted(config.servers, key=lambda item: item.name.casefold()):
-        headers = hashlib.sha256(
-            json.dumps(sorted(spec.headers.items()), separators=(",", ":")).encode()
-        ).hexdigest()
-        servers.append({
-            "name": spec.name,
+    headers_hash = hashlib.sha256(
+        json.dumps(sorted(spec.headers.items()), separators=(",", ":")).encode()
+    ).hexdigest()
+    payload = json.dumps(
+        {
+            "server": spec.name,
             "url": spec.url,
             "transport": spec.transport,
-            "headers_hash": headers,
-        })
-    payload = json.dumps(
-        {"servers": servers, "policy": policy, "max_tools": max_tools},
+            "headers_hash": headers_hash,
+            "policy": policy,
+            "max_tools": max_tools,
+            "read_only_tool_allowlist": sorted(read_only_tool_allowlist),
+        },
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
@@ -114,9 +123,37 @@ def _store_catalog(key: tuple[str, str], entries: list[dict[str, Any]]) -> None:
             _TOOL_CATALOG_CACHE.popitem(last=False)
 
 
+def _cached_discovery_failure(key: tuple[str, str]) -> str | None:
+    now = time.monotonic()
+    with _TOOL_CATALOG_LOCK:
+        for failed_key in [
+            failed_key
+            for failed_key, (expiry, _) in _TOOL_DISCOVERY_FAILURES.items()
+            if expiry <= now
+        ]:
+            del _TOOL_DISCOVERY_FAILURES[failed_key]
+        cached = _TOOL_DISCOVERY_FAILURES.get(key)
+        if cached is None:
+            return None
+        _TOOL_DISCOVERY_FAILURES.move_to_end(key)
+        return cached[1]
+
+
+def _store_discovery_failure(key: tuple[str, str], error: str) -> None:
+    with _TOOL_CATALOG_LOCK:
+        _TOOL_DISCOVERY_FAILURES[key] = (
+            time.monotonic() + _TOOL_DISCOVERY_FAILURE_COOLDOWN_SECONDS,
+            error[:160],
+        )
+        _TOOL_DISCOVERY_FAILURES.move_to_end(key)
+        while len(_TOOL_DISCOVERY_FAILURES) > _TOOL_CATALOG_CACHE_LIMIT:
+            _TOOL_DISCOVERY_FAILURES.popitem(last=False)
+
+
 def _clear_tool_catalog_cache() -> None:
     with _TOOL_CATALOG_LOCK:
         _TOOL_CATALOG_CACHE.clear()
+        _TOOL_DISCOVERY_FAILURES.clear()
 
 
 class McpToolBridge:
@@ -172,6 +209,17 @@ class McpToolBridge:
     def server_names(self) -> list[str]:
         return sorted({e["server"] for e in self.entries})
 
+    def routing_catalog(self) -> list[dict[str, str]]:
+        """Compact tool descriptions for source-aware pipeline routing."""
+        return [
+            {
+                "server": entry["server"],
+                "name": entry["tool"],
+                "description": entry["description"][:160],
+            }
+            for entry in self.entries
+        ]
+
     def openai_tools(self, query: str | None = None) -> list[dict]:
         """OpenAI function-calling schemas for every discovered MCP tool on
         healthy servers. When the catalogue is large, a strong lexical match
@@ -185,30 +233,41 @@ class McpToolBridge:
         ]
         if query and len(entries) > _MAX_RELEVANT_TOOLS:
             query_terms = _query_tokens(query)
+            if len(query_terms) < 2:
+                query_terms = set()
             ranked: list[tuple[int, str, dict[str, Any]]] = []
-            for entry in entries:
-                name_terms = _tokens(
-                    f"{entry['server']} {entry['tool']} {entry['openai_name']}"
-                )
-                description_terms = _tokens(entry["description"])
-                properties = entry["input_schema"].get("properties") or {}
-                schema_terms = _tokens(" ".join(str(key) for key in properties))
-                name_hits = query_terms & name_terms
-                description_hits = query_terms & description_terms
-                score = (
-                    4 * len(name_hits)
-                    + 2 * len(description_hits)
-                    + len(query_terms & schema_terms)
-                )
-                ranked.append((score, entry["openai_name"], entry))
+            if query_terms:
+                for entry in entries:
+                    name_terms = _tokens(
+                        f"{entry['tool']} {entry['openai_name']}"
+                    )
+                    description_terms = _tokens(entry["description"])
+                    properties = entry["input_schema"].get("properties") or {}
+                    schema_terms = _tokens(" ".join(str(key) for key in properties))
+                    name_hits = query_terms & name_terms
+                    description_hits = query_terms & description_terms
+                    score = (
+                        4 * len(name_hits)
+                        + 2 * len(description_hits)
+                        + len(query_terms & schema_terms)
+                    )
+                    ranked.append((score, entry["openai_name"], entry))
 
-            ranked.sort(key=lambda item: (-item[0], item[1]))
+                ranked.sort(key=lambda item: (-item[0], item[1]))
             strong_matches = [
-                entry for score, _, entry in ranked
-                if score >= 4
+                (score, entry) for score, _, entry in ranked if score >= 4
             ]
-            if strong_matches and len(strong_matches) <= _MAX_RELEVANT_TOOLS:
-                entries = strong_matches
+            selected = strong_matches[:_MAX_RELEVANT_TOOLS]
+            boundary_is_clear = (
+                len(strong_matches) <= _MAX_RELEVANT_TOOLS
+                or (
+                    len(ranked) > _MAX_RELEVANT_TOOLS
+                    and ranked[_MAX_RELEVANT_TOOLS - 1][0]
+                    > ranked[_MAX_RELEVANT_TOOLS][0]
+                )
+            )
+            if selected and boundary_is_clear:
+                entries = [entry for _, entry in selected]
                 logger.debug(
                     "Filtered MCP tool schemas from %d to %d for a strong query match",
                     len(ranked), len(entries),
@@ -345,6 +404,36 @@ def _tool_definition(tool: dict[str, Any], server_name: str) -> tuple[str, dict[
     return description.strip()[:500], deepcopy(schema)
 
 
+def _read_only_allowlist_id(spec: McpServerSpec, tool_name: str) -> str:
+    parsed = urlsplit(spec.url)
+    endpoint = urlunsplit((
+        parsed.scheme.casefold(),
+        parsed.netloc.casefold(),
+        parsed.path.rstrip("/") or "/",
+        parsed.query,
+        "",
+    ))
+    return f"{endpoint}::{tool_name}"
+
+
+def _normalize_read_only_allowlist_id(value: str) -> str:
+    endpoint, separator, tool_name = value.strip().rpartition("::")
+    if not separator or not endpoint or not tool_name:
+        return ""
+    try:
+        parsed = urlsplit(endpoint)
+    except ValueError:
+        return ""
+    normalized_endpoint = urlunsplit((
+        parsed.scheme.casefold(),
+        parsed.netloc.casefold(),
+        parsed.path.rstrip("/") or "/",
+        parsed.query,
+        "",
+    ))
+    return f"{normalized_endpoint}::{tool_name}"
+
+
 def build_mcp_bridge(
     config: McpConfig | None,
     *,
@@ -353,46 +442,69 @@ def build_mcp_bridge(
     max_tools: int = 64,
     policy: str = "read_only",
     cache_key: str | None = None,
+    read_only_tool_allowlist: frozenset[str] | set[str] = frozenset(),
 ) -> McpToolBridge:
-    """Load a cached per-user tool catalogue or discover it on a cache miss.
-    Cached catalogues contain schemas only; MCP clients are connected lazily
-    when a cached tool is actually called. Discovery failures are not cached.
+    """Load cached per-server tool catalogues and discover uncached servers.
 
-    Tool policy: under "read_only", only tools the server annotated with
-    annotations.readOnlyHint=true are exposed — the agent cannot trigger
-    external writes or deletes. "all" exposes every discovered tool."""
+    Under ``read_only``, a tool must be explicitly allowlisted by the
+    application using ``<server-url>::<tool-name>`` and marked read-only by
+    the server. Server annotations alone never grant permission. ``all`` is
+    an explicit operator opt-in that exposes every discovered tool.
+    """
+    if policy not in {"read_only", "all"}:
+        raise ValueError(f"Unsupported MCP tool policy {policy!r}")
     if not config or not config.servers:
         return McpToolBridge(entries=[], clients=[], failures=[], tool_timeout=tool_timeout)
 
-    server_specs = {spec.name: spec for spec in config.servers}
-    key = _catalog_key(cache_key, config, policy, max_tools) if cache_key else None
-    if key is not None:
-        cached = _cached_catalog(key)
-        if cached is not None:
-            logger.debug(
-                "MCP tool catalogue cache hit for user %s",
-                hashlib.sha256(cache_key.encode()).hexdigest()[:10],
-            )
-            return McpToolBridge(
-                entries=cached,
-                clients=[],
-                failures=[],
-                tool_timeout=tool_timeout,
-                server_specs=server_specs,
-                connect_timeout=connect_timeout,
-                policy=policy,
-            )
-
-    if key is not None:
-        logger.debug(
-            "MCP tool catalogue cache miss for user %s",
-            hashlib.sha256(cache_key.encode()).hexdigest()[:10],
+    normalized_allowlist = frozenset(
+        normalized
+        for normalized in (
+            _normalize_read_only_allowlist_id(value)
+            for value in read_only_tool_allowlist
+        )
+        if normalized
+    )
+    if policy == "read_only" and not normalized_allowlist:
+        logger.info("MCP read_only policy has no application allowlist; exposing no tools")
+        return McpToolBridge(
+            entries=[],
+            clients=[],
+            failures=[],
+            tool_timeout=tool_timeout,
         )
 
+    server_specs = {spec.name: spec for spec in config.servers}
     entries: list[dict[str, Any]] = []
     clients: list[McpServerClient] = []
     failures: list[str] = []
-    write_tools_skipped = 0
+    discovery_targets: list[tuple[McpServerSpec, tuple[str, str] | None]] = []
+    ordered_specs = sorted(config.servers, key=lambda item: item.name.casefold())
+
+    for spec in ordered_specs:
+        key = (
+            _catalog_key(
+                cache_key,
+                spec,
+                policy,
+                max_tools,
+                normalized_allowlist,
+            )
+            if cache_key
+            else None
+        )
+        cached = _cached_catalog(key) if key is not None else None
+        if cached is not None:
+            entries.extend(cached[:max(0, max_tools - len(entries))])
+            logger.debug("MCP tool catalogue cache hit for server %r", spec.name)
+            if len(entries) >= max_tools:
+                break
+            continue
+        cached_failure = _cached_discovery_failure(key) if key is not None else None
+        if cached_failure is not None:
+            failures.append(f"{spec.name}: discovery cooldown ({cached_failure})")
+            continue
+        discovery_targets.append((spec, key))
+
     opened_clients: list[McpServerClient] = []
     opened_clients_lock = threading.Lock()
 
@@ -421,20 +533,23 @@ def build_mcp_bridge(
             if not keep_open:
                 client.close()
 
-    ordered_specs = sorted(config.servers, key=lambda item: item.name.casefold())
-    worker_count = min(_MCP_DISCOVERY_WORKERS, len(ordered_specs))
+    worker_count = max(1, min(_MCP_DISCOVERY_WORKERS, len(discovery_targets)))
     stop_discovery = False
-    for offset in range(0, len(ordered_specs), worker_count):
-        batch = ordered_specs[offset:offset + worker_count]
+    for offset in range(0, len(discovery_targets), worker_count):
+        batch = discovery_targets[offset:offset + worker_count]
         try:
             with ThreadPoolExecutor(max_workers=len(batch)) as executor:
-                results = list(executor.map(discover_server, batch))
+                results = list(executor.map(
+                    lambda target: discover_server(target[0]), batch
+                ))
         except BaseException:
             for opened_client in opened_clients:
                 opened_client.close()
             raise
 
-        for result_index, (spec, (client, tools, error)) in enumerate(zip(batch, results)):
+        for result_index, ((spec, key), (client, tools, error)) in enumerate(
+            zip(batch, results)
+        ):
             if len(entries) >= max_tools:
                 if client is not None:
                     client.close()
@@ -447,30 +562,56 @@ def build_mcp_bridge(
             if error is not None:
                 logger.warning("MCP server %r (%s) unavailable: %s", spec.name, spec.url, error)
                 failures.append(f"{spec.name}: {str(error)[:160]}")
+                if key is not None:
+                    _store_discovery_failure(key, str(error))
                 continue
             if client is None:
                 continue
 
-            clients.append(client)
+            server_entries: list[dict[str, Any]] = []
+            skipped_tools = 0
             for tool in sorted(tools, key=lambda item: str(item["name"]).casefold()):
-                if len(entries) >= max_tools:
-                    logger.warning("MCP tool cap %d reached; ignoring remaining tools", max_tools)
-                    break
                 if policy == "read_only":
                     annotations = tool.get("annotations") or {}
-                    if not annotations.get("readOnlyHint"):
-                        write_tools_skipped += 1
+                    allowlist_id = _read_only_allowlist_id(spec, str(tool["name"]))
+                    if (
+                        allowlist_id not in normalized_allowlist
+                        or not annotations.get("readOnlyHint")
+                    ):
+                        skipped_tools += 1
                         continue
                 description, schema = _tool_definition(tool, spec.name)
-                entries.append({
+                server_entries.append({
                     "openai_name": _openai_tool_name(spec.name, tool["name"]),
                     "server": spec.name,
                     "tool": tool["name"],
                     "description": description.strip()[:500],
                     "input_schema": schema,
-                    "client": client,
                 })
+            if skipped_tools:
+                logger.info(
+                    "MCP tool policy %r: %d tool(s) from %r excluded by the "
+                    "application allowlist or read-only metadata",
+                    policy, skipped_tools, spec.name,
+                )
+
+            if key is not None:
+                _store_catalog(key, server_entries[:max_tools])
+                with _TOOL_CATALOG_LOCK:
+                    _TOOL_DISCOVERY_FAILURES.pop(key, None)
+
+            remaining = max(0, max_tools - len(entries))
+            selected_entries = server_entries[:remaining]
+            if selected_entries:
+                clients.append(client)
+                for entry in selected_entries:
+                    entry["client"] = client
+                entries.extend(selected_entries)
+            else:
+                client.close()
+
             if len(entries) >= max_tools:
+                logger.warning("MCP tool cap %d reached; ignoring remaining tools", max_tools)
                 for remaining_client, _, _ in results[result_index + 1:]:
                     if remaining_client is not None:
                         remaining_client.close()
@@ -479,19 +620,12 @@ def build_mcp_bridge(
         if stop_discovery:
             break
 
-    if write_tools_skipped:
-        logger.info(
-            "MCP tool policy %r: %d non-read-only tool(s) not exposed",
-            policy, write_tools_skipped,
-        )
     if entries:
         logger.info(
             "MCP surface ready: %d tool(s) from servers %s (failures: %s)",
             len(entries), ", ".join(sorted({e["server"] for e in entries})),
             "; ".join(failures) if failures else "none",
         )
-    if key is not None and not failures:
-        _store_catalog(key, entries)
 
     return McpToolBridge(
         entries=entries,
@@ -501,5 +635,4 @@ def build_mcp_bridge(
         server_specs=server_specs,
         connect_timeout=connect_timeout,
         policy=policy,
-        discovered_tools={entry["openai_name"] for entry in entries},
     )

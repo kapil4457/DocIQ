@@ -650,6 +650,8 @@ class AgentTurnResult:
         model: str,
         provider: str,
         steps: list[dict],
+        model_iterations: int,
+        iteration_limit_reached: bool,
         turn_sources: list[dict] | None = None,
         intent: str = INTENT_DOCUMENT_QA,
         progress_events: list[dict] | None = None,
@@ -663,6 +665,8 @@ class AgentTurnResult:
         self.model = model
         self.provider = provider
         self.steps = steps  # [{category: tool_call|tool_result, content, metadata}]
+        self.model_iterations = model_iterations
+        self.iteration_limit_reached = iteration_limit_reached
         # Turn-level intent as decided INSIDE the loop ("chit_chat" when the
         # model chose reply_conversationally and the safety net allowed it).
         self.intent = intent
@@ -801,6 +805,7 @@ class AgenticRagService:
         # as evidence for ask_user (an MCP-only question can ground a
         # clarifying question without any document search).
         asked_mcp = False
+        has_tool_evidence = False
         _tool_counts: dict[str, int] = {}  # per-turn tool call counts
         # Whether the version-comparison tool was ATTEMPTED this turn — a
         # failed comparison (ambiguous document/versions) legitimately ends
@@ -815,12 +820,10 @@ class AgenticRagService:
         # against flaky not-found misfires on answerable questions).
         not_found_verified = False
         max_iters = max(1, config.agent_max_tool_iterations)
-        recent_user_queries = [
-            str(turn["content"])
-            for turn in recent_turns[-4:]
-            if turn.get("role") == "user" and turn.get("content")
-        ]
-        tool_query = " ".join([*recent_user_queries, query or standalone])
+        # Keep schema filtering grounded in the current turn. Underspecified
+        # follow-ups retain the full tool surface rather than inheriting
+        # unrelated matches from earlier user messages.
+        tool_query = query or standalone
 
         iteration = 0
         _emit("Analyzing your question", (query or standalone)[:100])
@@ -1111,6 +1114,10 @@ class AgenticRagService:
                         result_text = mcp_bridge.call(fn, args)
                         raise_if_cancelled()
                         asked_mcp = True
+                        has_tool_evidence = has_tool_evidence or (
+                            bool(result_text.strip())
+                            and result_text.strip() != "(no content returned)"
+                        )
                         mcp_servers_used.add(described["mcp_server"])
                     except GatewayCancelled:
                         raise
@@ -1247,6 +1254,7 @@ class AgenticRagService:
 
                     import json as _json
                     if "error" not in diff_result:
+                        has_tool_evidence = True
                         s = diff_result.get("summary") or {}
                         _emit(
                             "Comparison complete",
@@ -1293,6 +1301,7 @@ class AgenticRagService:
                         document_ids=document_ids,
                     )
                     searched = True  # evidence gathered (document inventory)
+                    has_tool_evidence = True
                     page_size = max(1, self.config.agent_list_documents_page_size)
                     page = docs[offset : offset + page_size]
                     lines = []
@@ -1385,6 +1394,7 @@ class AgenticRagService:
                                 user_id=conversation.user_id,
                             )
                             searched = True  # evidence gathered (record data)
+                            has_tool_evidence = True
                             rows_text = _json.dumps(result.rows, default=str)
                             if len(rows_text) > 12000:
                                 rows_text = rows_text[:12000] + "…[truncated]"
@@ -1639,6 +1649,30 @@ class AgenticRagService:
                             with_greeting(query, NOT_FOUND_ANSWER), set(), True,
                         )
                     else:
+                        if (
+                            not pool._order
+                            and not has_tool_evidence
+                            and not self._conversational_ok(query)
+                        ):
+                            _emit(
+                                "Checking available evidence",
+                                "looking for a document or integration result",
+                            )
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": (
+                                    "Error: you have not gathered evidence for "
+                                    "this substantive question. Do not answer "
+                                    "from memory or repeat conversation history. "
+                                    "Use search_documents for document questions, "
+                                    "query_data or list_documents for workspace "
+                                    "records, or a matching mcp_ tool for an "
+                                    "external system. If no source can answer, "
+                                    "use the exact not-found wording."
+                                ),
+                            })
+                            continue
                         answer, nos = self._strip_and_validate(raw, pool)
                         # tool args may carry source numbers explicitly; union
                         # both channels, all validated against the pool
@@ -1720,6 +1754,8 @@ class AgenticRagService:
             model=last_model,
             provider=last_provider,
             steps=steps,
+            model_iterations=iteration,
+            iteration_limit_reached=iteration >= max_iters,
             intent=INTENT_CHIT_CHAT if conversational else INTENT_DOCUMENT_QA,
             progress_events=progress_events,
             turn_sources=[

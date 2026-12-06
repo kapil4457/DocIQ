@@ -34,6 +34,14 @@ def _env_bool(name: str, default: str = "false") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_csv_set(name: str) -> frozenset[str]:
+    return frozenset(
+        value.strip()
+        for value in os.getenv(name, "").split(",")
+        if value.strip()
+    )
+
+
 @dataclass(frozen=True)
 class AIConfig:
     # Compatibility switch for the evaluation-only mock adapter. All real
@@ -51,7 +59,8 @@ class AIConfig:
     # in the agent loop — a pipeline default would silently drop them for
     # fresh installs.
     rag_mode: str = os.getenv("RAG_MODE", "agentic")
-    # Hard cap on agent tool iterations (search/ask/submit requests) per turn.
+    # Hard cap on agent model/tool-loop iterations; the final iteration
+    # reserves submit_answer so a turn always terminates.
     agent_max_tool_iterations: int = _env_int("RAG_AGENT_MAX_TOOL_ITERATIONS", 6)
     # Documents returned per list_documents tool page (paginated so a large
     # workspace cannot blow the prompt budget).
@@ -60,8 +69,8 @@ class AIConfig:
     # --- Pipeline router (RAG_MODE=pipeline only) ---
     # "unified" → ONE structured LLM call per turn producing the standalone
     #             question AND the intent/compound decision (default).
-    # "legacy"  → the original two-step flow: rewrite_standalone_question +
-    #             intent classifier (Jev → LLM fallback).
+    # "legacy"  → the original two-step flow when MCP tools are unavailable;
+    #             source-aware MCP requests use the unified router.
     rag_router: str = os.getenv("RAG_ROUTER", "unified")
 
     # --- Query embedding (fixed in code; dimension is a schema invariant) ---
@@ -73,10 +82,13 @@ class AIConfig:
     mcp_connect_timeout: float = _env_float("RAG_MCP_CONNECT_TIMEOUT", 6.0)
     mcp_tool_timeout: float = _env_float("RAG_MCP_TOOL_TIMEOUT", 30.0)
     mcp_max_tools: int = _env_int("RAG_MCP_MAX_TOOLS", 64)
-    # Tool safety policy: "read_only" exposes only tools whose MCP server
-    # marked them annotations.readOnlyHint=true (the agent can never trigger
-    # external writes/deletes); "all" exposes every discovered tool.
+    # "read_only" requires an operator-owned exact URL::tool allowlist entry
+    # and a readOnlyHint; server annotations alone never grant permission.
+    # "all" is an explicit opt-in that exposes every discovered tool.
     mcp_tool_policy: str = os.getenv("RAG_MCP_TOOL_POLICY", "read_only")
+    mcp_read_only_tool_allowlist: frozenset[str] = _env_csv_set(
+        "RAG_MCP_READ_ONLY_TOOLS"
+    )
 
     # --- Retrieval guardrails ---
     top_k: int = _env_int("RAG_TOP_K", 10)

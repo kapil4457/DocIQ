@@ -241,7 +241,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
     // attached to the answer message so the timeline stays inspectable.
     stepsRef.current = [];
     setLiveSteps([]);
-    setLiveThinkingOpen(true);
+    setLiveThinkingOpen(false);
     const streamController = new AbortController();
     streamAbortRef.current = streamController;
     try {
@@ -596,9 +596,9 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
                 </span>
                 <ChevronDown className={`size-3.5 shrink-0 text-zinc-400 transition-transform duration-200 ${liveThinkingOpen ? "rotate-180" : ""}`} />
               </button>
-              {liveThinkingOpen && liveSteps.length > 0 && (
+              {liveThinkingOpen && liveSteps.length > 1 && (
                 <div className="animate-in fade-in slide-in-from-top-1 duration-200 ease-out-soft mt-3">
-                  <ThinkingTimeline steps={liveSteps} active />
+                  <ThinkingTimeline steps={liveSteps.slice(0, -1)} />
                 </div>
               )}
             </div>
