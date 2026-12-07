@@ -113,10 +113,22 @@ class OpenAICompatGateway(BaseGateway):
 
     def embed_query(self, text: str, model: str | None, timeout: float,
                     dimensions: int | None = None, cancel_event=None) -> list[float]:
+        vectors = self.embed_batch([text], model=model, timeout=timeout,
+                                   dimensions=dimensions, cancel_event=cancel_event)
+        return vectors[0]
+
+    def embed_batch(self, texts: list[str], model: str | None, timeout: float,
+                    dimensions: int | None = None, cancel_event=None) -> list[list[float]]:
+        """Embed multiple inputs in ONE API round-trip. The embeddings
+        endpoint accepts an input array — sequential single-text calls cost a
+        full provider round-trip each, which dominates cold-start turns when
+        the provider is slow."""
         _raise_if_cancelled(cancel_event)
         if not model:
             raise GatewayError("Embedding model must be set in the backend AI configuration")
-        payload: dict[str, Any] = {"model": model, "input": [text]}
+        if not texts:
+            return []
+        payload: dict[str, Any] = {"model": model, "input": list(texts)}
         if dimensions:
             payload["dimensions"] = dimensions
         try:
@@ -149,24 +161,35 @@ class OpenAICompatGateway(BaseGateway):
                 f"{self.provider_name} returned invalid embedding JSON"
             ) from exc
         data = body.get("data") if isinstance(body, dict) else None
-        vector = (
-            data[0].get("embedding")
-            if isinstance(data, list) and data and isinstance(data[0], dict)
-            else None
+        if not (isinstance(data, list) and data):
+            raise GatewayError(f"{self.provider_name} embedding returned no data")
+        # OpenAI order is not guaranteed: sort by index.
+        ordered = sorted(
+            (item for item in data if isinstance(item, dict)),
+            key=lambda item: item.get("index", 0),
         )
-        if not isinstance(vector, list) or not vector:
-            raise GatewayError(f"{self.provider_name} embedding returned no vector")
-        if dimensions and len(vector) != dimensions:
+        vectors: list[list[float]] = []
+        for item in ordered:
+            vector = item.get("embedding")
+            if not isinstance(vector, list) or not vector:
+                raise GatewayError(f"{self.provider_name} embedding returned no vector")
+            if dimensions and len(vector) != dimensions:
+                raise GatewayError(
+                    f"{self.provider_name} embedding dimension mismatch: "
+                    f"got {len(vector)}, expected {dimensions}"
+                )
+            try:
+                vectors.append([float(value) for value in vector])
+            except (TypeError, ValueError) as exc:
+                raise GatewayError(
+                    f"{self.provider_name} embedding returned non-numeric values"
+                ) from exc
+        if len(vectors) != len(texts):
             raise GatewayError(
-                f"{self.provider_name} embedding dimension mismatch: "
-                f"got {len(vector)}, expected {dimensions}"
+                f"{self.provider_name} batch embedding returned {len(vectors)} "
+                f"vectors for {len(texts)} inputs"
             )
-        try:
-            return [float(value) for value in vector]
-        except (TypeError, ValueError) as exc:
-            raise GatewayError(
-                f"{self.provider_name} embedding returned non-numeric values"
-            ) from exc
+        return vectors
 
 
 def _response_error(response: requests.Response, provider: str) -> GatewayError:

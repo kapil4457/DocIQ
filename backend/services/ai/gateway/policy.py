@@ -275,8 +275,11 @@ class PolicyGateway(BaseGateway):
             on_fallback=lambda frm, to: logger.warning(
                 "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
 
-    def embed_query(self, text: str, model: str | None, timeout: float,
-                    dimensions: int | None = None, cancel_event=None) -> list[float]:
+    def _embed_with_policy(self, texts: list[str], model: str | None, timeout: float,
+                           dimensions: int | None = None, cancel_event=None) -> list[list[float]]:
+        """Embedding with the full policy stack (model routing, retry budget,
+        credit accounting) — shared by embed_query (single) and embed_batch
+        (one provider round-trip for many inputs)."""
         ctx = ai_context.get_ai_request_context()
         if cancel_event is None and ctx is not None:
             cancel_event = ctx.cancel_event
@@ -304,6 +307,8 @@ class PolicyGateway(BaseGateway):
         retry_base = retry_base_seconds()
         last_error: GatewayError | None = None
 
+        batch_supported = hasattr(gateway, "embed_batch")
+
         for attempt in range(retries + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -317,7 +322,7 @@ class PolicyGateway(BaseGateway):
                 from services.ai.credits import pricing
                 reservation_id = self._reserve_budget(
                     ctx, pricing.estimate_cost_micros(
-                        provider, selected_model, len(text), 0))
+                        provider, selected_model, sum(len(t) for t in texts), 0))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if reservation_id is not None:
@@ -325,11 +330,22 @@ class PolicyGateway(BaseGateway):
                     reservation_id = None
                 raise GatewayError("Total embedding deadline exceeded before provider attempt")
             try:
-                result = gateway.embed_query(
-                    text, model=selected_model, timeout=min(timeout, remaining),
-                    dimensions=dimensions,
-                    **({"cancel_event": cancel_event} if cancel_event is not None else {}),
-                )
+                if batch_supported:
+                    result = gateway.embed_batch(
+                        texts, model=selected_model, timeout=min(timeout, remaining),
+                        dimensions=dimensions,
+                        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+                    )
+                else:
+                    # Non-batch gateways: sequential single-text calls within
+                    # this attempt (correctness preserved; batching sacrificed).
+                    result = []
+                    for text in texts:
+                        result.append(gateway.embed_query(
+                            text, model=selected_model, timeout=min(timeout, remaining),
+                            dimensions=dimensions,
+                            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+                        ))
             except GatewayCancelled as exc:
                 if track_usage:
                     if not self._record_usage(
@@ -378,7 +394,8 @@ class PolicyGateway(BaseGateway):
                     from services.ai.tokens import estimate_tokens
                     if not self._record_usage(
                         task="embedding", provider=provider, model=selected_model,
-                        prompt_tokens=estimate_tokens(text), completion_tokens=0,
+                        prompt_tokens=sum(estimate_tokens(t) for t in texts),
+                        completion_tokens=0,
                         failed=False, reservation_id=reservation_id,
                     ):
                         accounting_failed = True
@@ -390,6 +407,19 @@ class PolicyGateway(BaseGateway):
             finally:
                 if reservation_id is not None and not accounting_failed:
                     self._release_budget(reservation_id)
+
+    def embed_query(self, text: str, model: str | None, timeout: float,
+                    dimensions: int | None = None, cancel_event=None) -> list[float]:
+        return self._embed_with_policy(
+            [text], model=model, timeout=timeout,
+            dimensions=dimensions, cancel_event=cancel_event)[0]
+
+    def embed_batch(self, texts: list[str], model: str | None, timeout: float,
+                    dimensions: int | None = None, cancel_event=None) -> list[list[float]]:
+        """Many inputs, ONE provider round-trip (gateway permitting)."""
+        return self._embed_with_policy(
+            list(texts), model=model, timeout=timeout,
+            dimensions=dimensions, cancel_event=cancel_event)
 
 
 # --- DB-configured gateway adapters (cached per gateway name) -------------------

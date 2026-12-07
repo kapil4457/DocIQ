@@ -369,6 +369,59 @@ class RagOrchestrator:
                 config.rag_mode,
             )
             if config.rag_mode == "agentic":
+                # PARALLEL PREFLIGHT: the MCP bridge build (~2-5s of remote
+                # connects) overlaps the semantic-cache probe (an embedding
+                # round-trip) instead of running after it. The bridge is
+                # built on a worker thread — owner lookup happens on THIS
+                # thread (the request's DB session is not thread-safe), but
+                # the bridge itself is DB-free (HTTP + module caches).
+                import threading
+                from database.models.user import User
+                from services.mcp_service import get_active_mcp_config
+
+                owner = db.get(User, conversation.user_id)
+                mcp_config = get_active_mcp_config(owner) if owner is not None else None
+                bridge_box: list = []
+
+                def _build_bridge() -> None:
+                    if mcp_config is None:
+                        return
+                    from services.mcp_gateway import build_mcp_bridge
+                    try:
+                        bridge_box.append(build_mcp_bridge(
+                            mcp_config,
+                            connect_timeout=config.mcp_connect_timeout,
+                            tool_timeout=config.mcp_tool_timeout,
+                            max_tools=config.mcp_max_tools,
+                            policy=config.mcp_tool_policy,
+                            cache_key=str(conversation.user_id),
+                            read_only_tool_allowlist=config.mcp_read_only_tool_allowlist,
+                            read_only_unannotated_tool_allowlist=(
+                                config.mcp_read_only_unannotated_tool_allowlist
+                            ),
+                            catalog_ttl_seconds=config.mcp_catalog_ttl_seconds,
+                            embed_fn=(
+                                lambda text: gateway.embed_query(
+                                    text,
+                                    model=None,
+                                    timeout=config.embedding_timeout,
+                                    dimensions=config.embedding_dimensions,
+                                )
+                            )
+                            if config.mcp_semantic_tools_enabled
+                            else None,
+                            semantic_distance=config.mcp_semantic_distance,
+                        ))
+                    except Exception:  # noqa: BLE001 — MCP is fault-isolated
+                        logger.warning("MCP bridge build failed", exc_info=True)
+                        bridge_box.append(None)
+
+                bridge_thread = None
+                if mcp_config is not None:
+                    bridge_thread = threading.Thread(
+                        target=_build_bridge, name="mcp-bridge-warmup", daemon=True)
+                    bridge_thread.start()
+
                 # Semantic cache probe (BEFORE the loop): a repeated grounded
                 # question in the same workspace/scope replays the stored
                 # answer with its original citations — no embedding of the
@@ -393,6 +446,9 @@ class RagOrchestrator:
                         time.perf_counter() - probe_started,
                         float(len(query)),
                     )
+                if bridge_thread is not None:
+                    bridge_thread.join()
+                mcp_bridge = bridge_box[0] if bridge_box else None
                 return self._answer_agentic(
                     db,
                     conversation=conversation,
@@ -407,6 +463,7 @@ class RagOrchestrator:
                     cache_embedding=cache_embedding,
                     on_event=on_event,
                     on_token=on_token,
+                    mcp_bridge=mcp_bridge,
                 )
 
             # 6. Pipeline mode: source-aware unified routing keeps document

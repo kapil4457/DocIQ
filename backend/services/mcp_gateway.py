@@ -72,26 +72,35 @@ _TOOL_EMBEDDING_CACHE_LIMIT = 512
 _TOOL_EMBEDDING_LOCK = threading.RLock()
 
 
-def _tool_description_embedding(
-    entry: dict[str, Any], embed_fn
-) -> list[float] | None:
-    """Embedding of a tool's name+description, memoized. None on failure."""
-    key = (entry["openai_name"], hashlib.sha256(
-        entry["description"].encode("utf-8")).hexdigest())
+def _tool_description_embeddings(
+    entries: list[dict[str, Any]], embed_fn
+) -> None:
+    """Populate the memo cache for every uncached entry in ONE batched
+    embedding call. Sequential single-text calls cost a full provider
+    round-trip each (~5-20s when the provider is slow) — 13 descriptions
+    meant minutes on a cold instance. Batch = one round-trip total."""
+    wanted: list[tuple[tuple[str, str], dict[str, Any]]] = []
     with _TOOL_EMBEDDING_LOCK:
-        if key in _TOOL_EMBEDDING_CACHE:
-            _TOOL_EMBEDDING_CACHE.move_to_end(key)
-            return _TOOL_EMBEDDING_CACHE[key]
+        for entry in entries:
+            key = (entry["openai_name"], hashlib.sha256(
+                entry["description"].encode("utf-8")).hexdigest())
+            if key not in _TOOL_EMBEDDING_CACHE:
+                wanted.append((key, entry))
+    if not wanted:
+        return
     try:
-        vector = embed_fn(f"{entry['tool']}: {entry['description']}")
+        vectors = embed_fn(
+            [f"{entry['tool']}: {entry['description']}" for _, entry in wanted]
+        )
     except Exception:  # noqa: BLE001 — semantic fallback is best-effort
-        vector = None
+        logger.warning("MCP tool-description batch embed failed", exc_info=True)
+        return
     with _TOOL_EMBEDDING_LOCK:
-        _TOOL_EMBEDDING_CACHE[key] = vector
-        _TOOL_EMBEDDING_CACHE.move_to_end(key)
+        for (key, _), vector in zip(wanted, vectors):
+            _TOOL_EMBEDDING_CACHE[key] = vector
+            _TOOL_EMBEDDING_CACHE.move_to_end(key)
         while len(_TOOL_EMBEDDING_CACHE) > _TOOL_EMBEDDING_CACHE_LIMIT:
             _TOOL_EMBEDDING_CACHE.popitem(last=False)
-    return vector
 
 
 def _cosine_distance(a: list[float], b: list[float]) -> float | None:
@@ -267,6 +276,10 @@ class McpToolBridge:
         self._offered_tools: set[str] | None = None
         self._embed_fn = embed_fn
         self._semantic_distance = max(0.0, min(1.0, float(semantic_distance)))
+        # Per-request embedding cache for the semantic tool fallback (bridge
+        # lifetime = one request/turn).
+        self._query_embedding_cache: list[float] | None = None
+        self._embed_query_lock = threading.Lock()
         self._read_only_tool_allowlist = read_only_tool_allowlist
         self._read_only_unannotated_tool_allowlist = (
             read_only_unannotated_tool_allowlist
@@ -413,14 +426,27 @@ class McpToolBridge:
             # No tool-selection signal in the query — offering tools by
             # embedding similarity would pick an arbitrary server.
             return []
-        try:
-            query_vector = self._embed_fn(query)
-        except Exception:  # noqa: BLE001 — best-effort surface, never fail the turn
-            logger.warning("MCP semantic tool fallback embed failed", exc_info=True)
+        # One embed per DISTINCT query, memoized per bridge (the bridge is
+        # per-request): the same tool_query is re-filtered on every loop
+        # iteration, and without this cache each iteration paid a fresh
+        # provider round-trip (~5-20s when the provider is slow).
+        with self._embed_query_lock:
+            if self._query_embedding_cache is None:
+                try:
+                    self._query_embedding_cache = self._embed_fn(query)
+                except Exception:  # noqa: BLE001 — best-effort surface
+                    logger.warning("MCP semantic tool fallback embed failed", exc_info=True)
+                    self._query_embedding_cache = []
+        query_vector = self._query_embedding_cache
+        if not query_vector:
             return []
+        _tool_description_embeddings(entries, self._embed_fn)
         scored: list[tuple[float, str, dict[str, Any]]] = []
         for entry in entries:
-            vector = _tool_description_embedding(entry, self._embed_fn)
+            key = (entry["openai_name"], hashlib.sha256(
+                entry["description"].encode("utf-8")).hexdigest())
+            with _TOOL_EMBEDDING_LOCK:
+                vector = _TOOL_EMBEDDING_CACHE.get(key)
             distance = (
                 _cosine_distance(query_vector, vector) if vector else None
             )
