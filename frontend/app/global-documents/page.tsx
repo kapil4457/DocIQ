@@ -91,7 +91,7 @@ function statusBadge(status: DocVersion["status"]) {
     ingesting: "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300",
     processing_failed: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
     pending: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-    aborted: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-300",
+    aborted: "bg-zinc-100 text-zinc-700/50 dark:text-zinc-300 dark:bg-zinc-800/70",
     quarantined: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
   };
   const label: Record<DocVersion["status"], string> = {
@@ -209,7 +209,7 @@ function FailureDetailDialog({
             <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">Details</p>
             <ul className="space-y-1">
               {details.map((d, i) => (
-                <li key={i} className="flex items-start gap-2 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-300">
+                <li key={i} className="flex items-start gap-2 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-700/60 dark:text-zinc-300 dark:bg-zinc-800/50">
                   <span className="mt-1 size-1.5 shrink-0 rounded-full bg-zinc-400" />
                   <span className="font-mono">{d}</span>
                 </li>
@@ -217,7 +217,7 @@ function FailureDetailDialog({
             </ul>
           </div>
         )}
-        <div className="rounded-lg bg-zinc-50 px-3 py-2.5 text-xs text-zinc-500 dark:bg-zinc-800/40 dark:text-zinc-400">
+        <div className="rounded-lg bg-zinc-50 px-3 py-2.5 text-xs text-zinc-500/40 dark:bg-zinc-800/50">
           This file was not promoted to your knowledge base. Upload a corrected version as a new version of this document.
         </div>
         <div className="flex justify-end">
@@ -511,8 +511,8 @@ function GlobalUploadDialog({
             flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors
             ${
               items.length > 0
-                ? "border-zinc-950/20 bg-zinc-50 dark:border-zinc-100/20 dark:bg-zinc-800/40"
-                : "border-zinc-200 hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:border-zinc-600 dark:hover:bg-zinc-800/40"
+                ? "border-zinc-950/20 bg-zinc-50 dark:border-zinc-100/20/40 dark:bg-zinc-800/50"
+                : "border-zinc-200 hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:border-zinc-600/40/50 dark:hover:bg-zinc-800/50"
             }
           `}
         >
@@ -558,7 +558,7 @@ function GlobalUploadDialog({
           return (
             <div
               key={index}
-              className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/40"
+              className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800/40 dark:bg-zinc-800/50 dark:border-zinc-700"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-zinc-950 dark:text-zinc-50">
@@ -586,7 +586,7 @@ function GlobalUploadDialog({
                   id={`global-doc-version-${index}`}
                   value={item.versionOf}
                   onChange={(e) => setVersionTarget(index, e.target.value)}
-                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50 cursor-pointer"
+                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50 cursor-pointer dark:border-zinc-700"
                 >
                   <option value="new">New document</option>
                   {existingDocs
@@ -719,10 +719,10 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
         </div>
       )}
 
-      <div className="rounded-xl border border-zinc-200/70 bg-white dark:border-zinc-700 dark:bg-zinc-800/50 overflow-hidden">
+      <div className="rounded-xl border border-zinc-200/70 bg-white dark:border-zinc-700 overflow-hidden dark:bg-zinc-800">
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
-          <thead className="bg-zinc-50/50 dark:bg-zinc-800/50">
+          <thead className="bg-zinc-50/50/50 dark:bg-zinc-800/50">
             <tr className="border-b border-zinc-200 dark:border-zinc-700">
               <th className="px-4 py-3 text-left font-medium text-zinc-700 dark:text-zinc-300">Document</th>
               {isAdmin && (
@@ -743,22 +743,22 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
               </tr>
             ) : docs.length === 0 ? (
               <tr>
-                <td colSpan={isAdmin ? 4 : 3} className="px-4 py-10 text-center text-zinc-500 dark:text-zinc-400">
+                <td colSpan={isAdmin ? 4 : 3} className="px-4 py-10 text-center text-zinc-500">
                   No global documents available yet.
                 </td>
               </tr>
             ) : (
               docs.map((doc) => (
                 <React.Fragment key={doc.documentId}>
-                  <tr className="hover:bg-zinc-50/50 dark:hover:bg-zinc-800/50 transition-colors cursor-pointer">
+                  <tr className="hover:bg-zinc-50/50/50 transition-colors cursor-pointer/50 dark:hover:bg-zinc-800/50">
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-3">
-                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-zinc-950/5 text-zinc-600 dark:bg-white/10 dark:text-zinc-300">
+                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-zinc-950/5 text-zinc-600 dark:bg-white/10 dark:text-zinc-400">
                           <FileText className="size-4" />
                         </span>
                         <div>
                           <p className="font-medium text-zinc-950 dark:text-zinc-50 truncate max-w-[300px]">{doc.name}</p>
-                          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                          <p className="text-xs text-zinc-500">
                             {doc.versionCount} version{doc.versionCount !== 1 ? "s" : ""} · by {doc.uploadedByName ?? "Unknown"}
                           </p>
                         </div>
@@ -779,7 +779,7 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                         </Button>
                       </td>
                     )}
-                    <td className="px-4 py-3 text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+                    <td className="px-4 py-3 text-zinc-500 whitespace-nowrap">
                       {new Date(doc.createdAt).toLocaleDateString()}
                     </td>
                     {isAdmin && (
@@ -801,7 +801,7 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                   {isAdmin && expandedId === doc.documentId && (
                     <tr className="border-b border-zinc-100 dark:border-zinc-800/50 animate-in rise-in-sm duration-300 ease-out-soft">
                       <td colSpan={4} className="px-3 pb-4 pt-1">
-                        <div className="ml-6 max-h-56 overflow-y-auto rounded-xl border border-zinc-200/70 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/30">
+                        <div className="ml-6 max-h-56 overflow-y-auto rounded-xl border border-zinc-200/70 bg-zinc-50/60 p-3 dark:border-zinc-800/30 dark:bg-zinc-800/50 dark:border-zinc-700">
                           <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
                             Version trail · newest first
                           </p>
@@ -821,7 +821,7 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                                     )}
                                     {statusBadge(v.status)}
                                   </p>
-                                  <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                  <p className="mt-0.5 text-[11px] text-zinc-500">
                                     {v.uploadedByName ?? "Unknown"} · {new Date(v.createdAt).toLocaleString()}
                                     {v.fileSize !== null && ` · ${formatFileSize(v.fileSize)}`}
                                   </p>
@@ -893,7 +893,7 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
 
         {total > PAGE_SIZE && (
           <div className="flex items-center justify-between border-t border-zinc-200 px-4 py-3 dark:border-zinc-700">
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="text-sm text-zinc-500">
               Page {page} of {Math.ceil(total / PAGE_SIZE)} · {total} document{total !== 1 ? "s" : ""}
             </p>
             <div className="flex items-center gap-2">
@@ -971,7 +971,7 @@ export default function GlobalDocumentsPage() {
       <div className="flex h-[calc(100vh-3.5rem)] items-center justify-center">
         <div className="text-center">
           <h1 className="text-2xl font-semibold text-zinc-950 dark:text-zinc-50">Access denied</h1>
-          <p className="mt-2 text-zinc-500 dark:text-zinc-400">You do not have permission to view global documents.</p>
+          <p className="mt-2 text-zinc-500">You do not have permission to view global documents.</p>
           <Button variant="outline" onClick={() => router.push("/")} className="mt-4">
             <ArrowLeft className="size-4 mr-2" />
             Go home

@@ -40,7 +40,7 @@ export function Markdown({ children, className = "" }: { children: string; class
             </div>
           ),
           thead: ({ children }) => (
-            <thead className="bg-zinc-100 dark:bg-zinc-800">{children}</thead>
+            <thead className="bg-zinc-100 dark:bg-zinc-800/70">{children}</thead>
           ),
           th: ({ children }) => (
             <th className="border-b border-zinc-200 px-2.5 py-1.5 text-left font-semibold dark:border-zinc-700">
@@ -59,12 +59,12 @@ export function Markdown({ children, className = "" }: { children: string; class
             </blockquote>
           ),
           code: ({ children }) => (
-            <code className="rounded bg-zinc-100 px-1 py-0.5 text-[0.85em] dark:bg-zinc-800">
+            <code className="rounded bg-zinc-100 px-1 py-0.5 text-[0.85em] dark:bg-zinc-800/70">
               {children}
             </code>
           ),
           pre: ({ children }) => (
-            <pre className="my-1.5 overflow-x-auto rounded-lg bg-zinc-900 p-3 text-xs text-zinc-100 dark:bg-zinc-800 first:mt-0 last:mb-0">
+            <pre className="my-1.5 overflow-x-auto rounded-lg bg-zinc-900 p-3 text-xs text-zinc-100 first:mt-0 last:mb-0">
               {children}
             </pre>
           ),

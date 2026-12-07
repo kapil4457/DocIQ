@@ -45,16 +45,16 @@ export default function HomePage() {
           }}
         />
         <div className="mx-auto max-w-3xl px-4 pb-20 pt-24 text-center sm:pt-32">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white/60 px-3 py-1 text-xs font-medium text-zinc-600 backdrop-blur animate-in rise-in-sm duration-500 ease-out-soft dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-400">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white/60 px-3 py-1 text-xs font-medium text-zinc-600 backdrop-blur animate-in rise-in-sm duration-500 ease-out-soft dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-400 dark:border-zinc-700">
             <Sparkles className="size-3.5" />
             Chat with your organization&apos;s knowledge
           </span>
           <h1 className="mt-6 text-balance text-4xl font-semibold tracking-tight animate-in rise-in duration-500 ease-out-soft delay-75 sm:text-5xl">
             DocuSama
             <br />
-            <span className="text-zinc-400 dark:text-zinc-500">Ask anything. Get answers from your documents.</span>
+            <span className="text-zinc-4000">Ask anything. Get answers from your documents.</span>
           </h1>
-          <p className="mx-auto mt-5 max-w-lg text-pretty text-base leading-7 text-zinc-500 animate-in rise-in duration-500 ease-out-soft delay-150 dark:text-zinc-400">
+          <p className="mx-auto mt-5 max-w-lg text-pretty text-base leading-7 text-zinc-500 animate-in rise-in duration-500 ease-out-soft delay-150">
             Every workspace is an isolated conversation. Start one, upload your documents, and keep
             each thread separate and focused.
           </p>
@@ -105,7 +105,7 @@ export default function HomePage() {
                     </p>
                   )}
                   {!user && (
-                    <p className="mt-3 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                    <p className="mt-3 text-center text-sm text-zinc-500">
                       Accounts are created by your organization&apos;s administrator.<br />
                       <a href="/login" className="font-medium text-zinc-950 underline underline-offset-4 dark:text-zinc-50">
                         Log in
@@ -149,7 +149,7 @@ export default function HomePage() {
                 <Icon className="size-4.5" />
               </span>
               <h3 className="mt-3.5 text-sm font-semibold">{title}</h3>
-              <p className="mt-1.5 text-sm leading-6 text-zinc-500 dark:text-zinc-400">{body}</p>
+              <p className="mt-1.5 text-sm leading-6 text-zinc-500">{body}</p>
             </div>
           ))}
         </div>

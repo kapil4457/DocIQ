@@ -169,7 +169,7 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
 
       {/* table fallback — the accessibility answer + the numbers behind the bars */}
       <details className="mt-3">
-        <summary className="cursor-pointer text-xs text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-300">
+        <summary className="cursor-pointer text-xs text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300">
           View as table
         </summary>
         <table className="mt-2 w-full text-xs">
@@ -284,7 +284,7 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
         })()}
       </div>
       <details className="mt-3">
-        <summary className="cursor-pointer text-xs text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-300">
+        <summary className="cursor-pointer text-xs text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300">
           View as table
         </summary>
         <table className="mt-2 w-full text-xs">

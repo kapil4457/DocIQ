@@ -1,8 +1,6 @@
 @import "tailwindcss";
 
-/* Class-based dark mode: the .dark class on <html> drives every dark:
- * variant (set pre-hydration by the inline theme script in layout.tsx). */
-@custom-variant dark (&:where(.dark, .dark *));
+
 
 :root {
   --background: #fafafa;
@@ -16,12 +14,7 @@
   --font-mono: var(--font-geist-mono);
 }
 
-/* Dark theme: professional elevated zinc palette — never pitch black.
- * Hierarchy: header darkest (zinc-950/70) < body (zinc-900) < surfaces (zinc-800/50). */
-.dark {
-  --background: #18181b;
-  --foreground: #fafafa;
-}
+
 
 body {
   background: var(--background);

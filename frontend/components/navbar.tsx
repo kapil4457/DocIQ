@@ -4,10 +4,9 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-    Coins, MessageSquare, FolderOpen, LogIn, LogOut, ChevronDown, FileText, Building2, Users, Sparkles, UserRound, Settings, BookOpen, Menu, X, Sun, Moon } from "lucide-react";
+    Coins, MessageSquare, FolderOpen, LogIn, LogOut, ChevronDown, FileText, Building2, Users, Sparkles, UserRound, Settings, BookOpen, Menu, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAuth, setUser, canUploadDocuments, type AuthUser } from "@/lib/auth";
-import { resolvedTheme, setThemeMode } from "@/lib/theme";
 
 type NavItem = {
   href: string;
@@ -78,7 +77,7 @@ export function Navbar() {
   };
 
   return (
-    <header className="sticky top-0 z-40 border-b border-zinc-200/60 bg-white/70 backdrop-blur-xl dark:border-zinc-800/60 dark:bg-zinc-950/70">
+    <header className="sticky top-0 z-40 border-b border-zinc-200/60 bg-white/70 backdrop-blur-xl dark:border-zinc-800/60 dark:bg-zinc-950/70 dark:bg-zinc-800 dark:border-zinc-700">
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4">
         <Link href="/" className="flex shrink-0 items-center gap-2 font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
           <span className="flex size-7 items-center justify-center rounded-lg bg-zinc-950 text-zinc-50 dark:bg-zinc-50 dark:text-zinc-950">
@@ -97,7 +96,6 @@ export function Navbar() {
               </Button>
             </Link>
           ))}
-          <ThemeToggle />
           {user ? (
             <AccountButton user={user} open={accountOpen} onOpenChange={setAccountOpen} />
           ) : (
@@ -116,7 +114,6 @@ export function Navbar() {
               </Button>
             </Link>
           )}
-          <ThemeToggle />
           <Button
             variant="ghost"
             size="sm"
@@ -132,14 +129,14 @@ export function Navbar() {
 
       {/* Mobile menu panel */}
       {mobileOpen && (
-        <div className="border-t border-zinc-200/60 bg-white/95 backdrop-blur-xl md:hidden dark:border-zinc-800/60 dark:bg-zinc-950/95">
+        <div className="border-t border-zinc-200/60 bg-white/95 backdrop-blur-xl md:hidden dark:border-zinc-800/60 dark:bg-zinc-950/95 dark:bg-zinc-800 dark:border-zinc-700">
           <nav className="mx-auto flex max-w-6xl flex-col gap-0.5 px-4 py-2">
             {items.map((item) => (
               <Link
                 key={item.href}
                 href={item.href}
                 onClick={closeMenus}
-                className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800/70"
               >
                 <item.icon className="size-4 text-zinc-400" />
                 {item.label}
@@ -196,10 +193,10 @@ function AccountButton({
           <div className="absolute right-0 z-50 mt-2 w-60 rounded-xl border border-zinc-200/80 bg-white p-1.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-800 origin-top-right animate-in drop-in duration-200 ease-out-soft">
             <div className="border-b border-zinc-100 px-3 py-2.5 dark:border-zinc-800">
               <p className="truncate text-sm font-medium text-zinc-950 dark:text-zinc-50">{user.name}</p>
-              <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">{user.email}</p>
+              <p className="truncate text-xs text-zinc-500">{user.email}</p>
             </div>
             <div className="px-3 py-1.5">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-4000">
                 {user.role.replace("_", " ")}
               </span>
             </div>
@@ -208,7 +205,7 @@ function AccountButton({
                 onOpenChange(false);
                 router.push("/profile");
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer/70 dark:text-zinc-300"
             >
               <UserRound className="size-4 text-zinc-400" />
               Profile
@@ -218,7 +215,7 @@ function AccountButton({
                 onOpenChange(false);
                 router.push("/settings");
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer/70 dark:text-zinc-300"
             >
               <Settings className="size-4 text-zinc-400" />
               Settings
@@ -238,38 +235,5 @@ function AccountButton({
         </>
       )}
     </div>
-  );
-}
-
-function ThemeToggle() {
-  // The icon mirrors the .dark class on <html> (set pre-hydration by the
-  // layout script). Initialized lazily so the first client render shows the
-  // real mode; suppressHydrationWarning absorbs the prerender difference.
-  const [resolved, setResolved] = useState<"dark" | "light">(() => resolvedTheme());
-
-  useEffect(() => {
-    const observer = new MutationObserver(() => {
-      setResolved(resolvedTheme());
-    });
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class"],
-    });
-    return () => observer.disconnect();
-  }, []);
-
-  const toggle = () => setThemeMode(resolved === "dark" ? "light" : "dark");
-
-  return (
-    <Button
-      variant="ghost"
-      size="icon"
-      onClick={toggle}
-      aria-label={resolved === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-      className="cursor-pointer text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-      suppressHydrationWarning
-    >
-      {resolved === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
-    </Button>
   );
 }

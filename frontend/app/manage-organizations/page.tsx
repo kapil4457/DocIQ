@@ -85,7 +85,7 @@ export default function ManageOrganizationsPage() {
             <Building2 className="size-6 text-zinc-400" />
             Manage Organizations
           </h1>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-1 text-sm text-zinc-500">
             Create organizations. Each one gets an organization super admin whose credentials you can reset on request.
           </p>
         </div>
@@ -105,14 +105,14 @@ export default function ManageOrganizationsPage() {
         />
       </div>
 
-      <div className="mt-5 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800/50">
+      <div className="mt-5 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800 dark:border-zinc-700">
         {loading ? (
           <div className="flex items-center justify-center py-24">
             <Loader2 className="size-6 animate-spin text-zinc-400" />
           </div>
         ) : error ? (
           <div className="flex flex-col items-center gap-3 py-16 text-center">
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">{error}</p>
+            <p className="text-sm text-zinc-500">{error}</p>
             <Button variant="outline" size="sm" onClick={() => load(page)} className="cursor-pointer">Try again</Button>
           </div>
         ) : (
@@ -124,8 +124,8 @@ export default function ManageOrganizationsPage() {
           />
         )}
         {!loading && !error && data && data.total > 0 && (
-          <div className="flex items-center justify-between border-t border-zinc-200/70 px-4 py-3 dark:border-zinc-800/70">
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          <div className="flex items-center justify-between border-t border-zinc-200/70 px-4 py-3 dark:border-zinc-800/70 dark:border-zinc-700">
+            <p className="text-sm text-zinc-500">
               {data.total} {data.total === 1 ? "organization" : "organizations"}
             </p>
             <div className="flex items-center gap-2">
@@ -133,7 +133,7 @@ export default function ManageOrganizationsPage() {
                 <ChevronLeft className="size-4" />
                 Prev
               </Button>
-              <span className="px-2 text-sm tabular-nums text-zinc-600 dark:text-zinc-300">
+              <span className="px-2 text-sm tabular-nums text-zinc-600 dark:text-zinc-400">
                 {page} of {totalPages}
               </span>
               <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage(page + 1)} className="cursor-pointer disabled:cursor-not-allowed">
@@ -199,7 +199,7 @@ function Table({
       <div className="flex flex-col items-center gap-2 py-16 text-center">
         <Building2 className="size-8 text-zinc-300 dark:text-zinc-600" />
         <p className="text-sm font-medium">No organizations found</p>
-        <p className="text-sm text-zinc-500 dark:text-zinc-400">Create the first one to get started.</p>
+        <p className="text-sm text-zinc-500">Create the first one to get started.</p>
       </div>
     );
   }
@@ -208,7 +208,7 @@ function Table({
     <div className="overflow-x-auto">
     <table className="w-full text-sm">
       <thead>
-        <tr className="border-b border-zinc-200/70 text-left text-xs uppercase tracking-wider text-zinc-400 dark:border-zinc-800/70">
+        <tr className="border-b border-zinc-200/70 text-left text-xs uppercase tracking-wider text-zinc-400 dark:border-zinc-800/70 dark:border-zinc-700">
           <th className="px-4 py-3 font-medium">Organization</th>
           <th className="px-4 py-3 font-medium">Members</th>
           <th className="px-4 py-3 text-right font-medium">Actions</th>
@@ -218,11 +218,11 @@ function Table({
         {orgs.map((org) => (
           <tr
             key={org.id}
-            className="border-b border-zinc-100 transition-colors last:border-0 hover:bg-zinc-50/70 dark:border-zinc-800/50 dark:hover:bg-zinc-800/30"
+            className="border-b border-zinc-100 transition-colors last:border-0 hover:bg-zinc-50/70 dark:border-zinc-800/50/30/50 dark:hover:bg-zinc-800/50"
           >
             <td className="px-4 py-3.5">
               <p className="font-medium">{org.name}</p>
-              <p className="mt-0.5 flex items-center gap-1 text-xs text-zinc-500 dark:text-zinc-400">
+              <p className="mt-0.5 flex items-center gap-1 text-xs text-zinc-500">
                 <Mail className="size-3" />
                 <span className="truncate max-w-[220px] sm:max-w-none">{org.supportEmail}</span>
               </p>
@@ -297,7 +297,7 @@ function OrgActionMenu({
               onClose();
               action();
             }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer/70"
           >
             <Icon className="size-4 text-zinc-400" />
             {label}
@@ -322,7 +322,7 @@ function CredsReveal({ email, password }: { email: string; password: string }) {
   };
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between rounded-xl bg-zinc-50 px-4 py-3 dark:bg-zinc-800/50">
+      <div className="flex items-center justify-between rounded-xl bg-zinc-50 px-4 py-3/50 dark:bg-zinc-800/50">
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-wider text-zinc-400">Email</p>
           <p className="mt-0.5 break-all text-sm font-medium">{email}</p>
@@ -331,7 +331,7 @@ function CredsReveal({ email, password }: { email: string; password: string }) {
           {copied === "email" ? <Check className="size-4 text-emerald-600" /> : <Copy className="size-4 text-zinc-400" />}
         </Button>
       </div>
-      <div className="flex items-center justify-between rounded-xl bg-zinc-50 px-4 py-3 dark:bg-zinc-800/50">
+      <div className="flex items-center justify-between rounded-xl bg-zinc-50 px-4 py-3/50 dark:bg-zinc-800/50">
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-wider text-zinc-400">Temporary password</p>
           <p className="mt-0.5 break-all font-mono text-sm font-medium">{password}</p>
@@ -364,7 +364,7 @@ function DetailDialog({ org, onClose }: { org: OrganizationRow | null; onClose: 
               ["Support email", org.supportEmail],
               ["Members", String(org.memberCount)],
             ].map(([label, value]) => (
-              <div key={label} className="rounded-xl bg-zinc-50 px-4 py-3 dark:bg-zinc-800/50">
+              <div key={label} className="rounded-xl bg-zinc-50 px-4 py-3/50 dark:bg-zinc-800/50">
                 <dt className="text-xs font-medium uppercase tracking-wider text-zinc-400">{label}</dt>
                 <dd className="mt-1 break-all text-sm font-medium">{value}</dd>
               </div>

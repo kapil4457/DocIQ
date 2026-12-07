@@ -80,7 +80,7 @@ export default function ProfilePage() {
               <UserRound className="size-6 text-zinc-400" />
               Profile
             </h1>
-            <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="mt-1 text-sm text-zinc-500">
               {user.name} · {user.email}
               <span className="mx-1.5 text-zinc-300 dark:text-zinc-600">·</span>
               <span className="capitalize">{user.role.replace(/_/g, " ")}</span>
@@ -100,7 +100,7 @@ export default function ProfilePage() {
       </div>
 
       <p className="mt-8 mb-4 text-sm font-medium text-zinc-700 dark:text-zinc-300">
-        Your AI consumption · <span className="text-zinc-500 dark:text-zinc-400">{presetLabel}</span>
+        Your AI consumption · <span className="text-zinc-500">{presetLabel}</span>
       </p>
       <ConsumptionPanel data={data} loading={loading} error={error} />
 

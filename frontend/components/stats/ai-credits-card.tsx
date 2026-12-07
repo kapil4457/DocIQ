@@ -42,7 +42,7 @@ export function AiCreditsCard() {
   }
   if (error || !data) {
     return (
-      <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
+      <p className="mt-2 text-sm text-zinc-500">
         AI credits unavailable {error ? `(${error})` : ""}
       </p>
     );
@@ -57,12 +57,12 @@ export function AiCreditsCard() {
       : 100;
 
   return (
-    <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800/50">
+    <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800 dark:border-zinc-700">
       <div className="flex items-center gap-3 border-b border-zinc-100 px-6 py-5 dark:border-zinc-800">
         <Coins className="size-5 text-zinc-400" aria-hidden />
         <div>
           <h2 className="text-base font-semibold tracking-tight">AI credits</h2>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+          <p className="text-xs text-zinc-500">
             billed in US dollars per model call · resets on the 1st of every month
           </p>
         </div>
@@ -76,12 +76,12 @@ export function AiCreditsCard() {
       </div>
       <div className="px-6 py-5">
         <div className="mb-4 grid grid-cols-2 gap-4 text-sm">
-          <div className="rounded-lg border border-zinc-100 bg-zinc-50 px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-800/50">
+          <div className="rounded-lg border border-zinc-100 bg-zinc-50 px-3 py-2.5 dark:border-zinc-800/50 dark:bg-zinc-800/50">
             <div className="text-xs uppercase tracking-wide text-zinc-500">Ingestion spend</div>
             <div className="mt-1 font-semibold tabular-nums">${balance.ingestionUsd.toFixed(2)}</div>
             <div className="text-[11px] text-zinc-500">embedding documents</div>
           </div>
-          <div className="rounded-lg border border-zinc-100 bg-zinc-50 px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-800/50">
+          <div className="rounded-lg border border-zinc-100 bg-zinc-50 px-3 py-2.5 dark:border-zinc-800/50 dark:bg-zinc-800/50">
             <div className="text-xs uppercase tracking-wide text-zinc-500">Response spend</div>
             <div className="mt-1 font-semibold tabular-nums">${balance.responseUsd.toFixed(2)}</div>
             <div className="text-[11px] text-zinc-500">chat & answer generation</div>
@@ -122,7 +122,7 @@ export function AiCreditsCard() {
           </div>
         )}
         {!unlimited && pct !== null && (
-          <div className="mt-4 h-2 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+          <div className="mt-4 h-2 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800/70">
             <div
               className={`h-full rounded-full ${pct >= 100 ? "bg-rose-500" : "bg-emerald-500"}`}
               style={{ width: `${pct}%` }}

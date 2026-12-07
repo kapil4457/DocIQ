@@ -180,7 +180,7 @@ export default function MyOrganizationPage() {
             <Users className="size-6 text-zinc-400" />
             My Organization
           </h1>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-1 text-sm text-zinc-500">
             Add members, promote admins, and manage access for your organization.
           </p>
         </div>
@@ -204,7 +204,7 @@ export default function MyOrganizationPage() {
               <BarChart3 className="size-4.5 text-zinc-400" />
               AI consumption
             </h2>
-            <p className="mt-0.5 text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="mt-0.5 text-sm text-zinc-500">
               Aggregated across every member conversation · {presetLabel.toLowerCase()}
             </p>
           </div>
@@ -241,14 +241,14 @@ export default function MyOrganizationPage() {
           </div>
         </div>
 
-        <div className="overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800/50">
+        <div className="overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800 dark:border-zinc-700">
           {loading && !data ? (
             <div className="flex items-center justify-center py-24">
               <Loader2 className="size-6 animate-spin text-zinc-400" />
             </div>
           ) : error ? (
             <div className="flex flex-col items-center gap-3 py-16 text-center">
-              <p className="text-sm text-zinc-500 dark:text-zinc-400">{error}</p>
+              <p className="text-sm text-zinc-500">{error}</p>
               <Button variant="outline" size="sm" onClick={() => load(page, search)} className="cursor-pointer">Try again</Button>
             </div>
           ) : !data || data.users.length === 0 ? (
@@ -257,7 +257,7 @@ export default function MyOrganizationPage() {
               <p className="text-sm font-medium">
                 {search ? "No members match your search" : "No members yet"}
               </p>
-              <p className="text-sm text-zinc-500 dark:text-zinc-400">
+              <p className="text-sm text-zinc-500">
                 {search ? "Try a different name or email." : "Add your first teammate to get started."}
               </p>
             </div>
@@ -272,15 +272,15 @@ export default function MyOrganizationPage() {
                     <div
                       className={`flex flex-wrap items-center gap-3 px-4 py-3 transition-colors ${
                         isOpen
-                          ? "bg-zinc-50/80 dark:bg-zinc-800/40"
-                          : "hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30"
+                          ? "bg-zinc-50/80/40 dark:bg-zinc-800/50"
+                          : "hover:bg-zinc-50/70/30/50 dark:hover:bg-zinc-800/50"
                       }`}
                     >
                       <button
                         onClick={() => toggleUser(u)}
                         aria-expanded={isOpen}
                         aria-label={`${isOpen ? "Hide" : "Show"} consumption for ${u.name}`}
-                        className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-zinc-950/5 text-xs font-semibold text-zinc-600 transition-transform duration-200 hover:bg-zinc-950/10 dark:bg-white/10 dark:text-zinc-300 dark:hover:bg-white/20"
+                        className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-zinc-950/5 text-xs font-semibold text-zinc-600 transition-transform duration-200 hover:bg-zinc-950/10 dark:bg-white/10 dark:hover:bg-white/20 dark:text-zinc-400"
                       >
                         {u.name.split(" ").map((p) => p[0]).slice(0, 2).join("").toUpperCase()}
                       </button>
@@ -289,7 +289,7 @@ export default function MyOrganizationPage() {
                           <span className="truncate text-sm font-medium">{u.name}</span>
                           {isSelf && <span className="text-xs text-zinc-400">(you)</span>}
                         </span>
-                        <span className="block truncate text-xs text-zinc-500 dark:text-zinc-400">{u.email}</span>
+                        <span className="block truncate text-xs text-zinc-500">{u.email}</span>
                       </span>
                       <Badge className="hidden sm:inline-flex capitalize">
                         {u.role === "org_admin" && <ShieldCheck className="size-3" />}
@@ -298,7 +298,7 @@ export default function MyOrganizationPage() {
                       </Badge>
                       <button
                         onClick={() => toggleUser(u)}
-                        className="cursor-pointer rounded-md p-1.5 text-zinc-400 transition-all duration-200 hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-300"
+                        className="cursor-pointer rounded-md p-1.5 text-zinc-400 transition-all duration-200 hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-300/70"
                         aria-label={`${isOpen ? "Collapse" : "Expand"} ${u.name}`}
                       >
                         <ChevronDown className={`size-4 transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`} />
@@ -324,8 +324,8 @@ export default function MyOrganizationPage() {
                       )}
                     </div>
                     {isOpen && (
-                      <div className="animate-in fade-in slide-in-from-top-1 duration-200 ease-out-soft border-t border-zinc-100 bg-zinc-50/50 px-4 py-5 dark:border-zinc-800/70 dark:bg-zinc-800/40 sm:px-6">
-                        <p className="mb-3 text-xs font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                      <div className="animate-in fade-in slide-in-from-top-1 duration-200 ease-out-soft border-t border-zinc-100 bg-zinc-50/50 px-4 py-5 dark:border-zinc-800/70/40 sm:px-6 dark:bg-zinc-800/50">
+                        <p className="mb-3 text-xs font-medium uppercase tracking-wider text-zinc-4000">
                           {u.name}&apos;s consumption · {presetLabel.toLowerCase()}
                         </p>
                         {detailLoading === u.id && userDetail[u.id] === undefined ? (
@@ -343,14 +343,14 @@ export default function MyOrganizationPage() {
             </ul>
           )}
           {!loading && !error && data && data.total > PAGE_SIZE && (
-            <div className="flex items-center justify-between border-t border-zinc-200/70 px-4 py-3 dark:border-zinc-800/70">
-              <p className="text-sm text-zinc-500 dark:text-zinc-400">{data.total} members</p>
+            <div className="flex items-center justify-between border-t border-zinc-200/70 px-4 py-3 dark:border-zinc-800/70 dark:border-zinc-700">
+              <p className="text-sm text-zinc-500">{data.total} members</p>
               <div className="flex items-center gap-2">
                 <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage(page - 1)} className="cursor-pointer disabled:cursor-not-allowed">
                   <ChevronLeft className="size-4" />
                   Prev
                 </Button>
-                <span className="px-2 text-sm tabular-nums text-zinc-600 dark:text-zinc-300">
+                <span className="px-2 text-sm tabular-nums text-zinc-600 dark:text-zinc-400">
                   {page} of {totalPages}
                 </span>
                 <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage(page + 1)} className="cursor-pointer disabled:cursor-not-allowed">
@@ -387,11 +387,11 @@ export default function MyOrganizationPage() {
             <DialogClose onClose={() => { setResetUser(null); setCreds(null); }} />
             {creds ? (
               <div className="space-y-4">
-                <div className="rounded-xl bg-zinc-50 px-4 py-3 dark:bg-zinc-800/50">
+                <div className="rounded-xl bg-zinc-50 px-4 py-3/50 dark:bg-zinc-800/50">
                   <p className="text-xs font-medium uppercase tracking-wider text-zinc-400">Email</p>
                   <p className="mt-0.5 text-sm font-medium">{creds.email}</p>
                 </div>
-                <div className="rounded-xl bg-zinc-50 px-4 py-3 dark:bg-zinc-800/50">
+                <div className="rounded-xl bg-zinc-50 px-4 py-3/50 dark:bg-zinc-800/50">
                   <p className="text-xs font-medium uppercase tracking-wider text-zinc-400">Temporary password</p>
                   <p className="mt-0.5 flex items-center gap-2 font-mono text-sm font-medium">
                     {creds.temporaryPassword}
@@ -517,7 +517,7 @@ function AddUserDialog({
                 className={`rounded-lg border px-3 py-2 text-sm capitalize transition-colors cursor-pointer ${
                   role === r
                     ? "border-zinc-950 bg-zinc-950 text-zinc-50 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-950"
-                    : "border-zinc-200 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                    : "border-zinc-200 hover:bg-zinc-50 dark:border-zinc-700/50 dark:hover:bg-zinc-800/50"
                 }`}
               >
                 {r.replace("_", " ")}

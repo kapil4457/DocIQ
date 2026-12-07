@@ -105,7 +105,7 @@ export default function LoginPage() {
               {loading ? "Logging in…" : "Log in"}
             </Button>
           </form>
-          <p className="mt-5 text-center text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-5 text-center text-sm text-zinc-500">
             Accounts are created by your organization&apos;s administrator.
           </p>
         </CardContent>

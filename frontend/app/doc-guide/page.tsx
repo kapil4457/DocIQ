@@ -76,8 +76,8 @@ export default function DocGuidePage() {
         </p>
       </div>
 
-      <section className="mb-8 rounded-xl border border-zinc-200/80 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-800/50">
-        <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+      <section className="mb-8 rounded-xl border border-zinc-200/80 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
+        <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-zinc-500">
           <Upload className="size-4" />
           All file types
         </h2>
@@ -116,14 +116,14 @@ export default function DocGuidePage() {
       </section>
 
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-500">
           Per file type
         </h2>
         <div className="grid gap-3 sm:grid-cols-2">
           {FILE_TYPES.map((t) => (
             <div
               key={t.ext}
-              className="hover-lift rounded-xl border border-zinc-200/80 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-800/50"
+              className="hover-lift rounded-xl border border-zinc-200/80 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="rounded-md bg-zinc-950 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950">
@@ -139,7 +139,7 @@ export default function DocGuidePage() {
                   </li>
                 ))}
               </ul>
-              <p className="mt-2 text-xs leading-relaxed text-zinc-500 dark:text-zinc-500">
+              <p className="mt-2 text-xs leading-relaxed text-zinc-5000">
                 <span className="font-medium text-zinc-600 dark:text-zinc-400">Tip:</span>{" "}
                 {t.tips[0]}
               </p>
@@ -148,7 +148,7 @@ export default function DocGuidePage() {
         </div>
       </section>
 
-      <section className="mt-8 flex flex-col items-start gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50 p-5 sm:flex-row sm:items-center sm:justify-between dark:border-zinc-800 dark:bg-zinc-800/40">
+      <section className="mt-8 flex flex-col items-start gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50 p-5 sm:flex-row sm:items-center sm:justify-between dark:border-zinc-800/40 dark:bg-zinc-800/50 dark:border-zinc-700">
         <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
           Every file is scanned for malware and screened automatically before
           processing. Documents that do not pass the checks are not made

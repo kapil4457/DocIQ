@@ -132,7 +132,7 @@ export function RangeFilter({
                     className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-sm transition-colors ${
                       active
                         ? "bg-zinc-950 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-950"
-                        : "text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                        : "text-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 dark:text-zinc-300"
                     }`}
                   >
                     {p.label}

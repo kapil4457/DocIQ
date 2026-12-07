@@ -57,7 +57,7 @@ export function ReviewActionsPanel({ documentId }: { documentId: string }) {
   }, [documentId, load]);
 
   return (
-    <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/30">
+    <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 p-3 dark:border-zinc-800/30 dark:bg-zinc-800/50 dark:border-zinc-700">
       <p className="mb-2 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
         <ShieldAlert className="size-3.5" />
         Ingestion review actions
@@ -72,7 +72,7 @@ export function ReviewActionsPanel({ documentId }: { documentId: string }) {
           <Loader2 className="size-3.5 animate-spin" /> Loading…
         </div>
       ) : actions.length === 0 ? (
-        <p className="text-xs text-zinc-500 dark:text-zinc-400">No review actions for this document.</p>
+        <p className="text-xs text-zinc-500">No review actions for this document.</p>
       ) : (
         <ul className="space-y-2">
           {actions.map((a) => (
@@ -82,20 +82,20 @@ export function ReviewActionsPanel({ documentId }: { documentId: string }) {
             >
               <div className="min-w-0">
                 <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
-                  <span className="font-mono text-zinc-600 dark:text-zinc-300">{a.action_type}</span>
+                  <span className="font-mono text-zinc-600 dark:text-zinc-400">{a.action_type}</span>
                   {a.page_no !== null && <span className="text-zinc-400">page {a.page_no}</span>}
                   <Badge
                     className={
                       a.status === "pending"
                         ? "rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-900/50 dark:text-amber-300"
-                        : "rounded-full bg-zinc-200/70 px-2 py-0.5 text-[10px] font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
+                        : "rounded-full bg-zinc-200/70 px-2 py-0.5 text-[10px] font-semibold text-zinc-600 dark:text-zinc-400"
                     }
                   >
                     {a.status}
                   </Badge>
                 </p>
                 {a.reason && (
-                  <p className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400" title={a.reason}>
+                  <p className="mt-0.5 truncate text-[11px] text-zinc-500" title={a.reason}>
                     {a.reason}
                   </p>
                 )}

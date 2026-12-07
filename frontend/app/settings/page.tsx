@@ -152,18 +152,18 @@ export default function SettingsPage() {
       <div className="flex items-center gap-2.5">
         <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
       </div>
-      <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+      <p className="mt-1 text-sm text-zinc-500">
         Personal integrations for your account.
       </p>
 
-      <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800/50">
+      <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800 dark:border-zinc-700">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-4 dark:border-zinc-800/70">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Plug className="size-4 text-zinc-400" />
               MCP servers
             </h2>
-            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+            <p className="mt-0.5 text-xs text-zinc-500">
               Connect remote MCP (Model Context Protocol) servers. Their tools become
               available to Dox in all your conversations, across every workspace.
             </p>
@@ -175,7 +175,7 @@ export default function SettingsPage() {
             className={`flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed ${
               enabled
                 ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-400"
-                : "border-zinc-200 bg-zinc-50 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                : "border-zinc-200 bg-zinc-50 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700/60 dark:hover:bg-zinc-800 dark:bg-zinc-800/50"
             }`}
             title={!hasConfig ? "Save a configuration first" : undefined}
           >
@@ -194,7 +194,7 @@ export default function SettingsPage() {
           <div className="flex items-center justify-between">
             <label htmlFor="mcp-config" className="text-sm font-medium">
               Configuration
-              <span className="ml-2 text-xs font-normal text-zinc-400 dark:text-zinc-500">
+              <span className="ml-2 text-xs font-normal text-zinc-4000">
                 Claude-style · one config per account · HTTP/SSE servers only
               </span>
             </label>
@@ -206,7 +206,7 @@ export default function SettingsPage() {
                   setTimeout(() => setCopied(false), 1500);
                 } catch {}
               }}
-              className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+              className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200/70"
             >
               {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
               {copied ? "Copied" : "Insert sample"}
@@ -219,7 +219,7 @@ export default function SettingsPage() {
             spellCheck={false}
             rows={12}
             placeholder={SAMPLE_CONFIG}
-            className="w-full resize-y rounded-xl border border-zinc-200 bg-zinc-50/50 p-3.5 font-mono text-xs leading-relaxed outline-none transition-colors focus:border-zinc-400 dark:border-zinc-700 dark:bg-zinc-950/40 dark:focus:border-zinc-500"
+            className="w-full resize-y rounded-xl border border-zinc-200 bg-zinc-50/50 p-3.5 font-mono text-xs leading-relaxed outline-none transition-colors focus:border-zinc-400 dark:border-zinc-700 dark:bg-zinc-950/40 dark:focus:border-zinc-500 dark:bg-zinc-800/50"
           />
           {(clientError || error) && (
             <p className="rounded-lg bg-red-50 px-3 py-2 font-mono text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
@@ -227,7 +227,7 @@ export default function SettingsPage() {
             </p>
           )}
           <div className="flex items-center justify-between gap-3 pt-1">
-            <p className="text-[11px] text-zinc-400 dark:text-zinc-500">
+            <p className="text-[11px] text-zinc-4000">
               Saving replaces your previous configuration. Use the toggle to turn MCP
               tool access on or off account-wide without deleting the config.
             </p>

@@ -144,9 +144,9 @@ export default function AiGatewaysPage() {
   if (!isSuperAdmin) {
     return (
       <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-10">
-        <div className="rounded-lg border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-800/50">
+        <div className="rounded-lg border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
           <h1 className="text-lg font-semibold">AI Gateways</h1>
-          <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-2 text-sm text-zinc-500">
             Only platform super admins can manage AI gateways and model configuration.
           </p>
         </div>
@@ -162,7 +162,7 @@ export default function AiGatewaysPage() {
             <Plug className="size-6 text-zinc-400" />
             AI Gateways
           </h1>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-1 text-sm text-zinc-500">
             Configure gateways (URL + API key), their model catalogs and prices,
             and the per-gateway task chains used for every AI call.
           </p>
@@ -179,10 +179,10 @@ export default function AiGatewaysPage() {
       ) : (
         <div className="mt-8 space-y-4">
           {gateways.map((g) => (
-            <div key={g.id} className="overflow-hidden rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-800/50">
+            <div key={g.id} className="overflow-hidden rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
               <button
                 type="button"
-                className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+                className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-zinc-50/50/50 dark:hover:bg-zinc-800/50"
                 onClick={() => toggleGateway(g.id)}
                 aria-expanded={!!expanded[g.id]}
               >
@@ -245,7 +245,7 @@ function OrgModelConfigSection({ orgs, selectedOrg, onSelectOrg, chains, allMode
             <Building2 className="size-4.5 text-zinc-400" />
             Organization model config
           </h2>
-          <p className="mt-0.5 text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-0.5 text-sm text-zinc-500">
             Per-org task chains · orgs without an override use the global chains.
           </p>
         </div>
@@ -259,7 +259,7 @@ function OrgModelConfigSection({ orgs, selectedOrg, onSelectOrg, chains, allMode
         />
       </div>
       {!selectedOrg ? (
-        <p className="text-sm text-zinc-500 dark:text-zinc-400">No organizations yet.</p>
+        <p className="text-sm text-zinc-500">No organizations yet.</p>
       ) : (
         <div className="space-y-3">
           {(chains.length ? chains : [
@@ -314,7 +314,7 @@ function OrgTaskChainRow({ orgId, task, allModels, run, saving, onChanged }: {
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-800/50">
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
       <Badge>{task.task}</Badge>
       <Badge className={task.source === "org" ? "" : "opacity-70"}>
         {task.source === "org" ? "org override" : "global default"}
@@ -480,7 +480,7 @@ function GatewayDetail({ gateway, detail, onRefresh, onDetailChanged, run, savin
         </div>
       </div>
       {editing ? (
-        <div className="flex flex-wrap items-end gap-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+        <div className="flex flex-wrap items-end gap-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800 dark:border-zinc-700">
           <div><Label className="text-[11px]">Display name</Label><Input className="w-40" value={form.displayName} onChange={(e) => setForm({ ...form, displayName: e.target.value })} /></div>
           <div><Label className="text-[11px]">Base URL</Label><Input className="w-56" value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="https://api.example.com/v1" /></div>
           <div><Label className="text-[11px]">API key {gateway.hasApiKey ? "(leave blank to keep)" : ""}</Label><Input className="w-48" type="password" value={form.apiKey} onChange={(e) => setForm({ ...form, apiKey: e.target.value })} placeholder={gateway.hasApiKey ? "•••••• stored" : "sk-…"} /></div>
@@ -518,7 +518,7 @@ function GatewayDetail({ gateway, detail, onRefresh, onDetailChanged, run, savin
                              onChange={(e) => setModelForm({ ...modelForm, displayName: e.target.value })} />
                     </td>
                     <td className="py-1.5">
-                      <select aria-label="Model type" className="rounded-md border border-zinc-200 bg-white px-2 py-1 dark:border-zinc-700 dark:bg-zinc-800/50"
+                      <select aria-label="Model type" className="rounded-md border border-zinc-200 bg-white px-2 py-1 dark:border-zinc-700 dark:bg-zinc-800"
                               value={modelForm.modality}
                               onChange={(e) => {
                                 const value = e.target.value;
@@ -569,7 +569,7 @@ function GatewayDetail({ gateway, detail, onRefresh, onDetailChanged, run, savin
                     <td className="py-1.5 text-center">
                       <button
                         type="button"
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${m.allowed ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300" : "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"}`}
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${m.allowed ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300" : "bg-zinc-200 text-zinc-600 dark:text-zinc-400"}`}
                         onClick={() => run(`allowed:${m.id}`, () => setModelAllowed(m.id, !m.allowed), m.allowed ? "Model disallowed" : "Model allowed").then(onDetailChanged)}
                       >
                         {m.allowed ? "allowed" : "blocked"}
@@ -642,7 +642,7 @@ function AddModelRow({ gatewayId, run, saving, onDetailChanged }: {
     );
   }
   return (
-    <div className="mt-2 flex flex-wrap items-end gap-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+    <div className="mt-2 flex flex-wrap items-end gap-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800 dark:border-zinc-700">
       <div><Label className="text-[11px]">Model ID</Label><Input className="w-48" value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder="vendor/model-name" /></div>
       <div><Label className="text-[11px]">Display name</Label><Input className="w-40" value={form.displayName} onChange={(e) => setForm({ ...form, displayName: e.target.value })} placeholder="Shown in UI" /></div>
       <div><Label className="text-[11px]">Input $/1M</Label><Input className="w-24" inputMode="decimal" value={form.inputPerM} onChange={(e) => setForm({ ...form, inputPerM: e.target.value })} placeholder="0.10" /></div>
@@ -669,7 +669,7 @@ function NewGatewayButton({ onSaved, run, saving }: {
   const key = "gateway:new";
 
   return open ? (
-    <div className="flex flex-wrap items-end gap-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+    <div className="flex flex-wrap items-end gap-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800 dark:border-zinc-700">
       <div><Label className="text-[11px]">Name (id)</Label><Input className="w-36" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="openrouter" /></div>
       <div><Label className="text-[11px]">Display name</Label><Input className="w-40" value={form.displayName} onChange={(e) => setForm({ ...form, displayName: e.target.value })} placeholder="OpenRouter" /></div>
       <div><Label className="text-[11px]">Base URL</Label><Input className="w-56" value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="https://openrouter.ai/api/v1" /></div>

@@ -161,7 +161,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
     return (
       <main className="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
         <FileText className="size-10 text-zinc-300 dark:text-zinc-600" />
-        <p className="text-sm text-zinc-500 dark:text-zinc-400">{workspaceError}</p>
+        <p className="text-sm text-zinc-500">{workspaceError}</p>
         <Button variant="outline" size="sm" onClick={() => router.push("/workspaces")}>
           Back to workspaces
         </Button>
@@ -179,7 +179,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
 
   return (
     <main className="mx-auto flex w-full max-w-3xl flex-1 animate-in fade-in duration-300 flex-col px-4 pb-0 self-stretch">
-      <div className="flex flex-wrap items-center gap-3 border-b border-zinc-200/70 py-3 dark:border-zinc-800/70">
+      <div className="flex flex-wrap items-center gap-3 border-b border-zinc-200/70 py-3 dark:border-zinc-800/70 dark:border-zinc-700">
         <Button variant="ghost" size="icon" onClick={() => router.push("/workspaces")} aria-label="Back to workspaces">
           <ArrowLeft className="size-4" />
         </Button>
@@ -237,10 +237,10 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
         ) : conversations.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center py-10 text-center">
             <span className="flex size-12 items-center justify-center rounded-2xl bg-zinc-950/5 dark:bg-white/10">
-              <MessageSquare className="size-6 text-zinc-500 dark:text-zinc-400" />
+              <MessageSquare className="size-6 text-zinc-500" />
             </span>
             <h3 className="mt-4 text-base font-semibold">No conversations yet</h3>
-            <p className="mt-1.5 max-w-sm text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="mt-1.5 max-w-sm text-sm text-zinc-500">
               Start one and Dox will answer questions about this
               workspace&apos;s documents — with citations from the latest
               available versions.
@@ -252,7 +252,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
               <li key={c.id}>
                 <Link
                   href={`/chat/${c.id}`}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-800/50 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
+                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:hover:border-zinc-700/60 dark:bg-zinc-800 dark:border-zinc-700 dark:hover:bg-zinc-800/50 dark:hover:border-zinc-600"
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
                     <MessageSquare className="size-4 shrink-0 text-zinc-400" />
@@ -260,7 +260,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
                       <span className="block truncate text-sm font-medium text-zinc-950 dark:text-zinc-50">
                         {c.title}
                       </span>
-                      <span className="block text-xs text-zinc-500 dark:text-zinc-400">
+                      <span className="block text-xs text-zinc-500">
                         {new Date(c.created_at).toLocaleString()}
                       </span>
                     </span>
@@ -352,7 +352,7 @@ function WorkspaceMenu({
             onClose();
             onShare();
           }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+          className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer/70"
         >
           <Users className="size-4 text-zinc-400" />
           Members
@@ -364,7 +364,7 @@ function WorkspaceMenu({
                 onClose();
                 onRename();
               }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer/70"
             >
               <Pencil className="size-4 text-zinc-400" />
               Rename
@@ -538,13 +538,13 @@ function ShareDialog({
         ) : (
           <ul className="max-h-64 space-y-1 overflow-y-auto">
             {members.map((m) => (
-              <li key={m.id} className="flex items-center gap-3 rounded-xl px-3 py-2 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 transition-colors">
-                <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-zinc-950/5 text-[11px] font-semibold text-zinc-600 dark:bg-white/10 dark:text-zinc-300">
+              <li key={m.id} className="flex items-center gap-3 rounded-xl px-3 py-2 hover:bg-zinc-50/50 transition-colors/50 dark:hover:bg-zinc-800/50">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-zinc-950/5 text-[11px] font-semibold text-zinc-600 dark:bg-white/10 dark:text-zinc-400">
                   {m.name.split(" ").map((p) => p[0]).slice(0, 2).join("").toUpperCase()}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-medium">{m.name}</span>
-                  <span className="block truncate text-xs text-zinc-500 dark:text-zinc-400">{m.email}</span>
+                  <span className="block truncate text-xs text-zinc-500">{m.email}</span>
                 </span>
                 {m.isCreator ? (
                   <Badge>creator</Badge>
@@ -804,8 +804,8 @@ function UploadDialog({
         <label
           className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors ${
             items.length > 0
-              ? "border-zinc-950/20 bg-zinc-50 dark:border-zinc-100/20 dark:bg-zinc-800/40"
-              : "border-zinc-200 hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:border-zinc-600 dark:hover:bg-zinc-800/40"
+              ? "border-zinc-950/20 bg-zinc-50 dark:border-zinc-100/20/40 dark:bg-zinc-800/50"
+              : "border-zinc-200 hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:border-zinc-600/40/50 dark:hover:bg-zinc-800/50"
           }`}
         >
           <input
@@ -847,7 +847,7 @@ function UploadDialog({
           return (
             <div
               key={index}
-              className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/40"
+              className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800/40 dark:bg-zinc-800/50 dark:border-zinc-700"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-zinc-950 dark:text-zinc-50">
@@ -875,7 +875,7 @@ function UploadDialog({
                   id={`ws-doc-version-${index}`}
                   value={item.versionOf}
                   onChange={(e) => setVersionTarget(index, e.target.value)}
-                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50 cursor-pointer"
+                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50 cursor-pointer dark:border-zinc-700"
                 >
                   <option value="new">New document</option>
                   {existingDocs
@@ -992,7 +992,7 @@ function FailureDetailDialog({
             <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">Details</p>
             <ul className="space-y-1">
               {details.map((d, i) => (
-                <li key={i} className="flex items-start gap-2 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-300">
+                <li key={i} className="flex items-start gap-2 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-700/60 dark:text-zinc-300 dark:bg-zinc-800/50">
                   <span className="mt-1 size-1.5 shrink-0 rounded-full bg-zinc-400" />
                   <span className="font-mono">{d}</span>
                 </li>
@@ -1000,7 +1000,7 @@ function FailureDetailDialog({
             </ul>
           </div>
         )}
-        <div className="rounded-lg bg-zinc-50 px-3 py-2.5 text-xs text-zinc-500 dark:bg-zinc-800/40 dark:text-zinc-400">
+        <div className="rounded-lg bg-zinc-50 px-3 py-2.5 text-xs text-zinc-500/40 dark:bg-zinc-800/50">
           This file was not promoted to your knowledge base. Upload a corrected version as a new version of this document.
         </div>
         <div className="flex justify-end">
@@ -1172,11 +1172,11 @@ function DocumentsPanel({
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto">
       <div className="absolute inset-0 bg-zinc-950/40 backdrop-blur-sm animate-in fade-in duration-200" onClick={onClose} />
-      <div className="relative z-10 w-full max-w-3xl rounded-2xl border border-zinc-200/80 bg-white shadow-xl animate-in slide-up-fade duration-300 ease-out-soft dark:border-zinc-800 dark:bg-zinc-800/50">
-        <div className="flex items-center justify-between border-b border-zinc-200/70 px-5 py-4 dark:border-zinc-800/70">
+      <div className="relative z-10 w-full max-w-3xl rounded-2xl border border-zinc-200/80 bg-white shadow-xl animate-in slide-up-fade duration-300 ease-out-soft dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
+        <div className="flex items-center justify-between border-b border-zinc-200/70 px-5 py-4 dark:border-zinc-800/70 dark:border-zinc-700">
           <div>
             <h2 className="text-base font-semibold tracking-tight">Workspace documents</h2>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            <p className="text-xs text-zinc-500">
               {total} {total === 1 ? "document" : "documents"} · click a row to see its version trail
             </p>
           </div>
@@ -1196,12 +1196,12 @@ function DocumentsPanel({
             <div className="flex flex-col items-center gap-2 py-14 text-center">
               <FileText className="size-8 text-zinc-300 dark:text-zinc-600" />
               <p className="text-sm font-medium">No documents yet</p>
-              <p className="text-sm text-zinc-500 dark:text-zinc-400">Use the Upload button to add the first one.</p>
+              <p className="text-sm text-zinc-500">Use the Upload button to add the first one.</p>
             </div>
           ) : (
             <div className="overflow-x-auto"><table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-zinc-200/70 text-left text-xs uppercase tracking-wider text-zinc-400 dark:border-zinc-800/70">
+                <tr className="border-b border-zinc-200/70 text-left text-xs uppercase tracking-wider text-zinc-400 dark:border-zinc-800/70 dark:border-zinc-700">
                   <th className="px-3 py-2.5 font-medium">Document</th>
                   <th className="px-3 py-2.5 font-medium">Versions</th>
                   <th className="px-3 py-2.5 text-right font-medium">Actions</th>
@@ -1246,14 +1246,14 @@ function DocumentsPanel({
         )}
 
         {total > PAGE_SIZE && (
-          <div className="flex items-center justify-between border-t border-zinc-200/70 px-5 py-3 dark:border-zinc-800/70">
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">{total} total</p>
+          <div className="flex items-center justify-between border-t border-zinc-200/70 px-5 py-3 dark:border-zinc-800/70 dark:border-zinc-700">
+            <p className="text-sm text-zinc-500">{total} total</p>
             <div className="flex items-center gap-2">
               <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage(page - 1)}>
                 <ChevronLeft className="size-4" />
                 Prev
               </Button>
-              <span className="px-2 text-sm tabular-nums text-zinc-600 dark:text-zinc-300">
+              <span className="px-2 text-sm tabular-nums text-zinc-600 dark:text-zinc-400">
                 {page} of {totalPages}
               </span>
               <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage(page + 1)}>
@@ -1316,7 +1316,7 @@ function DocumentRow({
   return (
     <>
       <tr
-        className={`border-b border-zinc-100 cursor-pointer transition-colors hover:bg-zinc-50/70 dark:border-zinc-800/50 dark:hover:bg-zinc-800/30 ${expanded ? "bg-zinc-50/70 dark:bg-zinc-800/30" : ""}`}
+        className={`border-b border-zinc-100 cursor-pointer transition-colors hover:bg-zinc-50/70 dark:border-zinc-800/50 dark:hover:bg-zinc-800/30 ${expanded ? "bg-zinc-50/70/30 dark:bg-zinc-800/50" : ""}`}
         onClick={onToggle}
       >
         <td className="px-3 py-3">
@@ -1325,7 +1325,7 @@ function DocumentRow({
             <FileText className="size-4 shrink-0 text-zinc-400" />
             <div className="min-w-0">
               <p className="truncate font-medium">{doc.name}</p>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              <p className="text-xs text-zinc-500">
                 by {doc.uploadedByName ?? "Unknown"} · {new Date(doc.createdAt).toLocaleDateString()}
               </p>
             </div>
@@ -1361,7 +1361,7 @@ function DocumentRow({
       {expanded && (
         <tr className="border-b border-zinc-100 dark:border-zinc-800/50">
           <td colSpan={3} className="px-3 pb-4 pt-1">
-            <div className="ml-6 max-h-56 overflow-y-auto rounded-xl border border-zinc-200/70 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/30">
+            <div className="ml-6 max-h-56 overflow-y-auto rounded-xl border border-zinc-200/70 bg-zinc-50/60 p-3 dark:border-zinc-800/30 dark:bg-zinc-800/50 dark:border-zinc-700">
               <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
                 Version trail · newest first
               </p>
@@ -1408,7 +1408,7 @@ function DocumentRow({
                           v.status === "processing" || v.status === "ingesting" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300" :
                           v.status === "pending" ? "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300" :
                           v.status === "quarantined" ? "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300" :
-                          "bg-zinc-100 text-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-300"
+                          "bg-zinc-100 text-zinc-700/50 dark:text-zinc-300 dark:bg-zinc-800/70"
                         )}>
                           {v.status === "available" ? "Ready" :
                            v.status === "uploaded" ? "Uploaded" :
@@ -1422,7 +1422,7 @@ function DocumentRow({
                            v.status === "quarantined" ? "Quarantined" : "Aborted"}
                         </Badge>
                       </p>
-                      <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <p className="mt-0.5 text-[11px] text-zinc-500">
                         {v.uploadedByName ?? "Unknown"} · {new Date(v.createdAt).toLocaleString()}
                         {v.fileSize !== null && ` · ${formatFileSize(v.fileSize)}`}
                       </p>

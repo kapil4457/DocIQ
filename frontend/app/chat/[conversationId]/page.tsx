@@ -341,7 +341,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
         <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">
           {loadError}
         </p>
-        <p className="mt-3 text-sm text-zinc-500 dark:text-zinc-400">
+        <p className="mt-3 text-sm text-zinc-500">
           <Link href="/chat" className="underline">
             Back to conversations
           </Link>
@@ -359,7 +359,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
           <h1 className="truncate text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
             {conversationScope?.title ?? "Conversation"}
           </h1>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+          <p className="text-xs text-zinc-500">
             {conversationScope?.workspaceId ? "Workspace documents + global" : "Global documents"}
           </p>
         </div>
@@ -368,7 +368,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
             variant="ghost"
             size="sm"
             aria-label="Delete conversation"
-            className="cursor-pointer text-zinc-500 hover:bg-red-50 hover:text-red-600 dark:text-zinc-400 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+            className="cursor-pointer text-zinc-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
             onClick={() => setDeleteOpen(true)}
           >
             <Trash2 className="size-4" />
@@ -439,7 +439,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
         {visible.length === 0 && !pending && (
           <div className="mt-16 flex flex-col items-center gap-3 text-center">
             <Sparkles className="size-8 text-zinc-300 dark:text-zinc-700" />
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="text-sm text-zinc-500">
               Hi, I&apos;m Dox — ask me anything about your documents.
               Answers are grounded in the latest available versions with
               citations.
@@ -485,7 +485,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
                     onClick={() =>
                       setOpenThinking((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
                     }
-                    className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/70 px-2.5 py-1 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/70 px-2.5 py-1 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:hover:bg-zinc-800/70 dark:border-zinc-700"
                     aria-expanded={!!openThinking[m.id]}
                   >
                     <Sparkles className="size-3" />
@@ -506,7 +506,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
                   className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed break-words animate-in rise-in-sm duration-300 ease-out-soft ${
                     m.status === "failed"
                       ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
-                      : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-50"
+                      : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:text-zinc-50 dark:bg-zinc-800 dark:border-zinc-700"
                   }`}
                 >
                   <Markdown>{stripCitationMarkers(m.content)}</Markdown>
@@ -541,18 +541,20 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
                   )}
                 </div>
               </div>
+              {m.latency_ms !== null && (
+                <div className="pl-1">
+                  <span className="text-[10px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                    {(m.latency_ms / 1000).toFixed(1)}s
+                  </span>
+                </div>
+              )}
               {uniqueCitations.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 pl-1">
-                  {m.latency_ms !== null && (
-                    <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
-                      {(m.latency_ms / 1000).toFixed(1)}s
-                    </span>
-                  )}
                   <button
                     onClick={() =>
                       setSourcesState({ title: "Citations", citations })
                     }
-                    className="flex cursor-pointer items-center gap-1 rounded-full border border-zinc-200/80 px-2 py-0.5 text-[10px] text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                    className="flex cursor-pointer items-center gap-1 rounded-full border border-zinc-200/80 px-2 py-0.5 text-[10px] text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:hover:bg-zinc-800/70 dark:border-zinc-700"
                   >
                     <FileText className="size-3" />
                     Citations ({uniqueCitations.length})
@@ -565,7 +567,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
 
         {pending && (
           <div className="flex justify-start">
-            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-800/50">
+            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
               <button
                 type="button"
                 onClick={() => setLiveThinkingOpen((v) => !v)}
@@ -580,12 +582,12 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
                     <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
                   </span>
                 )}
-                <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-sm text-zinc-500 dark:text-zinc-400">
+                <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-sm text-zinc-500">
                   {liveSteps.length > 0 ? (
                     <>
                       <span className="align-middle">{liveSteps[liveSteps.length - 1].label}</span>
                       {liveSteps[liveSteps.length - 1].detail && (
-                        <span className="ml-1.5 text-zinc-400 dark:text-zinc-500">
+                        <span className="ml-1.5 text-zinc-4000">
                           · {liveSteps[liveSteps.length - 1].detail}
                         </span>
                       )}
@@ -606,7 +608,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
         )}
         {pending && liveAnswer && (
           <div className="flex justify-start">
-            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-2.5 text-sm leading-relaxed break-words dark:border-zinc-800 dark:bg-zinc-800/50">
+            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-2.5 text-sm leading-relaxed break-words dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
               <p className="mb-1 text-[10px] text-zinc-400">Draft · validating</p>
               <Markdown>{stripCitationMarkers(liveAnswer)}</Markdown>
             </div>
@@ -620,14 +622,14 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
             <button
               type="button"
               onClick={jumpToLatest}
-              className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-700 shadow-lg transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-700 shadow-lg transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800/50"
             >
               Response ready
               <ArrowDown className="size-3.5" />
             </button>
           </div>
         )}
-        <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white p-2 shadow-sm dark:border-zinc-800 dark:bg-zinc-800/50">
+        <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white p-2 shadow-sm dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
           <Input
             ref={inputRef}
             placeholder="Ask about your documents…"
@@ -685,7 +687,7 @@ function ThinkingTimeline({ steps, active = false }: { steps: AgentStep[]; activ
             <p className="leading-snug text-zinc-700 dark:text-zinc-300">
               {s.label}
               {s.detail && (
-                <span className="ml-1.5 break-all text-zinc-400 dark:text-zinc-500">
+                <span className="ml-1.5 break-all text-zinc-4000">
                   · {s.detail}
                 </span>
               )}
@@ -709,15 +711,15 @@ function DocumentFilter({
   onClear: () => void;
 }) {
   return (
-    <div className="mb-3 rounded-2xl border border-zinc-200/80 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-800/50">
+    <div className="mb-3 rounded-2xl border border-zinc-200/80 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-800 dark:border-zinc-700">
       <div className="mb-2 flex items-center justify-between">
-        <p className="text-xs font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+        <p className="text-xs font-medium uppercase tracking-wider text-zinc-4000">
           Search scope
         </p>
         {selected.size > 0 && (
           <button
             onClick={onClear}
-            className="cursor-pointer text-xs text-zinc-500 underline hover:text-zinc-700 dark:text-zinc-400"
+            className="cursor-pointer text-xs text-zinc-500 underline hover:text-zinc-700"
           >
             Clear ({selected.size} selected)
           </button>
@@ -738,7 +740,7 @@ function DocumentFilter({
                 className={`flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors ${
                   active
                     ? "border-zinc-950 bg-zinc-950 text-zinc-50 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-950"
-                    : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                    : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700/50 dark:text-zinc-400 dark:hover:bg-zinc-800/50"
                 }`}
               >
                 <FileText className="size-3" />
@@ -748,7 +750,7 @@ function DocumentFilter({
           })}
         </div>
       )}
-      <p className="mt-2 text-[11px] text-zinc-400 dark:text-zinc-500">
+      <p className="mt-2 text-[11px] text-zinc-4000">
         {selected.size === 0
           ? "All documents in scope are searched."
           : `Restricted to ${selected.size} selected document${selected.size === 1 ? "" : "s"}.`}

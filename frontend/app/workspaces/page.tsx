@@ -67,7 +67,7 @@ export default function WorkspacesPage() {
       <div className="flex items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Your workspaces</h1>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-1 text-sm text-zinc-500">
             Pick up any conversation where you left off.
           </p>
         </div>
@@ -120,14 +120,14 @@ export default function WorkspacesPage() {
                 >
                   <button
                     onClick={() => router.push(`/workspace/${ws.id}`)}
-                    className="group flex h-full w-full cursor-pointer flex-col gap-3 rounded-2xl border border-zinc-200/70 bg-white/60 p-4 text-left backdrop-blur-sm transition-all duration-300 hover:border-zinc-300 hover:bg-white hover:shadow-md hover:shadow-zinc-950/5 hover:-translate-y-0.5 dark:border-zinc-800/70 dark:bg-zinc-800/50 dark:hover:border-zinc-700 dark:hover:bg-zinc-900 dark:hover:shadow-black/30"
+                    className="group flex h-full w-full cursor-pointer flex-col gap-3 rounded-2xl border border-zinc-200/70 bg-white/60 p-4 text-left backdrop-blur-sm transition-all duration-300 hover:border-zinc-300 hover:bg-white hover:shadow-md hover:shadow-zinc-950/5 hover:-translate-y-0.5 dark:border-zinc-800/70 dark:hover:border-zinc-700 dark:hover:bg-zinc-900 dark:hover:shadow-black/30 dark:bg-zinc-800 dark:border-zinc-700 dark:hover:border-zinc-600"
                   >
-                    <span className="flex size-10 items-center justify-center rounded-xl bg-zinc-950/5 text-zinc-600 transition-colors group-hover:bg-zinc-950 group-hover:text-zinc-50 dark:bg-white/10 dark:text-zinc-300 dark:group-hover:bg-zinc-100 dark:group-hover:text-zinc-950">
+                    <span className="flex size-10 items-center justify-center rounded-xl bg-zinc-950/5 text-zinc-600 transition-colors group-hover:bg-zinc-950 group-hover:text-zinc-50 dark:bg-white/10 dark:group-hover:bg-zinc-100 dark:group-hover:text-zinc-950 dark:text-zinc-400">
                       <MessageSquare className="size-5" />
                     </span>
                     <span className="min-w-0">
                       <span className="block truncate font-medium">{ws.name}</span>
-                      <span className="mt-1 flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+                      <span className="mt-1 flex items-center gap-1.5 text-xs text-zinc-500">
                         <Users className="size-3" />
                         {ws.memberCount} {ws.memberCount === 1 ? "member" : "members"}
                       </span>
@@ -162,8 +162,8 @@ function Pagination({
   onPageChange: (p: number) => void;
 }) {
   return (
-    <div className="mt-8 flex items-center justify-between border-t border-zinc-200/70 pt-4 dark:border-zinc-800/70">
-      <p className="text-sm text-zinc-500 dark:text-zinc-400">
+    <div className="mt-8 flex items-center justify-between border-t border-zinc-200/70 pt-4 dark:border-zinc-800/70 dark:border-zinc-700">
+      <p className="text-sm text-zinc-500">
         {total} {total === 1 ? "workspace" : "workspaces"}
       </p>
       <div className="flex items-center gap-2">
@@ -171,7 +171,7 @@ function Pagination({
           <ChevronLeft className="size-4" />
           Prev
         </Button>
-        <span className="px-2 text-sm text-zinc-600 tabular-nums dark:text-zinc-300">
+        <span className="px-2 text-sm text-zinc-600 tabular-nums dark:text-zinc-400">
           {page} of {totalPages}
         </span>
         <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => onPageChange(page + 1)} className="cursor-pointer disabled:cursor-not-allowed">
@@ -195,12 +195,12 @@ function EmptyState({
   action: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center rounded-2xl border border-dashed border-zinc-300 px-6 py-20 text-center dark:border-zinc-700">
-      <span className="flex size-12 items-center justify-center rounded-2xl bg-zinc-950/5 text-zinc-500 dark:bg-white/10 dark:text-zinc-400">
+    <div className="flex flex-col items-center rounded-2xl border border-dashed border-zinc-300 px-6 py-20 text-center dark:border-zinc-600">
+      <span className="flex size-12 items-center justify-center rounded-2xl bg-zinc-950/5 text-zinc-500 dark:bg-white/10">
         <Icon className="size-6" />
       </span>
       <h2 className="mt-4 text-base font-semibold">{title}</h2>
-      <p className="mt-1.5 max-w-sm text-sm text-zinc-500 dark:text-zinc-400">{body}</p>
+      <p className="mt-1.5 max-w-sm text-sm text-zinc-500">{body}</p>
       <div className="mt-5">{action}</div>
     </div>
   );

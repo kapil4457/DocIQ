@@ -66,11 +66,11 @@ export function DropdownSelect({
           "focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500",
           open
             ? "border-blue-500 ring-1 ring-blue-500 dark:border-blue-400 dark:ring-blue-400"
-            : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-700 dark:hover:border-zinc-600",
-          "bg-white dark:bg-zinc-800/50"
+            : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-600",
+          "bg-white dark:bg-zinc-800"
         )}
       >
-        <span className={cn("truncate", selected ? "text-zinc-900 dark:text-zinc-100" : "text-zinc-400 dark:text-zinc-500")}>
+        <span className={cn("truncate", selected ? "text-zinc-900 dark:text-zinc-100" : "text-zinc-4000")}>
           {selected ? selected.label : placeholder}
         </span>
         <ChevronDown className={cn("size-4 shrink-0 text-zinc-400 transition-transform", open && "rotate-180")} aria-hidden />
@@ -85,7 +85,7 @@ export function DropdownSelect({
           )}
         >
           {options.length === 0 && (
-            <div className="px-3 py-2.5 text-sm text-zinc-500 dark:text-zinc-400">No options</div>
+            <div className="px-3 py-2.5 text-sm text-zinc-500">No options</div>
           )}
           {options.map((o) => {
             const active = o.value === value;
@@ -103,13 +103,13 @@ export function DropdownSelect({
                   "flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm",
                   active
                     ? "bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"
-                    : "text-zinc-700 hover:bg-zinc-50 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                    : "text-zinc-700 hover:bg-zinc-50 dark:text-zinc-300/50 dark:hover:bg-zinc-800/50"
                 )}
               >
                 <span className="min-w-0">
                   <span className="block truncate">{o.label}</span>
                   {o.hint && (
-                    <span className="block truncate text-[11px] text-zinc-500 dark:text-zinc-400">{o.hint}</span>
+                    <span className="block truncate text-[11px] text-zinc-500">{o.hint}</span>
                   )}
                 </span>
                 {active && <Check className="size-4 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden />}

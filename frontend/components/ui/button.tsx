@@ -22,9 +22,9 @@ const Button = React.forwardRef<
           default:
             "bg-zinc-950 text-zinc-50 shadow-sm hover:bg-zinc-800 dark:bg-zinc-50 dark:text-zinc-950 dark:hover:bg-zinc-200",
           outline:
-            "border border-zinc-200 bg-white/70 shadow-xs hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-800/50 dark:hover:bg-zinc-800 dark:hover:text-zinc-50 backdrop-blur-sm",
+            "border border-zinc-200 bg-white/70 shadow-xs hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-50 backdrop-blur-sm dark:bg-zinc-800 dark:border-zinc-700",
           ghost:
-            "hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-50",
+            "hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-50/70",
           destructive:
             "bg-red-600 text-white shadow-sm hover:bg-red-700 dark:bg-red-500 dark:hover:bg-red-600",
         }[variant],

@@ -38,7 +38,7 @@ function Dialog({ open, onOpenChange, children, contentClassName }: DialogProps 
         aria-modal="true"
         className={cn(
           "relative z-10 w-full max-w-md rounded-2xl border border-zinc-200/80 bg-white p-6 shadow-xl animate-in slide-up-fade duration-300 ease-out-soft dark:border-zinc-700 dark:bg-zinc-800",
-          "dark:border-zinc-700 dark:bg-zinc-800",
+          "dark:border-zinc-700",
           contentClassName
         )}
       >
@@ -58,7 +58,7 @@ function DialogTitle({ className, ...props }: React.ComponentProps<"h2">) {
 }
 
 function DialogDescription({ className, ...props }: React.ComponentProps<"p">) {
-  return <p className={cn("text-sm text-zinc-500 break-words dark:text-zinc-400", className)} {...props} />;
+  return <p className={cn("text-sm text-zinc-500 break-words", className)} {...props} />;
 }
 
 function DialogClose({ onClose }: { onClose: () => void }) {
@@ -66,7 +66,7 @@ function DialogClose({ onClose }: { onClose: () => void }) {
     <button
       onClick={onClose}
       aria-label="Close"
-      className="absolute right-4 top-4 rounded-md p-1 text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 dark:hover:text-zinc-200 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+      className="absolute right-4 top-4 rounded-md p-1 text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 dark:hover:text-zinc-200 dark:hover:bg-zinc-800 transition-colors cursor-pointer/70"
     >
       <X className="size-4" />
     </button>
