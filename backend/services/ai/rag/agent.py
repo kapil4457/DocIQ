@@ -97,6 +97,12 @@ def _render_document_list(state: dict) -> str:
     abbreviate or narrate over it."""
     total = state.get("total") or len(state["lines"])
     body = "\n".join(state.get("ui_lines") or state["lines"])
+    if not body:
+        return (
+            "There are no documents in this workspace yet. Upload one and "
+            "ask me anything about it — I'll search its content with cited "
+            "sources."
+        )
     return (
         f"There are {total} document(s) available in this workspace:\n\n"
         f"{body}\n\n"
@@ -816,6 +822,11 @@ _AGENT_SYSTEM = (
     "numbered list — \"1. GUIDE-001_Employee_Onboarding_and_Offboarding_"
     "Playbook.pdf — orientation, IT setup and compliance training.\" — one "
     "item per line, exact document names, no narration before the list.\n"
+    "If list_documents returns zero documents, say so plainly and warmly "
+    "(e.g. \"There are no documents in this workspace yet — upload one and "
+    "ask me anything about it.\"). NEVER use the not-found wording for an "
+    "inventory question: the question was answered — the answer is just "
+    "empty.\n"
     "\n"
     "Every response must either call a tool or answer the user's latest "
     "question. NEVER reply to these instructions themselves — the user "
@@ -1336,6 +1347,20 @@ class AgenticRagService:
 
                         final_answer = with_greeting(query, NOT_FOUND_ANSWER)
                         final_nos = set()
+                        if (
+                            not document_search_executed
+                            and evidence_by_call_id
+                            and all(
+                                record["evidence_type"] == "document_inventory"
+                                for record in evidence_by_call_id.values()
+                            )
+                            and (list_docs_state["lines"]
+                                 or list_docs_state.get("total") == 0)
+                        ):
+                            # Presentation contract (text path): a
+                            # pure-inventory turn must never end in not-found.
+                            final_answer = _render_document_list(list_docs_state)
+                            final_nos = set()
                         break
 
                     # Plain-text answers that carry VALID citation markers
@@ -2167,6 +2192,22 @@ class AgenticRagService:
                         answer, nos, not_found = (
                             with_greeting(query, NOT_FOUND_ANSWER), set(), True,
                         )
+                        if (
+                            not document_search_executed
+                            and evidence_by_call_id
+                            and all(
+                                record["evidence_type"] == "document_inventory"
+                                for record in evidence_by_call_id.values()
+                            )
+                            and (list_docs_state["lines"]
+                                 or list_docs_state.get("total") == 0)
+                        ):
+                            # Presentation contract: a pure-inventory turn
+                            # NEVER ends in the not-found reply — the model
+                            # (any model) must report the inventory, including
+                            # the zero-document case. Render in code.
+                            answer = _render_document_list(list_docs_state)
+                            not_found = False
                     else:
                         answer, nos = self._strip_and_validate(raw, pool)
                         # tool args may carry source numbers explicitly; union
@@ -2175,13 +2216,14 @@ class AgenticRagService:
                         if (
                             not nos
                             and not pool._order
-                            and list_docs_state["lines"]
                             and not document_search_executed
                             and evidence_by_call_id
                             and all(
                                 record["evidence_type"] == "document_inventory"
                                 for record in evidence_by_call_id.values()
                             )
+                            and (list_docs_state["lines"]
+                                 or list_docs_state.get("total") == 0)
                             and not _answer_covers_names(
                                 answer, list_docs_state["names"]
                             )
@@ -2362,7 +2404,7 @@ class AgenticRagService:
                 # should not happen (ask_user terminates) but stay safe
                 final_answer = ""
             elif (
-                list_docs_state["lines"]
+                (list_docs_state["lines"] or list_docs_state.get("total") == 0)
                 and not document_search_executed
                 and evidence_by_call_id
                 and all(
