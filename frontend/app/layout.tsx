@@ -50,7 +50,11 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="min-h-full flex flex-col bg-zinc-50 font-sans text-zinc-950 dark:bg-zinc-900 dark:text-zinc-50">
         <ToastProvider>
           <Navbar />
-          {children}
+          {/* Content sits in its own stacking layer above the footer: dropdown
+              menus positioned near the page bottom must never paint under it. */}
+          <div className="relative z-10 flex-1">
+            {children}
+          </div>
           <RateLimitBanner />
           <CreditsExhaustedBanner />
           <Footer />

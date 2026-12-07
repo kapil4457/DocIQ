@@ -151,16 +151,16 @@ export function RangeFilter({
                   value={customFrom}
                   max={customTo}
                   onChange={(e) => setCustomFrom(e.target.value)}
-                  className="w-full rounded-md border border-zinc-200 bg-transparent px-2 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-700 dark:[color-scheme:dark]"
+                  className="min-w-0 flex-1 rounded-md border border-zinc-200 bg-transparent px-1.5 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-700 dark:[color-scheme:dark]"
                 />
-                <span className="text-xs text-zinc-400">–</span>
+                <span className="shrink-0 text-xs text-zinc-400">–</span>
                 <input
                   type="date"
                   value={customTo}
                   min={customFrom}
                   max={new Date().toISOString().slice(0, 10)}
                   onChange={(e) => setCustomTo(e.target.value)}
-                  className="w-full rounded-md border border-zinc-200 bg-transparent px-2 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-700 dark:[color-scheme:dark]"
+                  className="min-w-0 flex-1 rounded-md border border-zinc-200 bg-transparent px-1.5 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-700 dark:[color-scheme:dark]"
                 />
               </div>
               {customTooLong && (

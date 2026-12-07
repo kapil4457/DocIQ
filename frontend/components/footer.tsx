@@ -31,7 +31,7 @@ function GitHubIcon() {
 
 export function Footer() {
   return (
-    <footer className="mt-auto border-t border-zinc-200/60 bg-white/60 backdrop-blur dark:border-zinc-800/60 dark:bg-zinc-950/60">
+    <footer className="relative z-0 mt-auto border-t border-zinc-200/60 bg-white/60 dark:border-zinc-800/60 dark:bg-zinc-950/60">
       <div className="mx-auto flex w-full max-w-6xl flex-col items-center justify-between gap-2 px-4 py-4 text-xs text-zinc-500 sm:flex-row dark:text-zinc-500">
         <span className="flex items-center gap-1.5">
           <MessageSquare className="size-3.5 text-zinc-400" />
