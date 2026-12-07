@@ -879,6 +879,26 @@ class RagOrchestrator:
         from services.ai.rag.guards import is_small_talk_question
         if is_small_talk_question(query):
             return None, None
+        # Empty-scope short-circuit: if this org has NO cacheable entries at
+        # all, no lookup can possibly hit — skip the embedding round-trip
+        # (5-15s when the embedding provider is slow). One indexed count, no
+        # vector math. Once the first answer is stored, the probe resumes
+        # paying its way. (Skipped when db is None — test harnesses.)
+        from sqlalchemy import select as _select, func as _func
+        from database.models.semantic_cache import SemanticCache as _SC
+        entry_count = None
+        if db is not None:
+            try:
+                entry_count = db.execute(
+                    _select(_func.count(_SC.id)).where(
+                        _SC.organization_id == conversation.organization_id,
+                        _SC.workspace_id == conversation.workspace_id,
+                    )
+                ).scalar()
+            except Exception:  # noqa: BLE001 — probe must never break a turn
+                entry_count = None
+        if entry_count == 0:
+            return None, None
         embedding = None
         try:
             gateway = self._gateway_lazy()
