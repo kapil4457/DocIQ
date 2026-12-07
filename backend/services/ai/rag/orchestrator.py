@@ -410,6 +410,16 @@ class RagOrchestrator:
                             )
                             if config.mcp_semantic_tools_enabled
                             else None,
+                            embed_batch_fn=(
+                                lambda texts: gateway.embed_batch(
+                                    texts,
+                                    model=None,
+                                    timeout=config.embedding_timeout,
+                                    dimensions=config.embedding_dimensions,
+                                )
+                            )
+                            if config.mcp_semantic_tools_enabled
+                            else None,
                             semantic_distance=config.mcp_semantic_distance,
                         ))
                     except Exception:  # noqa: BLE001 — MCP is fault-isolated
@@ -859,8 +869,10 @@ class RagOrchestrator:
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
             return None, None
-        if conversation.workspace_id is None:
-            return None, None
+        # Org-global conversations (workspace_id NULL) participate too: the
+        # lookup filters workspace_id IS NULL (same-org isolation unchanged),
+        # the document-scope key covers per-turn restrictions, and the
+        # watermark fingerprints org-global documents.
         # The guards only ever pull toward retrieval; using `is_small_talk` to
         # skip the embed/lookup (not retrieval itself) keeps conversational
         # traffic from paying an embedding call.
@@ -969,7 +981,7 @@ class RagOrchestrator:
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
             return
-        if (conversation.workspace_id is None or assistant.status != "complete"
+        if (assistant.status != "complete"
                 or assistant.intent == INTENT_CHIT_CHAT
                 or not output_guardrail_passed
                 or query_embedding is None):
