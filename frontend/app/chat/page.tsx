@@ -71,7 +71,7 @@ export default function ChatPage() {
             Conversations
           </h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400">
-            DocuMate answers questions about your organization&apos;s documents.
+            Dox answers questions about your organization&apos;s documents.
           </p>
         </div>
         <Button onClick={() => setNewOpen(true)} className="cursor-pointer">

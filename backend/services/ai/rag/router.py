@@ -52,7 +52,7 @@ _ROUTE_SYSTEM = (
     "- source: choose \"documents\" when the answer should come from the "
     "workspace knowledge base; \"mcp\" when a listed MCP tool is the source "
     "of truth; \"hybrid\" when both documents and an MCP tool are needed; "
-    "\"runtime\" for questions about DocIQ's own runtime capabilities, "
+    "\"runtime\" for questions about DocuSama's own runtime capabilities, "
     "configuration, or currently available integrations, even when no MCP "
     "tools are connected; \"uncertain\" when "
     "you cannot safely determine the source. A platform-name match alone is "

@@ -241,7 +241,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
             </span>
             <h3 className="mt-4 text-base font-semibold">No conversations yet</h3>
             <p className="mt-1.5 max-w-sm text-sm text-zinc-500 dark:text-zinc-400">
-              Start one and DocuMate will answer questions about this
+              Start one and Dox will answer questions about this
               workspace&apos;s documents — with citations from the latest
               available versions.
             </p>

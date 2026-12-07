@@ -1,4 +1,4 @@
-"""Canonical document model and Docling-to-DocIQ mapping."""
+"""Canonical document model and Docling-to-DocuSama mapping."""
 
 from __future__ import annotations
 

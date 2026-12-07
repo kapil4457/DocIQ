@@ -99,7 +99,7 @@ class TestOutputScreen(unittest.TestCase):
 
     def test_system_leak_flagged(self):
         with _patched():
-            r = guardrails.screen_output("You are DocuMate, the assistant. jsonrpc call failed")
+            r = guardrails.screen_output("You are Dox, the assistant. jsonrpc call failed")
             self.assertIn("leak:system_prompt", r.detail)
             self.assertIn("leak:tool_internals", r.detail)
 

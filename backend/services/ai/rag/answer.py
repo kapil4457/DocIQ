@@ -18,7 +18,7 @@ from services.ai.tokens import estimate_tokens, PromptBudget
 logger = logging.getLogger("app.ai.rag.answer")
 
 _SYSTEM_TEMPLATE = (
-    "You are DocuMate, DocIQ's document chat assistant. "
+    "You are Dox, DocuSama's document chat assistant. "
     "You answer questions about the user's uploaded documents.\n"
     "RULES:\n"
     "1. Answer ONLY using the numbered sources provided in this conversation. "
@@ -279,7 +279,7 @@ NOT_FOUND_ANSWER = (
 _GREETING_PREFIX_RE = re.compile(
     r"^\s*(?:hi|hello|hey|heya|hiya|hola|yo|sup|greetings|namaste|"
     r"good\s*(?:morning|afternoon|evening|day))"
-    r"(?:\s+(?:there|team|everyone|all|folks|amigos|friends|documate))?"
+    r"(?:\s+(?:there|team|everyone|all|folks|amigos|friends|dox))?"
     r"[!.,?;:\s]+",
     re.IGNORECASE,
 )

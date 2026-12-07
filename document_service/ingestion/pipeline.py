@@ -1,4 +1,4 @@
-"""End-to-end document ingestion orchestration for DocIQ."""
+"""End-to-end document ingestion orchestration for DocuSama."""
 
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ class IngestionPipeline:
         self.state_manager = state_manager or IngestionStateManager()
         self.artifact_root = Path(
             artifact_root or os.getenv(
-                "DOCIQ_DERIVED_ROOT",
+                "DOCUSAMA_DERIVED_ROOT",
                 str(Path(__file__).resolve().parents[1] / "derived"),
             )
         )
@@ -447,7 +447,7 @@ class IngestionPipeline:
         completed = 0
         for job in jobs:
             try:
-                with tempfile.TemporaryDirectory(prefix="dociq-ingest-") as temp_dir:
+                with tempfile.TemporaryDirectory(prefix="docusama-ingest-") as temp_dir:
                     suffix = f".{job.media_type.lower().lstrip('.')}"
                     local_path = Path(temp_dir) / f"source{suffix}"
                     if not get_object(job.storage_path, str(local_path)):
@@ -509,7 +509,7 @@ class IngestionPipeline:
         poll_interval_seconds: int = 10,
     ) -> None:
         worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
-        logger.info("Starting DocIQ ingestion worker %s", worker_id)
+        logger.info("Starting DocuSama ingestion worker %s", worker_id)
         while True:
             try:
                 processed = self.run_worker_once(worker_id, batch_size)
@@ -866,7 +866,7 @@ class IngestionPipeline:
                     logger.error("Ingestion lease lost for version %s", job.version_id)
                     return
 
-        thread = threading.Thread(target=renew, name="dociq-lease-heartbeat", daemon=True)
+        thread = threading.Thread(target=renew, name="docusama-lease-heartbeat", daemon=True)
         thread.start()
         try:
             yield

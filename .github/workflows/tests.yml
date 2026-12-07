@@ -17,7 +17,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: dociq_ci
+          POSTGRES_DB: docusama_ci
         ports:
           - 5433:5432
         options: >-
@@ -50,7 +50,7 @@ jobs:
           RUN_DB_TESTS: "1"
           POSTGRES_HOST: localhost
           POSTGRES_PORT: "5433"
-          POSTGRES_DB: dociq_ci
+          POSTGRES_DB: docusama_ci
           POSTGRES_USERNAME: postgres
           POSTGRES_PASSWORD: postgres
         run: uv run python -m unittest tests.test_integration_workspace_isolation tests.test_ai_gateway_credits tests.test_semantic_cache tests.test_rag_postgres_integration -v
@@ -107,7 +107,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: dociq_mock_e2e
+          POSTGRES_DB: docusama_mock_e2e
         ports:
           - 5433:5432
         options: >-
@@ -129,7 +129,7 @@ jobs:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
           POSTGRES_HOST: localhost
           POSTGRES_PORT: "5433"
-          POSTGRES_DB: dociq_mock_e2e
+          POSTGRES_DB: docusama_mock_e2e
           POSTGRES_USERNAME: postgres
           POSTGRES_PASSWORD: postgres
           AI_GATEWAY_PROVIDER: mock
@@ -164,12 +164,12 @@ jobs:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
           POSTGRES_HOST: localhost
           POSTGRES_PORT: "5433"
-          POSTGRES_DB: dociq_mock_e2e
+          POSTGRES_DB: docusama_mock_e2e
           POSTGRES_USERNAME: postgres
           POSTGRES_PASSWORD: postgres
         run: |
           uv run python -m scripts.seed_super_admin \
-            --email ci-admin@dociqtests.com \
+            --email ci-admin@docusamatests.com \
             --password ci-eval-password-not-a-secret
       - name: Run mock suite end-to-end
         working-directory: evaluation
@@ -177,19 +177,19 @@ jobs:
           EVAL_API_BASE: http://127.0.0.1:8000
           EVAL_DB_HOST: localhost
           EVAL_DB_PORT: "5433"
-          EVAL_DB_NAME: dociq_mock_e2e
+          EVAL_DB_NAME: docusama_mock_e2e
           EVAL_DB_USER: postgres
           EVAL_DB_PASSWORD: postgres
           MOCK_GATEWAY_FILE: ${{ github.workspace }}/backend/.mock_gateway.json
           EVAL_JUDGE_API_KEY: ""
-          EVAL_SUPER_ADMIN_EMAIL: ci-admin@dociqtests.com
+          EVAL_SUPER_ADMIN_EMAIL: ci-admin@docusamatests.com
           EVAL_SUPER_ADMIN_PASSWORD: ci-eval-password-not-a-secret
         run: |
           cp .env.example .env
           {
             echo "EVAL_API_BASE=http://127.0.0.1:8000"
             echo "MOCK_GATEWAY_FILE=$MOCK_GATEWAY_FILE"
-            echo "EVAL_SUPER_ADMIN_EMAIL=ci-admin@dociqtests.com"
+            echo "EVAL_SUPER_ADMIN_EMAIL=ci-admin@docusamatests.com"
             echo "EVAL_SUPER_ADMIN_PASSWORD=ci-eval-password-not-a-secret"
           } >> .env
           uv sync

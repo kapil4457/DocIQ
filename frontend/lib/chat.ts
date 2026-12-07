@@ -151,7 +151,7 @@ export async function streamChatMessage(
         if (typeof body?.detail === "string") detail = body.detail;
       } catch {}
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("dociq:credits-exhausted"));
+        window.dispatchEvent(new CustomEvent("docusama:credits-exhausted"));
       }
       throw new Error(detail);
     }
@@ -204,7 +204,7 @@ export async function streamChatMessage(
         };
       } else if (eventType === "error") {
         if (parsed.status_code === 402 && typeof window !== "undefined") {
-          window.dispatchEvent(new CustomEvent("dociq:credits-exhausted"));
+          window.dispatchEvent(new CustomEvent("docusama:credits-exhausted"));
         }
         failureState.value = {
           code: typeof parsed.code === "string" ? parsed.code : "request_failed",

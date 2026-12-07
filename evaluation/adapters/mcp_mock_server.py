@@ -1,6 +1,6 @@
 """Local mock MCP server (FastAPI) for release-blocking MCP suites.
 
-Implements the same streamable-HTTP JSON-RPC surface the real DocIQ client
+Implements the same streamable-HTTP JSON-RPC surface the real DocuSama client
 speaks (initialize → notifications/initialized → tools/list → tools/call) so
 the eval can drive the REAL agent loop against deterministic tools — no
 external-server flake. Start it, point the eval user's MCP config at
@@ -82,7 +82,7 @@ async def mcp(request: Request):
             "result": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "dociq-eval-mock", "version": "1.0.0"},
+                "serverInfo": {"name": "docusama-eval-mock", "version": "1.0.0"},
             },
         })
     if method == "notifications/initialized":

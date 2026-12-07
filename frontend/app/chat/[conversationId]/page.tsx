@@ -440,7 +440,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
           <div className="mt-16 flex flex-col items-center gap-3 text-center">
             <Sparkles className="size-8 text-zinc-300 dark:text-zinc-700" />
             <p className="text-sm text-zinc-500 dark:text-zinc-400">
-              Hi, I&apos;m DocuMate — ask me anything about your documents.
+              Hi, I&apos;m Dox — ask me anything about your documents.
               Answers are grounded in the latest available versions with
               citations.
             </p>

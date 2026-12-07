@@ -53,7 +53,7 @@ function clientValidate(text: string): string | null {
     if (typeof def !== "object" || def === null) return `Server "${name}" must be an object.`;
     const d = def as Record<string, unknown>;
     if (d.command !== undefined || d.args !== undefined) {
-      return `Server "${name}" uses a stdio transport (command/args). DocIQ supports remote HTTP/SSE servers only — use "url" instead.`;
+      return `Server "${name}" uses a stdio transport (command/args). DocuSama supports remote HTTP/SSE servers only — use "url" instead.`;
     }
     if (typeof d.url !== "string" || !/^https?:\/\//i.test(d.url)) {
       return `Server "${name}" must define a "url" starting with http:// or https://.`;
@@ -165,7 +165,7 @@ export default function SettingsPage() {
             </h2>
             <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
               Connect remote MCP (Model Context Protocol) servers. Their tools become
-              available to DocuMate in all your conversations, across every workspace.
+              available to Dox in all your conversations, across every workspace.
             </p>
           </div>
           <button

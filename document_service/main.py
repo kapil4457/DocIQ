@@ -269,7 +269,7 @@ def _security_lease_heartbeat(version_id: uuid.UUID, worker_id: str):
             except Exception:
                 logger.exception(f"Security lease renewal failed for version {version_id}")
 
-    thread = threading.Thread(target=renew, name="dociq-security-lease-heartbeat", daemon=True)
+    thread = threading.Thread(target=renew, name="docusama-security-lease-heartbeat", daemon=True)
     thread.start()
     try:
         yield

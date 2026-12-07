@@ -226,14 +226,14 @@ def _normalize_loose_typing(query: str) -> str:
     return re.sub(r"\bu\b", "you", re.sub(r"\bur\b", "your", query, flags=re.IGNORECASE), flags=re.IGNORECASE)
 
 
-# Vocabulary that indicates the user is asking about DocIQ/DocuMate itself
+# Vocabulary that indicates the user is asking about DocuSama/Dox itself
 # (its capabilities, tools, integrations, configuration) rather than about
 # document content. Used as a tripwire on get_runtime_context tool calls:
 # the tool is only executable when the user's message plausibly concerns the
 # assistant's own runtime — a content question that pulls the model into the
 # runtime tool is rejected and pulled toward the evidence tools.
 _RUNTIME_QUESTION_RE = re.compile(
-    r"\b(?:dociq|documate|yourself"
+    r"\b(?:docusama|dox|yourself"
     r"|your (?:tools?|integrations?|capabilities|config\w*|mcp)"
     r"|the (?:tools?|integrations?|capabilities) you"
     r"|what (?:tools?|integrations?|capabilities)(?:\b|\s)"

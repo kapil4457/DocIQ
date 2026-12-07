@@ -67,7 +67,7 @@ export default function LoginPage() {
             <MessageSquare className="size-5" />
           </span>
           <CardTitle className="text-xl">Welcome back</CardTitle>
-          <CardDescription>Log in to your DocIQ account</CardDescription>
+          <CardDescription>Log in to your DocuSama account</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit} className="space-y-4">

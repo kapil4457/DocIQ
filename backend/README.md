@@ -1,6 +1,6 @@
-# DocIQ
+# DocuSama
 
-DocIQ is a **tenant-isolated document intelligence platform**: organizations upload
+DocuSama is a **tenant-isolated document intelligence platform**: organizations upload
 documents, an independent worker secures and ingests them into a vector index, and an
 AI chat layer answers questions **grounded strictly in those documents** — with citation
 validation, guardrails, and an evaluation harness that keeps all of it honest.

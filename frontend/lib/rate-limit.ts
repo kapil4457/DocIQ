@@ -13,7 +13,7 @@ export class RateLimitError extends Error {
 
 /** Emitted as a window CustomEvent so one banner component can serve every
  * page — neither apiFetch nor chat.ts needs a React context. */
-export const RATE_LIMIT_EVENT = "dociq:rate-limit";
+export const RATE_LIMIT_EVENT = "docusama:rate-limit";
 
 export function notifyRateLimit(retryAfterSeconds: number, scope: string) {
   if (typeof window === "undefined") return;

@@ -1,1 +1,1 @@
-"""Document understanding components for DocIQ."""
+"""Document understanding components for DocuSama."""

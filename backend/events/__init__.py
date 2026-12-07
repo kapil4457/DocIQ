@@ -1,4 +1,4 @@
-"""DocIQ event publishing system."""
+"""DocuSama event publishing system."""
 
 from events.publisher import DocumentReadyEvent, EventPublisher
 from events.factory import create_event_publisher

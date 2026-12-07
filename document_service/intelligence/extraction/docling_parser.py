@@ -1,4 +1,4 @@
-"""Primary Docling extraction engine for DocIQ."""
+"""Primary Docling extraction engine for DocuSama."""
 
 from __future__ import annotations
 

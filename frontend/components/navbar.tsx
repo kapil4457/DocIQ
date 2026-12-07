@@ -84,7 +84,7 @@ export function Navbar() {
           <span className="flex size-7 items-center justify-center rounded-lg bg-zinc-950 text-zinc-50 dark:bg-zinc-50 dark:text-zinc-950">
             <MessageSquare className="size-4" />
           </span>
-          DocIQ
+          DocuSama
         </Link>
 
         {/* Desktop nav */}

@@ -222,7 +222,7 @@ class McpServerClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "DocIQ", "version": "1.0"},
+                "clientInfo": {"name": "DocuSama", "version": "1.0"},
             },
             timeout=self.connect_timeout,
         )

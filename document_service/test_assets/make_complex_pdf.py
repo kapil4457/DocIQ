@@ -482,7 +482,7 @@ def main() -> None:
     page = doc.new_page(width=595, height=842)  # A4 points
     page.insert_textbox(
         fitz.Rect(50, 40, 545, 90),
-        "DocIQ Extraction Test Document", fontsize=20, fontname="hebo",
+        "DocuSama Extraction Test Document", fontsize=20, fontname="hebo",
     )
     page.insert_textbox(
         fitz.Rect(50, 100, 545, 330),

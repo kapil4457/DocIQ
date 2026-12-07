@@ -18,7 +18,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "DocIQ",
+  title: "DocuSama",
   description: "Chat with your organization's documents",
 };
 
@@ -28,7 +28,7 @@ export const metadata: Metadata = {
 const themeInitScript = `
 (function () {
   try {
-    var stored = localStorage.getItem("dociq-theme");
+    var stored = localStorage.getItem("docusama-theme");
     var mode = stored === "light" || stored === "dark" ? stored : "system";
     var dark = mode === "dark" ||
       (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);

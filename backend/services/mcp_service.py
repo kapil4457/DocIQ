@@ -54,7 +54,7 @@ _ENC_PREFIX = "enc:v1:"
 def _fernet():
     from core.jwt_handler import JWT_SECRET_KEY
 
-    digest = hashlib.sha256(("dociq-mcp-credentials:" + JWT_SECRET_KEY).encode()).digest()
+    digest = hashlib.sha256(("docusama-mcp-credentials:" + JWT_SECRET_KEY).encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
 
 
@@ -178,7 +178,7 @@ def parse_mcp_config(raw: str | dict[str, Any]) -> McpConfig:
         if definition.get("command") is not None or definition.get("args") is not None:
             _fail(
                 f"Server {name!r} uses a stdio transport (command/args). Only "
-                "remote HTTP/SSE servers are supported in DocIQ."
+                "remote HTTP/SSE servers are supported in DocuSama."
             )
         url = definition.get("url")
         if not isinstance(url, str) or not url.strip():

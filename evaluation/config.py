@@ -36,7 +36,7 @@ class EvalConfig:
 
     db_host: str = os.getenv("EVAL_DB_HOST", "localhost")
     db_port: int = _env_int("EVAL_DB_PORT", 5433)
-    db_name: str = os.getenv("EVAL_DB_NAME", "dociq")
+    db_name: str = os.getenv("EVAL_DB_NAME", "docusama")
     db_user: str = os.getenv("EVAL_DB_USER", "postgres")
     db_password: str = os.getenv("EVAL_DB_PASSWORD", "password")
 

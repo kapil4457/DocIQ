@@ -50,7 +50,7 @@ export default function HomePage() {
             Chat with your organization&apos;s knowledge
           </span>
           <h1 className="mt-6 text-balance text-4xl font-semibold tracking-tight animate-in rise-in duration-500 ease-out-soft delay-75 sm:text-5xl">
-            DocIQ
+            DocuSama
             <br />
             <span className="text-zinc-400 dark:text-zinc-500">Ask anything. Get answers from your documents.</span>
           </h1>

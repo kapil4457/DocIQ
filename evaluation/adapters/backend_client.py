@@ -1,4 +1,4 @@
-"""HTTP client for DocIQ under test — the eval service talks to the backend
+"""HTTP client for DocuSama under test — the eval service talks to the backend
 exactly like a real client (API-only boundary). Handles auth bootstrap
 (super admin → eval org), per-case workspace isolation, document upload +
 ingestion preflight, conversations and SSE-aware message sending."""
@@ -122,7 +122,7 @@ def get_eval_org() -> EvalOrg:
     org_name = f"_eval-{uuid.uuid4().hex[:8]}"
     res = _post("/organization/create", token=sa_token, json={
         "name": org_name,
-        "supportEmail": f"{org_name}@dociq-eval.com",
+        "supportEmail": f"{org_name}@docusama-eval.com",
     })
     if res.status_code != 200:
         raise ApiError(res.status_code, f"org creation failed: {_detail(res)}")

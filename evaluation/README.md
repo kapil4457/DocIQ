@@ -1,4 +1,4 @@
-# DocIQ Evaluation Pipeline
+# DocuSama Evaluation Pipeline
 
 Standalone end-to-end evaluation service. Talks to the backend over HTTP
 (like a real client), reads the shared Postgres **read-only** for audit
@@ -9,7 +9,7 @@ evidence, and scores everything deterministically where possible.
 > Backend reference: [`../backend/README.md`](../backend/README.md).
 
 **Boundary rule:** never imports backend/document_service code; never writes
-to DocIQ tables. Its only writes are its own `reports/`, `goldens/`,
+to DocuSama tables. Its only writes are its own `reports/`, `goldens/`,
 `datasets/`, and the eval org it creates (named `_eval-*`).
 
 The DB credentials in `.env` should be a **dedicated least-privilege

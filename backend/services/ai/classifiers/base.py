@@ -52,7 +52,7 @@ import re as _re
 _GREETING_RE = _re.compile(
     r"^(hi|hello|hey|heya|hiya|hola|yo|sup|greetings|namaste|good\s*"
     r"(?:morning|afternoon|evening|day)|thanks|thank\s*you|thankyou)"
-    r"(\s+(there|documate|documate!|team|everyone|all|folks))?"
+    r"(\s+(there|dox|dox!|team|everyone|all|folks))?"
     r"[!.,?\s]*$",
     _re.IGNORECASE,
 )

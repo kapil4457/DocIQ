@@ -63,7 +63,7 @@ class ExtractionRouter:
     """Coordinate optional OCR/VLM fallback processors without owning them.
 
     Docling remains the primary parser. Optional processors are injected as
-    callables so DocIQ is not tied to one OCR or VLM vendor.
+    callables so DocuSama is not tied to one OCR or VLM vendor.
 
     OCR callable signature: ``ocr_processor(image_path: Path) -> str``
     Vision callable signature: ``vision_processor(image_path: Path) -> str``

@@ -1,4 +1,4 @@
-"""Canonical element types shared by all DocIQ document formats."""
+"""Canonical element types shared by all DocuSama document formats."""
 
 from __future__ import annotations
 

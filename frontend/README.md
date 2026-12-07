@@ -1,6 +1,6 @@
-# DocIQ Frontend
+# DocuSama Frontend
 
-Next.js 16 (App Router) client for DocIQ: chat with your organization's documents,
+Next.js 16 (App Router) client for DocuSama: chat with your organization's documents,
 manage workspaces and members, and administer AI credit budgets.
 
 > **Architecture overview with diagrams** (system components, RAG pipeline, model

@@ -5,7 +5,7 @@ control for expensive streaming endpoints is a concurrency limit — an
 unbounded number of simultaneously open streams is the cheapest DoS on an
 LLM backend. This is the standard per-user semaphore registry pattern,
 thread-based (the stream route runs in the threadpool and its generator
-blocks on a queue). Swappable for a Redis-backed counter when DocIQ runs
+blocks on a queue). Swappable for a Redis-backed counter when DocuSama runs
 multi-instance.
 
 Env knob: RATE_LIMIT_MAX_CONCURRENT_STREAMS (default 3; 0 = unlimited).

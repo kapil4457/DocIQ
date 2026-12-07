@@ -30,7 +30,7 @@ def _get_engine():
 
 def _read(sql: str, params: dict) -> list[dict]:
     """Every read runs in an explicitly read-only transaction — a safety
-    net for the boundary rule (evaluation never writes to DocIQ tables)."""
+    net for the boundary rule (evaluation never writes to DocuSama tables)."""
     with _get_engine().connect() as conn:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         rows = conn.execute(text(sql), params).mappings().all()

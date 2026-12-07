@@ -1,4 +1,4 @@
-"""Standalone utility to create the first DocIQ super admin.
+"""Standalone utility to create the first DocuSama super admin.
 
 Zero dependency on the backend application: reads its own .env file next to
 this script (or plain environment variables) and talks to Postgres directly.
@@ -40,7 +40,7 @@ def load_config() -> dict:
     config = {
         "host": os.getenv("POSTGRES_HOST", "localhost"),
         "port": os.getenv("POSTGRES_PORT", "5432"),
-        "database": os.getenv("POSTGRES_DB", "dociq"),
+        "database": os.getenv("POSTGRES_DB", "docusama"),
         "username": os.getenv("POSTGRES_USERNAME", "postgres"),
         "password": os.getenv("POSTGRES_PASSWORD", "password"),
     }
@@ -132,7 +132,7 @@ def valid_email(value: str) -> str | None:
 
 def main() -> None:
     print("=" * 50)
-    print("DocIQ Super Admin Setup")
+    print("DocuSama Super Admin Setup")
     print("=" * 50)
 
     config = load_config()

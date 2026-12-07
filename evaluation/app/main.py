@@ -9,7 +9,7 @@ from config import get_eval_config
 
 CONF = get_eval_config()
 
-app = FastAPI(title="DocIQ Evaluation Service", version="0.1.0")
+app = FastAPI(title="DocuSama Evaluation Service", version="0.1.0")
 
 
 @app.get("/health")

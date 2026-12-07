@@ -31,7 +31,7 @@ logger = logging.getLogger("app.main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Starting DocIQ backend...")
+    logger.info("Starting DocuSama backend...")
     init_db()
     logger.info("Database initialized successfully")
     # Storage readiness is not a startup requirement: uploads fail fast on
@@ -43,7 +43,7 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("Object storage unavailable at startup (deferred to first use): %s", exc)
     yield
-    logger.info("Shutting down DocIQ backend...")
+    logger.info("Shutting down DocuSama backend...")
 
 app = FastAPI(lifespan=lifespan)
 

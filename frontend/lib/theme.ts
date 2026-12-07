@@ -2,7 +2,7 @@
 
 export type ThemeMode = "light" | "dark" | "system";
 
-const STORAGE_KEY = "dociq-theme";
+const STORAGE_KEY = "docusama-theme";
 
 function systemPrefersDark(): boolean {
   if (typeof window === "undefined") return false;

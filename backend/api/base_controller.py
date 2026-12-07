@@ -8,7 +8,7 @@ router = APIRouter(tags=["Health"])
 @router.get("/", status_code=status.HTTP_200_OK)
 async def root():
     return {
-        "service": "DocIQ API",
+        "service": "DocuSama API",
         "status": "running",
         "docs": "/docs",
     }

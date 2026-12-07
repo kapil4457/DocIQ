@@ -3,7 +3,7 @@ egress filtering.
 
 Industry-standard shape (NeMo Guardrails / Bedrock Guardrails / Azure
 Content Safety): a defined input-screen → tool-policy → output-moderate
-pipeline with policy config, rather than scattered checks. DocIQ already
+pipeline with policy config, rather than scattered checks. DocuSama already
 enforces tool policy (MCP SSRF guard, read-only restriction, agentic loop
 caps) and grounding (citation validation in code); this module adds the two
 missing stages:
@@ -66,7 +66,7 @@ _PII_PATTERNS: list[tuple[str, re.Pattern]] = [
 ]
 
 _SYSTEM_LEAK_PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("system_prompt", re.compile(r"\b(You are (DocuMate|an? AI)|system prompt:)\b", re.I)),
+    ("system_prompt", re.compile(r"\b(You are (Dox|an? AI)|system prompt:)\b", re.I)),
     ("tool_internals", re.compile(r"\b(jsonrpc|tool_call_id)\b", re.I)),
 ]
 

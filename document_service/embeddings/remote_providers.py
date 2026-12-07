@@ -39,7 +39,7 @@ class OpenAICompatibleEmbeddingProvider(BaseEmbeddingProvider):
     RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
     MAX_ATTEMPTS = 3
     RETRY_BACKOFF_SECONDS = 2.0
-    PROBE_TEXT = "dociq dimension probe"
+    PROBE_TEXT = "docusama dimension probe"
 
     def __init__(
         self,

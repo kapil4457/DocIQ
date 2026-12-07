@@ -3,7 +3,7 @@ import { notifyRateLimit, parseRetryAfter, RateLimitError } from "./rate-limit";
 
 /** Dispatched when the backend refuses a call because the user's monthly AI
  * credits are exhausted (402). The credits banner listens for this. */
-export const CREDITS_EXHAUSTED_EVENT = "dociq:credits-exhausted";
+export const CREDITS_EXHAUSTED_EVENT = "docusama:credits-exhausted";
 
 function notifyCreditsExhausted() {
   if (typeof window !== "undefined") {

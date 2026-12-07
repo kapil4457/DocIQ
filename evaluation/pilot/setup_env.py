@@ -36,7 +36,7 @@ payload = {
 }
 conn = psycopg.connect(
     host=env.get("POSTGRES_HOST", "localhost"), port=int(env.get("POSTGRES_PORT", "5432")),
-    dbname=env.get("POSTGRES_DB", "dociq"), user=env.get("POSTGRES_USERNAME", "postgres"),
+    dbname=env.get("POSTGRES_DB", "docusama"), user=env.get("POSTGRES_USERNAME", "postgres"),
     password=env.get("POSTGRES_PASSWORD", "password"),
 )
 row = conn.execute("SELECT id FROM users WHERE role = 'super_admin' LIMIT 1").fetchone()
@@ -55,7 +55,7 @@ else:
         f"EVAL_API_TOKEN={token}\n"
         f"EVAL_JUDGE_API_KEY={env.get('NEBIUS_API_KEY', '')}\n"
         "EVAL_JUDGE_MODEL=zai-org/GLM-5.3-Flash\n"
-        "EVAL_DB_HOST=localhost\nEVAL_DB_PORT=5433\nEVAL_DB_NAME=dociq\n"
+        "EVAL_DB_HOST=localhost\nEVAL_DB_PORT=5433\nEVAL_DB_NAME=docusama\n"
         "EVAL_DB_USER=postgres\nEVAL_DB_PASSWORD=password\n"
     )
     print(f"wrote {env_path} (super-admin token minted, 60-min expiry)")

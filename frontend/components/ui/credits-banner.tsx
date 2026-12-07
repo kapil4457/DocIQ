@@ -16,8 +16,8 @@ export function CreditsExhaustedBanner() {
 
   useEffect(() => {
     const onExhausted = () => setVisible(true);
-    window.addEventListener("dociq:credits-exhausted", onExhausted);
-    return () => window.removeEventListener("dociq:credits-exhausted", onExhausted);
+    window.addEventListener("docusama:credits-exhausted", onExhausted);
+    return () => window.removeEventListener("docusama:credits-exhausted", onExhausted);
   }, []);
 
   if (!visible || typeof document === "undefined") return null;

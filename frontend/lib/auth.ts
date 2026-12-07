@@ -12,7 +12,7 @@ export interface AuthUser {
   refreshToken?: string;
 }
 
-const STORAGE_KEY = "dociq.auth.user";
+const STORAGE_KEY = "docusama.auth.user";
 
 interface AuthSnapshot {
   user: AuthUser | null;

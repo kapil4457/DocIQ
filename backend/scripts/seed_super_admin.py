@@ -5,7 +5,7 @@ evaluation harness logs in with — the eval bootstraps its own `_eval-*`
 org through the API, but that requires a pre-existing super admin.
 
 Usage:
-    uv run python -m scripts.seed_super_admin --email ci-admin@dociq.test --password '...'
+    uv run python -m scripts.seed_super_admin --email ci-admin@docusama.test --password '...'
 Idempotent: if the user already exists, their role/password are updated.
 """
 

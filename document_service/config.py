@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     # Database
     database_url: str = os.getenv(
         "DATABASE_URL",
-        "postgresql+psycopg2://postgres@localhost:5433/dociq"
+        "postgresql+psycopg2://postgres@localhost:5433/docusama"
     )
 
     # Database pool settings
@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     # ClamAV's SCAN command operates on paths visible to the daemon.
     # If ClamAV runs natively (not in Docker), set this equal to the system
     # temp dir and CLAMAV_SHARED_MOUNT_CONTAINER to "" (no translation).
-    security_scan_dir: str = os.getenv("SECURITY_SCAN_DIR", r"D:\Projects\DocIQ\clamav")
+    security_scan_dir: str = os.getenv("SECURITY_SCAN_DIR", r"D:\Projects\DocuSama\clamav")
     # Path of that same volume inside the container ("" disables translation).
     clamav_shared_mount_container: str = os.getenv("CLAMAV_SHARED_MOUNT_CONTAINER", "/shared")
 
