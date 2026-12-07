@@ -7,7 +7,18 @@ from config import get_database_url
 from database.models import (  # noqa: F401
      document, document_version, document_chunk, organization, user, workspace
 )
-engine = create_engine(get_database_url(), pool_pre_ping=True)
+# pool_recycle instead of pool_pre_ping: pre_ping costs one extra DB
+# round-trip on EVERY checkout (~186ms cross-region) — a real tax on RAG
+# turns, which check out a session multiple times. Recycle bounds stale
+# connections by age instead (the Supabase pooler also replaces dead
+# server-side connections); failures still surface as retryable errors.
+from datetime import timedelta
+engine = create_engine(
+    get_database_url(),
+    pool_recycle=timedelta(minutes=4),
+    pool_size=5,
+    max_overflow=5,
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 

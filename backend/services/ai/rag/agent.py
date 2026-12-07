@@ -1173,11 +1173,22 @@ class AgenticRagService:
                 mcp_healthy,
             )
 
+            call_started = time.perf_counter()
+            # Per-stage output budget: pre-evidence iterations produce short
+            # tool calls (search/ask_user/list) — reserving the full answer
+            # budget there lets the model ramble and burns a minute per call
+            # for nothing. Full budget only once evidence exists (submit
+            # stage) or when forced to submit.
+            call_max_tokens = (
+                config.max_output_tokens
+                if (force_submit or has_checked_evidence)
+                else min(1024, config.max_output_tokens)
+            )
             try:
                 result = self.gateway.complete(
                     system=system_prompt,
                     messages=messages,
-                    max_tokens=config.max_output_tokens,
+                    max_tokens=call_max_tokens,
                     temperature=config.temperature,
                     timeout=config.generation_timeout,
                     model=None,
@@ -1189,11 +1200,13 @@ class AgenticRagService:
                     "MODEL RESPONSE WITHOUT TOOL CALLS: %s",
                     bool(result.text and not result.tool_calls),
                 )
-                logger.debug(
-                    "RAG MODEL RESPONSE: provider=%s model=%s finish=%s tool_calls=%s",
-                    result.provider,
+                logger.info(
+                    "RAG MODEL CALL: iteration=%d latency=%.2fs model=%s prompt_tokens=%s completion_tokens=%s tool_calls=%s",
+                    iteration,
+                    time.perf_counter() - call_started,
                     result.model,
-                    (result.raw or {}).get("finish_reason"),
+                    result.prompt_tokens,
+                    result.completion_tokens,
                     [
                         (call.get("function") or {}).get("name")
                         for call in (result.tool_calls or [])
