@@ -34,3 +34,8 @@ logs/
 document_service/derived/
 document_service/test_assets/*.pdf
 document_service/test_assets/*.png
+
+
+CLAUDE.md
+RAG_TEST_QUESTIONS.md
+evaluation-plan.html
