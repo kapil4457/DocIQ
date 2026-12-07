@@ -506,7 +506,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
                   className={`max-w-[85%] rounded-2xl rounded-bl-sm border px-4 py-2.5 text-sm leading-relaxed break-words animate-in rise-in-sm duration-300 ease-out-soft ${
                     m.status === "failed"
                       ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
-                      : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50"
+                      : "border-zinc-200/80 bg-white text-zinc-950 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-50"
                   }`}
                 >
                   <Markdown>{stripCitationMarkers(m.content)}</Markdown>
@@ -565,7 +565,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
 
         {pending && (
           <div className="flex justify-start">
-            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-800/50">
               <button
                 type="button"
                 onClick={() => setLiveThinkingOpen((v) => !v)}
@@ -606,7 +606,7 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
         )}
         {pending && liveAnswer && (
           <div className="flex justify-start">
-            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-2.5 text-sm leading-relaxed break-words dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-zinc-200/80 bg-white px-4 py-2.5 text-sm leading-relaxed break-words dark:border-zinc-800 dark:bg-zinc-800/50">
               <p className="mb-1 text-[10px] text-zinc-400">Draft · validating</p>
               <Markdown>{stripCitationMarkers(liveAnswer)}</Markdown>
             </div>
@@ -620,14 +620,14 @@ function ConversationInner({ conversationId }: { conversationId: string }) {
             <button
               type="button"
               onClick={jumpToLatest}
-              className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-700 shadow-lg transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-700 shadow-lg transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-200 dark:hover:bg-zinc-800"
             >
               Response ready
               <ArrowDown className="size-3.5" />
             </button>
           </div>
         )}
-        <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white p-2 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white p-2 shadow-sm dark:border-zinc-800 dark:bg-zinc-800/50">
           <Input
             ref={inputRef}
             placeholder="Ask about your documents…"
@@ -709,7 +709,7 @@ function DocumentFilter({
   onClear: () => void;
 }) {
   return (
-    <div className="mb-3 rounded-2xl border border-zinc-200/80 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
+    <div className="mb-3 rounded-2xl border border-zinc-200/80 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-800/50">
       <div className="mb-2 flex items-center justify-between">
         <p className="text-xs font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
           Search scope

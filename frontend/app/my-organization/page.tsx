@@ -241,7 +241,7 @@ export default function MyOrganizationPage() {
           </div>
         </div>
 
-        <div className="overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-900">
+        <div className="overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800/50">
           {loading && !data ? (
             <div className="flex items-center justify-center py-24">
               <Loader2 className="size-6 animate-spin text-zinc-400" />
@@ -270,7 +270,7 @@ export default function MyOrganizationPage() {
                 return (
                   <li key={u.id} className="transition-colors">
                     <div
-                      className={`flex items-center gap-3 px-4 py-3 transition-colors ${
+                      className={`flex flex-wrap items-center gap-3 px-4 py-3 transition-colors ${
                         isOpen
                           ? "bg-zinc-50/80 dark:bg-zinc-800/40"
                           : "hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30"
@@ -324,7 +324,7 @@ export default function MyOrganizationPage() {
                       )}
                     </div>
                     {isOpen && (
-                      <div className="animate-in fade-in slide-in-from-top-1 duration-200 ease-out-soft border-t border-zinc-100 bg-zinc-50/50 px-4 py-5 dark:border-zinc-800/70 dark:bg-zinc-900/40 sm:px-6">
+                      <div className="animate-in fade-in slide-in-from-top-1 duration-200 ease-out-soft border-t border-zinc-100 bg-zinc-50/50 px-4 py-5 dark:border-zinc-800/70 dark:bg-zinc-800/40 sm:px-6">
                         <p className="mb-3 text-xs font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
                           {u.name}&apos;s consumption · {presetLabel.toLowerCase()}
                         </p>

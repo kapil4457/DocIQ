@@ -99,7 +99,7 @@ export default function ChatPage() {
             <li key={c.id} className="relative">
               <Link
                 href={`/chat/${c.id}`}
-                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 pr-12 transition-colors animate-in rise-in-sm duration-300 ease-out-soft hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
+                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 pr-12 transition-colors animate-in rise-in-sm duration-300 ease-out-soft hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-800/50 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
               >
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-medium text-zinc-950 dark:text-zinc-50">
@@ -242,7 +242,7 @@ function NewConversationModal({
               id="convo-scope"
               value={workspaceId}
               onChange={(e) => setWorkspaceId(e.target.value)}
-              className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-50"
+              className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50"
             >
               <option value="">Select a workspace…</option>
               {workspaces.map((w) => (

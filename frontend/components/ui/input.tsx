@@ -13,7 +13,7 @@ const Input = React.forwardRef<HTMLInputElement, React.ComponentProps<"input">>(
           "placeholder:text-zinc-400",
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 focus-visible:border-zinc-400",
           "disabled:cursor-not-allowed disabled:opacity-50",
-          "dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-50 dark:placeholder:text-zinc-500 dark:focus-visible:ring-zinc-300/20 dark:focus-visible:border-zinc-600",
+          "dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50 dark:placeholder:text-zinc-500 dark:focus-visible:ring-zinc-300/20 dark:focus-visible:border-zinc-600",
           className
         )}
         ref={ref}

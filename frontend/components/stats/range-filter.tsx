@@ -118,7 +118,7 @@ export function RangeFilter({
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div
-            className={`absolute top-full z-50 mt-2 w-64 rounded-xl border border-zinc-200/80 bg-white p-1.5 shadow-lg dark:border-zinc-800 dark:bg-zinc-900 ${
+            className={`absolute top-full z-50 mt-2 w-64 rounded-xl border border-zinc-200/80 bg-white p-1.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-800 ${
               align === "right" ? "right-0 origin-top-right" : "left-0 origin-top-left"
             } animate-in drop-in duration-200 ease-out-soft`}
           >

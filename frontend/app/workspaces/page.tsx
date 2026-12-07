@@ -120,7 +120,7 @@ export default function WorkspacesPage() {
                 >
                   <button
                     onClick={() => router.push(`/workspace/${ws.id}`)}
-                    className="group flex h-full w-full cursor-pointer flex-col gap-3 rounded-2xl border border-zinc-200/70 bg-white/60 p-4 text-left backdrop-blur-sm transition-all duration-300 hover:border-zinc-300 hover:bg-white hover:shadow-md hover:shadow-zinc-950/5 hover:-translate-y-0.5 dark:border-zinc-800/70 dark:bg-zinc-900/50 dark:hover:border-zinc-700 dark:hover:bg-zinc-900 dark:hover:shadow-black/30"
+                    className="group flex h-full w-full cursor-pointer flex-col gap-3 rounded-2xl border border-zinc-200/70 bg-white/60 p-4 text-left backdrop-blur-sm transition-all duration-300 hover:border-zinc-300 hover:bg-white hover:shadow-md hover:shadow-zinc-950/5 hover:-translate-y-0.5 dark:border-zinc-800/70 dark:bg-zinc-800/50 dark:hover:border-zinc-700 dark:hover:bg-zinc-900 dark:hover:shadow-black/30"
                   >
                     <span className="flex size-10 items-center justify-center rounded-xl bg-zinc-950/5 text-zinc-600 transition-colors group-hover:bg-zinc-950 group-hover:text-zinc-50 dark:bg-white/10 dark:text-zinc-300 dark:group-hover:bg-zinc-100 dark:group-hover:text-zinc-950">
                       <MessageSquare className="size-5" />

@@ -38,7 +38,7 @@ import { apiFetch } from "@/lib/api";
 import { useToastHelpers } from "@/components/ui/toast";
 import { ReviewActionsPanel } from "@/components/documents/review-actions-panel";
 
-const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
+const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
 
 interface DocVersion {
   versionId: string;
@@ -91,7 +91,7 @@ function statusBadge(status: DocVersion["status"]) {
     ingesting: "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300",
     processing_failed: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
     pending: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-    aborted: "bg-zinc-100 text-zinc-700 dark:bg-zinc-900/50 dark:text-zinc-300",
+    aborted: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-300",
     quarantined: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
   };
   const label: Record<DocVersion["status"], string> = {
@@ -412,7 +412,7 @@ function GlobalUploadDialog({
       .catch(() => setExistingDocs([]));
   }, [open]);
 
-  const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
+  const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
 
   // Row edits: name directly; version-target change resets any OTHER row
   // pointing at the same document (no duplicate version targets in a batch).
@@ -433,7 +433,7 @@ function GlobalUploadDialog({
     if (items.length === 0) return;
     const oversized = items.filter((it) => it.file.size > MAX_FILE_SIZE);
     if (oversized.length > 0) {
-      const msg = `File size exceeds maximum allowed limit of 500 MB: ${oversized
+      const msg = `File size exceeds maximum allowed limit of 50 MB: ${oversized
         .map((it) => it.file.name)
         .join(", ")}`;
       setError(msg);
@@ -541,7 +541,7 @@ function GlobalUploadDialog({
               <span className="text-sm font-medium text-zinc-950 dark:text-zinc-50">
                 Select file(s)
               </span>
-              <span className="text-xs text-zinc-400">PDF, DOCX, XLSX, PPTX, TXT, MD, PNG, HTML or CSV · Max 500 MB each</span>
+              <span className="text-xs text-zinc-400">PDF, DOCX, XLSX, PPTX, TXT, MD, PNG, HTML or CSV · Max 50 MB each</span>
             </>
           )}
         </label>
@@ -586,7 +586,7 @@ function GlobalUploadDialog({
                   id={`global-doc-version-${index}`}
                   value={item.versionOf}
                   onChange={(e) => setVersionTarget(index, e.target.value)}
-                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-50 cursor-pointer"
+                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50 cursor-pointer"
                 >
                   <option value="new">New document</option>
                   {existingDocs
@@ -719,8 +719,9 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
         </div>
       )}
 
-      <div className="rounded-xl border border-zinc-200/70 bg-white dark:border-zinc-700 dark:bg-zinc-900 overflow-hidden">
-        <table className="w-full text-sm">
+      <div className="rounded-xl border border-zinc-200/70 bg-white dark:border-zinc-700 dark:bg-zinc-800/50 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
           <thead className="bg-zinc-50/50 dark:bg-zinc-800/50">
             <tr className="border-b border-zinc-200 dark:border-zinc-700">
               <th className="px-4 py-3 text-left font-medium text-zinc-700 dark:text-zinc-300">Document</th>
@@ -806,7 +807,7 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
                           </p>
                           <ol className="relative space-y-2.5 border-l border-zinc-200 pl-4 dark:border-zinc-700">
                             {doc.versions.map((v) => (
-                              <li key={v.versionId} className="relative flex items-center gap-2.5">
+                              <li key={v.versionId} className="relative flex flex-wrap items-center gap-2.5">
                                 {statusDot(v.status)}
                                 <div className="min-w-0 flex-1">
                                   <p className="flex items-center gap-2 text-xs">
@@ -888,6 +889,7 @@ function GlobalDocumentsPanel({ isAdmin, currentUserId }: { isAdmin: boolean; cu
             )}
           </tbody>
         </table>
+        </div>
 
         {total > PAGE_SIZE && (
           <div className="flex items-center justify-between border-t border-zinc-200 px-4 py-3 dark:border-zinc-700">

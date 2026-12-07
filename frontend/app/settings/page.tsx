@@ -156,7 +156,7 @@ export default function SettingsPage() {
         Personal integrations for your account.
       </p>
 
-      <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-900">
+      <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800/50">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-4 dark:border-zinc-800/70">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold">

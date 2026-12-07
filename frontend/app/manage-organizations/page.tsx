@@ -105,7 +105,7 @@ export default function ManageOrganizationsPage() {
         />
       </div>
 
-      <div className="mt-5 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-900">
+      <div className="mt-5 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800/50">
         {loading ? (
           <div className="flex items-center justify-center py-24">
             <Loader2 className="size-6 animate-spin text-zinc-400" />
@@ -205,6 +205,7 @@ function Table({
   }
 
   return (
+    <div className="overflow-x-auto">
     <table className="w-full text-sm">
       <thead>
         <tr className="border-b border-zinc-200/70 text-left text-xs uppercase tracking-wider text-zinc-400 dark:border-zinc-800/70">
@@ -223,7 +224,7 @@ function Table({
               <p className="font-medium">{org.name}</p>
               <p className="mt-0.5 flex items-center gap-1 text-xs text-zinc-500 dark:text-zinc-400">
                 <Mail className="size-3" />
-                {org.supportEmail}
+                <span className="truncate max-w-[220px] sm:max-w-none">{org.supportEmail}</span>
               </p>
             </td>
             <td className="px-4 py-3.5">
@@ -258,6 +259,7 @@ function Table({
         ))}
       </tbody>
     </table>
+    </div>
   );
 }
 
@@ -281,7 +283,7 @@ function OrgActionMenu({
     <>
       <div className="fixed inset-0 z-40" onClick={onClose} />
       <div
-        className="fixed z-50 w-56 rounded-xl border border-zinc-200/80 bg-white p-1.5 text-left shadow-lg dark:border-zinc-800 dark:bg-zinc-900 origin-top-right animate-in drop-in duration-200 ease-out-soft"
+        className="fixed z-50 w-56 rounded-xl border border-zinc-200/80 bg-white p-1.5 text-left shadow-xl dark:border-zinc-700 dark:bg-zinc-800 origin-top-right animate-in drop-in duration-200 ease-out-soft"
         style={{ top: pos.top, left: pos.left }}
       >
         {[

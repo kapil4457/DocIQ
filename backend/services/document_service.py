@@ -214,7 +214,7 @@ def register_document_handler(db: Session, request: RegisterDocumentRequest, cur
     workspace, organization_id = _resolve_upload_context(db, request, current_user)
     _authorize_upload(db, current_user, request.scope, organization_id, workspace)
 
-    # Defense-in-depth: enforce 500MB limit even if DTO validation is bypassed
+    # Defense-in-depth: enforce 50MB limit even if DTO validation is bypassed
     forbid(
         request.fileSize > MAX_FILE_SIZE,
         f"File size exceeds maximum allowed limit of {MAX_FILE_SIZE // (1024 * 1024)} MB",

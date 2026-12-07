@@ -67,7 +67,7 @@ export function DropdownSelect({
           open
             ? "border-blue-500 ring-1 ring-blue-500 dark:border-blue-400 dark:ring-blue-400"
             : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-700 dark:hover:border-zinc-600",
-          "bg-white dark:bg-zinc-900"
+          "bg-white dark:bg-zinc-800/50"
         )}
       >
         <span className={cn("truncate", selected ? "text-zinc-900 dark:text-zinc-100" : "text-zinc-400 dark:text-zinc-500")}>
@@ -80,7 +80,7 @@ export function DropdownSelect({
           role="listbox"
           className={cn(
             "absolute z-50 mt-1 max-h-64 w-full overflow-y-auto rounded-lg border shadow-lg",
-            "border-zinc-200 bg-white dark:border-zinc-700 dark:bg-zinc-900",
+            "border-zinc-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-800",
             align === "right" ? "right-0" : "left-0"
           )}
         >

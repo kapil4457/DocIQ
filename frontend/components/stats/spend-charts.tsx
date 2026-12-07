@@ -150,7 +150,7 @@ export function OrgSpendChart({ months }: { months: MonthlySpendPoint[] }) {
           const m = months.find((p) => p.period === hover.period);
           if (!m) return null;
           return (
-            <div className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs shadow-md dark:border-zinc-700 dark:bg-zinc-900"
+            <div className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs shadow-md dark:border-zinc-700 dark:bg-zinc-800"
                  style={{ left: hover.x, top: hover.y - 8 }}>
               <div className="font-semibold mb-1">{fmtPeriod(m.period)} — {fmtUsd(m.totalCostMicros)}</div>
               {m.users.slice(0, 5).map((u) => (
@@ -267,7 +267,7 @@ export function UserSpendChart({ months }: { months: UserSpendPoint[] }) {
           const m = months.find((p) => p.period === hover.period);
           if (!m) return null;
           return (
-            <div className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs shadow-md dark:border-zinc-700 dark:bg-zinc-900"
+            <div className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs shadow-md dark:border-zinc-700 dark:bg-zinc-800"
                  style={{ left: hover.x, top: hover.y - 8 }}>
               <div className="font-semibold mb-1">{fmtPeriod(m.period)} — {fmtUsd(m.costMicros)}</div>
               <div className="flex justify-between gap-4 text-zinc-600 dark:text-zinc-400">

@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+/* Class-based dark mode: the .dark class on <html> drives every dark:
+ * variant (set pre-hydration by the inline theme script in layout.tsx). */
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
   --background: #fafafa;
   --foreground: #09090b;
@@ -12,11 +16,11 @@
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #09090b;
-    --foreground: #fafafa;
-  }
+/* Dark theme: professional elevated zinc palette — never pitch black.
+ * Hierarchy: header darkest (zinc-950/70) < body (zinc-900) < surfaces (zinc-800/50). */
+.dark {
+  --background: #18181b;
+  --foreground: #fafafa;
 }
 
 body {
@@ -54,25 +58,23 @@ body {
   background-color: rgba(113, 113, 122, 0.3);
 }
 
-@media (prefers-color-scheme: dark) {
-  .scrollbar-slim {
-    scrollbar-color: rgba(161, 161, 170, 0.12) transparent;
-  }
+.dark .scrollbar-slim {
+  scrollbar-color: rgba(161, 161, 170, 0.12) transparent;
+}
 
-  .scrollbar-slim:hover {
-    scrollbar-color: rgba(161, 161, 170, 0.28) transparent;
-  }
+.dark .scrollbar-slim:hover {
+  scrollbar-color: rgba(161, 161, 170, 0.28) transparent;
+}
 
-  .scrollbar-slim::-webkit-scrollbar-thumb,
-  .scrollbar-slim::-webkit-scrollbar-thumb:hover,
-  .scrollbar-slim::-webkit-scrollbar-thumb:active {
-    background-color: rgba(161, 161, 170, 0.12);
-  }
+.dark .scrollbar-slim::-webkit-scrollbar-thumb,
+.dark .scrollbar-slim::-webkit-scrollbar-thumb:hover,
+.dark .scrollbar-slim::-webkit-scrollbar-thumb:active {
+  background-color: rgba(161, 161, 170, 0.12);
+}
 
-  .scrollbar-slim::-webkit-scrollbar-thumb:hover,
-  .scrollbar-slim::-webkit-scrollbar-thumb:active {
-    background-color: rgba(161, 161, 170, 0.28);
-  }
+.dark .scrollbar-slim::-webkit-scrollbar-thumb:hover,
+.dark .scrollbar-slim::-webkit-scrollbar-thumb:active {
+  background-color: rgba(161, 161, 170, 0.28);
 }
 
 @keyframes fade-in {
@@ -127,6 +129,28 @@ body {
 .delay-150 { animation-delay: 150ms; }
 .delay-225 { animation-delay: 225ms; }
 
+/* Subtle page transition: every route change rises softly into place.
+ * Applied to <main> so it covers every page uniformly. */
+@keyframes page-enter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+main {
+  animation: page-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Gentle lift for interactive cards (workspaces, doc guide, admin rows). */
+.hover-lift {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.hover-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.07);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-in,
   .fade-in,
@@ -137,6 +161,16 @@ body {
   .slide-up-fade {
     animation-duration: 1ms !important;
     animation-delay: 0ms !important;
+  }
+  main {
+    animation: none !important;
+  }
+  .hover-lift {
+    transition: none !important;
+  }
+  .hover-lift:hover {
+    transform: none !important;
+    box-shadow: none !important;
   }
 }
 

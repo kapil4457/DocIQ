@@ -45,7 +45,7 @@ export default function HomePage() {
           }}
         />
         <div className="mx-auto max-w-3xl px-4 pb-20 pt-24 text-center sm:pt-32">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white/60 px-3 py-1 text-xs font-medium text-zinc-600 backdrop-blur animate-in rise-in-sm duration-500 ease-out-soft dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white/60 px-3 py-1 text-xs font-medium text-zinc-600 backdrop-blur animate-in rise-in-sm duration-500 ease-out-soft dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-400">
             <Sparkles className="size-3.5" />
             Chat with your organization&apos;s knowledge
           </span>
@@ -141,7 +141,7 @@ export default function HomePage() {
           ].map(({ icon: Icon, title, body }, i) => (
             <div
               key={title}
-              className={`rounded-2xl border border-zinc-200/70 bg-white/50 p-5 backdrop-blur-sm transition-all duration-300 hover:-translate-y-1 hover:shadow-lg hover:shadow-zinc-950/5 dark:border-zinc-800/70 dark:bg-zinc-900/40 dark:hover:shadow-black/30 animate-in rise-in duration-500 ease-out-soft ${
+              className={`rounded-2xl border border-zinc-200/70 bg-white/50 p-5 backdrop-blur-sm transition-all duration-300 hover:-translate-y-1 hover:shadow-lg hover:shadow-zinc-950/5 dark:border-zinc-800/70 dark:bg-zinc-800/40 dark:hover:shadow-black/30 animate-in rise-in duration-500 ease-out-soft ${
                 ["", "delay-75", "delay-150"][i]
               }`}
             >

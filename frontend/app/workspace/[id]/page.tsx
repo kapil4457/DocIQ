@@ -26,7 +26,7 @@ import {
   Plus,
 } from "lucide-react";
 
-const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
+const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
@@ -179,7 +179,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
 
   return (
     <main className="mx-auto flex w-full max-w-3xl flex-1 animate-in fade-in duration-300 flex-col px-4 pb-0 self-stretch">
-      <div className="flex items-center gap-3 border-b border-zinc-200/70 py-3 dark:border-zinc-800/70">
+      <div className="flex flex-wrap items-center gap-3 border-b border-zinc-200/70 py-3 dark:border-zinc-800/70">
         <Button variant="ghost" size="icon" onClick={() => router.push("/workspaces")} aria-label="Back to workspaces">
           <ArrowLeft className="size-4" />
         </Button>
@@ -252,7 +252,7 @@ function WorkspaceInner({ params }: { params: Promise<{ id: string }> }) {
               <li key={c.id}>
                 <Link
                   href={`/chat/${c.id}`}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
+                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-800/50 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60"
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
                     <MessageSquare className="size-4 shrink-0 text-zinc-400" />
@@ -344,7 +344,7 @@ function WorkspaceMenu({
     <>
       <div className="fixed inset-0 z-40" onClick={onClose} />
       <div
-        className="fixed z-50 w-48 rounded-xl border border-zinc-200/80 bg-white p-1.5 shadow-lg dark:border-zinc-800 dark:bg-zinc-900 origin-top-right animate-in drop-in duration-200 ease-out-soft"
+        className="fixed z-50 w-48 rounded-xl border border-zinc-200/80 bg-white p-1.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-800 origin-top-right animate-in drop-in duration-200 ease-out-soft"
         style={{ top: pos.top, left: pos.left }}
       >
         <button
@@ -708,7 +708,7 @@ function UploadDialog({
       .catch(() => setExistingDocs([]));
   }, [open, workspaceId]);
 
-  const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
+  const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
 
   // Row edits: name directly; version-target change resets any OTHER row
   // pointing at the same document (no duplicate version targets in a batch).
@@ -729,7 +729,7 @@ function UploadDialog({
     if (items.length === 0) return;
     const oversized = items.filter((it) => it.file.size > MAX_FILE_SIZE);
     if (oversized.length > 0) {
-      const msg = `File size exceeds maximum allowed limit of 500 MB: ${oversized
+      const msg = `File size exceeds maximum allowed limit of 50 MB: ${oversized
         .map((it) => it.file.name)
         .join(", ")}`;
       setError(msg);
@@ -831,7 +831,7 @@ function UploadDialog({
           ) : (
             <>
               <span className="text-sm font-medium">Select file(s)</span>
-              <span className="text-xs text-zinc-400">PDF, DOCX, XLSX, PPTX, TXT, MD, PNG, HTML or CSV · Max 500 MB each</span>
+              <span className="text-xs text-zinc-400">PDF, DOCX, XLSX, PPTX, TXT, MD, PNG, HTML or CSV · Max 50 MB each</span>
             </>
           )}
         </label>
@@ -875,7 +875,7 @@ function UploadDialog({
                   id={`ws-doc-version-${index}`}
                   value={item.versionOf}
                   onChange={(e) => setVersionTarget(index, e.target.value)}
-                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-50 cursor-pointer"
+                  className="flex h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-950/15 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-50 cursor-pointer"
                 >
                   <option value="new">New document</option>
                   {existingDocs
@@ -1172,7 +1172,7 @@ function DocumentsPanel({
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto">
       <div className="absolute inset-0 bg-zinc-950/40 backdrop-blur-sm animate-in fade-in duration-200" onClick={onClose} />
-      <div className="relative z-10 w-full max-w-3xl rounded-2xl border border-zinc-200/80 bg-white shadow-xl animate-in slide-up-fade duration-300 ease-out-soft dark:border-zinc-800 dark:bg-zinc-900">
+      <div className="relative z-10 w-full max-w-3xl rounded-2xl border border-zinc-200/80 bg-white shadow-xl animate-in slide-up-fade duration-300 ease-out-soft dark:border-zinc-800 dark:bg-zinc-800/50">
         <div className="flex items-center justify-between border-b border-zinc-200/70 px-5 py-4 dark:border-zinc-800/70">
           <div>
             <h2 className="text-base font-semibold tracking-tight">Workspace documents</h2>
@@ -1199,7 +1199,7 @@ function DocumentsPanel({
               <p className="text-sm text-zinc-500 dark:text-zinc-400">Use the Upload button to add the first one.</p>
             </div>
           ) : (
-            <table className="w-full text-sm">
+            <div className="overflow-x-auto"><table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-zinc-200/70 text-left text-xs uppercase tracking-wider text-zinc-400 dark:border-zinc-800/70">
                   <th className="px-3 py-2.5 font-medium">Document</th>
@@ -1231,7 +1231,7 @@ function DocumentsPanel({
                   />
                 ))}
               </tbody>
-            </table>
+            </table></div>
           )}
         </div>
 
@@ -1367,7 +1367,7 @@ function DocumentRow({
               </p>
               <ol className="relative space-y-2.5 border-l border-zinc-200 pl-4 dark:border-zinc-700">
                 {doc.versions.map((v) => (
-                  <li key={v.versionId} className="relative flex items-center gap-2.5 animate-in rise-in-sm duration-300 ease-out-soft">
+                  <li key={v.versionId} className="relative flex flex-wrap items-center gap-2.5 animate-in rise-in-sm duration-300 ease-out-soft">
                     <span
                       className={`absolute -left-[21px] size-2.5 rounded-full border-2 border-zinc-50 dark:border-zinc-900 ${
                         v.status === "available"
@@ -1390,7 +1390,7 @@ function DocumentRow({
                       }`}
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="flex items-center gap-2 text-xs">
+                      <p className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="font-mono font-medium text-zinc-700 dark:text-zinc-300">
                           {v.versionId.slice(0, 8)}
                         </span>
@@ -1408,7 +1408,7 @@ function DocumentRow({
                           v.status === "processing" || v.status === "ingesting" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300" :
                           v.status === "pending" ? "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300" :
                           v.status === "quarantined" ? "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300" :
-                          "bg-zinc-100 text-zinc-700 dark:bg-zinc-900/50 dark:text-zinc-300"
+                          "bg-zinc-100 text-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-300"
                         )}>
                           {v.status === "available" ? "Ready" :
                            v.status === "uploaded" ? "Uploaded" :

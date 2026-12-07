@@ -86,5 +86,10 @@ export function useAuth(): AuthUser | null {
 }
 
 export function canUploadDocuments(user: AuthUser | null): boolean {
-  return false;
+  // Mirrors the backend upload authorization (services/shared.py +
+  // services/document_service.py): super admins cannot upload documents;
+  // every other signed-in role can — org admins globally, workspace members
+  // within their workspaces.
+  if (!user) return false;
+  return user.role !== "super_admin";
 }
