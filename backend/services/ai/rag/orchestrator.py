@@ -341,10 +341,17 @@ class RagOrchestrator:
 
             # 4. History presentation: verbatim recent turns + older-turn
             # summary (cached). Shared by both modes.
+            preflight_started = time.perf_counter()
             pending_needs_info = self._pending_needs_info(db, conversation.id)
             history_context = self.history.build_history_context(
                 db, conversation, recent_turns, budget,
                 gateway_timeout=config.generation_timeout,
+            )
+            logger.info(
+                "RAG PREFLIGHT: history_context=%.2fs (turns=%d summary_built=%s)",
+                time.perf_counter() - preflight_started,
+                len(history_context.recent_turns),
+                bool(history_context.older_summary),
             )
             db.commit()  # persist cached history summary if rebuilt
 
@@ -370,6 +377,7 @@ class RagOrchestrator:
                 # question is pending. cache_embedding is passed through so
                 # the completed turn can be cached for future turns.
                 if not pending_needs_info:
+                    probe_started = time.perf_counter()
                     cache_hit, cache_embedding = self._cache_probe(
                         db,
                         conversation=conversation,
@@ -380,6 +388,11 @@ class RagOrchestrator:
                     )
                     if cache_hit is not None:
                         return cache_hit
+                    logger.info(
+                        "RAG CACHE PROBE: %.2fs (hit=False, embedding=%.1fchars)",
+                        time.perf_counter() - probe_started,
+                        float(len(query)),
+                    )
                 return self._answer_agentic(
                     db,
                     conversation=conversation,
