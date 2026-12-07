@@ -12,10 +12,10 @@ from database.models import (  # noqa: F401
 # turns, which check out a session multiple times. Recycle bounds stale
 # connections by age instead (the Supabase pooler also replaces dead
 # server-side connections); failures still surface as retryable errors.
-from datetime import timedelta
+# NOTE: integer seconds — this SQLAlchemy version rejects timedelta here.
 engine = create_engine(
     get_database_url(),
-    pool_recycle=timedelta(minutes=4),
+    pool_recycle=240,
     pool_size=5,
     max_overflow=5,
 )
