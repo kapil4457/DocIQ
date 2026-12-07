@@ -7,7 +7,7 @@ function Card({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       className={cn(
-        "rounded-2xl border border-zinc-200/80 bg-white text-zinc-950 shadow-sm",
+        "rounded-2xl border border-zinc-200/80 bg-white text-zinc-950 shadow-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-50",
         "dark:border-zinc-800/80 dark:bg-zinc-800/50 dark:text-zinc-50",
         className
       )}

@@ -21,10 +21,10 @@ class AiCreditUsageEntry(BaseModel):
     promptTokens: int = 0
     completionTokens: int = 0
     totalTokens: int = 0
-    costCents: int = 0
+    costMicros: int = 0
     costUsd: float = 0.0
-    ingestionCents: int = 0
-    responseCents: int = 0
+    ingestionMicros: int = 0
+    responseMicros: int = 0
     ingestionUsd: float = 0.0
     responseUsd: float = 0.0
     calls: int = 0
@@ -39,11 +39,11 @@ class AiCreditOrgSummaryResponse(BaseModel):
     period: str
     activeUsers: int = 0
     seats: int = 0
-    totalCostCents: int = 0
+    totalCostMicros: int = 0
     totalCostUsd: float = 0.0
-    ingestionCostCents: int = 0
+    ingestionCostMicros: int = 0
     ingestionCostUsd: float = 0.0
-    responseCostCents: int = 0
+    responseCostMicros: int = 0
     responseCostUsd: float = 0.0
     allocations: list[AiCreditAllocationEntry] = []
     usage: list[AiCreditUsageEntry] = []
@@ -51,11 +51,11 @@ class AiCreditOrgSummaryResponse(BaseModel):
 
 class MonthlySpendPoint(BaseModel):
     period: str
-    totalCostCents: int = 0
+    totalCostMicros: int = 0
     totalCostUsd: float = 0.0
-    ingestionCents: int = 0
+    ingestionMicros: int = 0
     ingestionUsd: float = 0.0
-    responseCents: int = 0
+    responseMicros: int = 0
     responseUsd: float = 0.0
     users: list[dict] = []
 

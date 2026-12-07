@@ -37,7 +37,7 @@ function Dialog({ open, onOpenChange, children, contentClassName }: DialogProps 
         role="dialog"
         aria-modal="true"
         className={cn(
-          "relative z-10 w-full max-w-md rounded-2xl border border-zinc-200/80 bg-white p-6 shadow-xl animate-in slide-up-fade duration-300 ease-out-soft",
+          "relative z-10 w-full max-w-md rounded-2xl border border-zinc-200/80 bg-white p-6 shadow-xl animate-in slide-up-fade duration-300 ease-out-soft dark:border-zinc-700 dark:bg-zinc-800",
           "dark:border-zinc-700 dark:bg-zinc-800",
           contentClassName
         )}
