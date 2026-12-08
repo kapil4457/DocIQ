@@ -1,8 +1,14 @@
 """Service-layer tests for the version-diff tool (review fixes #1 and #4).
 
 DB-free: a fake query records the filter clauses so the WORKSPACE VISIBILITY
-predicates can be asserted exactly, mirroring retrieval semantics."""
-import re
+predicates can be asserted exactly. These assertions cover predicate
+CONSTRUCTION, not SQL evaluation — real-row semantics are proven by
+tests/test_integration_workspace_isolation.py.
+
+Global conversations are org-global-only here, matching version_diff's
+documented contract. retrieval.py's NULL-workspace behavior is the F2
+divergence, not the contract this service mirrors.
+"""
 import unittest
 from types import SimpleNamespace
 

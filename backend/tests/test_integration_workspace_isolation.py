@@ -5,6 +5,9 @@ Postgres query plan: seeds organizations/workspaces/documents, then proves
 that a global conversation cannot resolve (or list versions of) a
 workspace-scoped document, while the owning workspace can.
 
+Chat conversation scope membership (F1) is a separate known defect covered
+by the DB-free xfail in tests/characterization.
+
 Runs only when RUN_DB_TESTS=1 (CI sets it against a pgvector Postgres
 service; local unit runs stay DB-free)."""
 import os
@@ -91,10 +94,15 @@ class WorkspaceIsolationIntegration(unittest.TestCase):
         self.doc_global = _mk_document(self.db, self.org_a, None, self.user_a,
                                        "global-doc.txt")
         self.ver_global = _mk_version(self.db, self.doc_global, owner=self.user_a)
-        # A workspace-scoped doc in org B (cross-org probe)
+        # An org-global doc in org B (cross-org probe)
         self.doc_b = _mk_document(self.db, self.org_b, None, self.user_b,
                                   "other-org-doc.txt")
         self.ver_b = _mk_version(self.db, self.doc_b, owner=self.user_b)
+        # A workspace-scoped doc in org B (cross-org workspace probe)
+        self.ws_b = _mk_workspace(self.db, self.org_b, self.user_b)
+        self.doc_b_ws = _mk_document(self.db, self.org_b, self.ws_b, self.user_b,
+                                     "other-org-ws-doc.txt")
+        self.ver_b_ws = _mk_version(self.db, self.doc_b_ws, owner=self.user_b)
         self.db.commit()
 
     def tearDown(self):
@@ -127,6 +135,12 @@ class WorkspaceIsolationIntegration(unittest.TestCase):
             resolve_document(self.db, self.org_a, "other-org-doc.txt", workspace_id=None)
         with self.assertRaises(NotFoundError):
             resolve_document(self.db, self.org_b, "ws-only-doc.txt", workspace_id=self.ws_a)
+
+    def test_cross_org_workspace_uuid_is_untouchable(self):
+        # Knowing the other org's workspace UUID must not broaden scope.
+        with self.assertRaises(NotFoundError):
+            resolve_document(self.db, self.org_a, "other-org-ws-doc.txt",
+                             workspace_id=self.ws_b)
 
     def test_document_ids_filter_is_enforced_against_real_rows(self):
         with self.assertRaises(NotFoundError):

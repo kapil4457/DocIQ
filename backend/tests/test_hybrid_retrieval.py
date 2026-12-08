@@ -38,6 +38,7 @@ class FakeSession:
     def __init__(self, script):
         self._script = script
         self.statements = []
+        self.params = []
 
     def __enter__(self):
         return self
@@ -47,6 +48,7 @@ class FakeSession:
 
     def execute(self, statement, params):
         self.statements.append(str(statement))
+        self.params.append(params)
         if self._script:
             _, rows = self._script.pop(0)
             return FakeResult(rows)
@@ -129,7 +131,7 @@ class TestHybridFusion(unittest.TestCase):
 
         self.assertEqual([chunk.chunk_id for chunk in result.chunks], ["a", "z"])
 
-    def test_search_resolves_latest_versions_inside_scoped_sql(self):
+    def test_search_applies_org_scope_and_latest_version_sql(self):
         svc, session = self._service(vector_rows=[], keyword_rows=[])
 
         svc.search(
@@ -142,6 +144,24 @@ class TestHybridFusion(unittest.TestCase):
         self.assertIn("dv.status = 'available'", query)
         self.assertIn('d."organizationId" = :org_id', query)
         self.assertIn("ORDER BY distance ASC, chunk_id ASC", query)
+        self.assertEqual(session.params[0]["org_id"], "o")
+
+    def test_search_applies_workspace_scope_plus_org_global(self):
+        svc, session = self._service(vector_rows=[], keyword_rows=[])
+
+        svc.search(
+            query_embedding=[0.1, 0.2], organization_id="o", workspace_id="ws-1",
+            top_k=5, max_per_doc=2, max_distance=1.0,
+        )
+
+        query = session.statements[0]
+        # Workspace conversations see that workspace plus org-global rows.
+        self.assertIn(
+            ':ws_id::uuid IS NULL OR c.workspace_id = :ws_id OR c.workspace_id IS NULL',
+            query,
+        )
+        self.assertEqual(session.params[0]["org_id"], "o")
+        self.assertEqual(session.params[0]["ws_id"], "ws-1")
 
 
 if __name__ == "__main__":

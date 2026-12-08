@@ -1,4 +1,9 @@
-"""Tests for remote MCP transport failure and response lifecycle handling."""
+"""Tests for remote MCP transport failure and response lifecycle handling.
+
+Redirect policy (F3: credential forwarding / HTTPS downgrade) is a known
+defect; the desired same-origin-HTTPS behavior is asserted by the xfail in
+tests/characterization/test_known_defect_regressions.py.
+"""
 
 import unittest
 from unittest.mock import Mock, patch

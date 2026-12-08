@@ -58,6 +58,12 @@ def _bridge(entries=None, failures=None):
 
 
 class TestOpenaiToolName(unittest.TestCase):
+    """Sanitization/length mechanics.
+
+    Short-name collisions (§5C) are a known defect tracked by an xfail in
+    tests/characterization; the collision test here covers only long names.
+    """
+
     def test_simple(self):
         self.assertEqual(_openai_tool_name("github", "list_prs"), "mcp_github_list_prs")
 
@@ -512,6 +518,13 @@ class TestBuildBridge(unittest.TestCase):
 
 
 class TestToolSchemaFiltering(unittest.TestCase):
+    """MIGRATION-RETIRE (AUDIT S1): regex/prose-based MCP tool selection.
+
+    These freeze the source-name/keyword matching that typed planning
+    replaces. Keep green during migration, then delete/replace — not a
+    permanent routing contract.
+    """
+
     def _bridge(self):
         entries = []
         for index in range(10):

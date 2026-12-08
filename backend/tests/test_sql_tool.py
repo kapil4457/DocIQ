@@ -1,8 +1,11 @@
 """Deterministic tests for the query_data tool's scope rules.
 
-Tenant isolation is the invariant here: the temp-view predicates must mirror
-retrieval.py exactly — workspace conversations see that workspace's documents
-plus org-global; global conversations see org-global ONLY."""
+These pin sql_tool's documented contract: workspace conversations see that
+workspace's documents plus org-global ones; global conversations see
+org-global only. NOTE: retrieval.py currently diverges for a NULL workspace
+(it drops workspace filtering entirely). That divergence is the F2 defect
+tracked in tests/characterization — this file does not claim to mirror it.
+"""
 
 import unittest
 

@@ -169,7 +169,7 @@ class TestIsPureNotFound(unittest.TestCase):
 
 
 class TestAgenticLoop(unittest.TestCase):
-    def test_submit_answer_streams_screened_provisional_text(self):
+    def test_submit_answer_does_not_stream_provisional_text(self):
         answer = (
             "The notice period is thirty days [1]. Contact user@example.com "
             "for details about the policy and its application."
@@ -402,12 +402,16 @@ class TestAnswerService(unittest.TestCase):
         self.assertIn("30 days", result.answer)
         self.assertEqual(len(result.citations), 1)
 
-    def test_uncited_answer_returns_all_sources_degraded(self):
+    def test_uncited_answer_is_flagged_incomplete(self):
         result = self._generate("The notice period is 30 days.")
-        self.assertEqual(len(result.citations), 2)
+        # §5B: attributing this answer to every source is a KNOWN DEFECT —
+        # the desired behavior (no fabricated citations) is an xfail in
+        # tests/characterization/test_known_defect_regressions.py. Only the
+        # degradation signal is a contract here; do not assert the
+        # all-sources citation list as correct.
         self.assertFalse(result.citations_complete)
 
-    def test_generate_streams_provisional_answer_text(self):
+    def test_generate_does_not_stream_provisional_answer_text(self):
         text = (
             "The notice period is thirty days [1]. More details are stated below "
             "with the relevant terms, conditions, and exceptions."
@@ -435,6 +439,12 @@ class TestAnswerService(unittest.TestCase):
 
 
 class TestSubstantiveRequestGuards(unittest.TestCase):
+    """MIGRATION-RETIRE (AUDIT S1): heuristic greeting/substantive gate.
+
+    Typed planning replaces this short-circuit. Keep green during the
+    migration, then delete/replace — do not preserve as a routing contract.
+    """
+
     def test_greeting_only(self):
         self.assertTrue(is_greetingish_short("hey"))
         self.assertTrue(is_greetingish_short("good morning"))
@@ -481,6 +491,12 @@ class TestAcknowledgmentGate(unittest.TestCase):
 
 
 class TestGreetingAcknowledgment(unittest.TestCase):
+    """MIGRATION-RETIRE (AUDIT S1/S4): greeting-prefix heuristic.
+
+    Deterministic greeting decoration may survive, but the routing decision
+    that triggers it moves to typed planning.
+    """
+
     def test_greeting_prefix_prepended(self):
         from services.ai.rag.answer import with_greeting
 
@@ -519,6 +535,12 @@ class TestGreetingAcknowledgment(unittest.TestCase):
 
 
 class TestCapabilityGate(unittest.TestCase):
+    """MIGRATION-RETIRE (AUDIT S1): regex capability-question gate.
+
+    Replaced by typed planning; keep only as a current-behavior net until
+    then.
+    """
+
     def test_capability_questions_match(self):
         from services.ai.rag.orchestrator import _CAPABILITY_RE
 
@@ -625,6 +647,11 @@ class TestCapabilityGate(unittest.TestCase):
 
 
 class TestUnifiedRouter(unittest.TestCase):
+    """MIGRATION-RETIRE (AUDIT S1/S4): parser for the legacy router's
+    free-text JSON decision. Typed output makes these fail-open parsing
+    cases obsolete.
+    """
+
     def _router(self, reply_text: str, raises: Exception | None = None):
         from services.ai.rag.router import RouterService
 
@@ -722,6 +749,12 @@ class TestUnifiedRouter(unittest.TestCase):
 
 
 class TestPipelineMcpRouting(unittest.TestCase):
+    """MIGRATION-RETIRE (AUDIT S1): legacy source-aware router dispatch.
+
+    Replaced by the typed TurnDecision source; do not preserve these
+    keyword-trigger expectations as requirements.
+    """
+
     def test_legacy_router_uses_source_aware_call_when_mcp_tools_exist(self):
         from services.ai.rag.orchestrator import RagOrchestrator
 
@@ -852,6 +885,13 @@ class TestPipelineMcpRouting(unittest.TestCase):
 
 
 class TestAgenticConversationalRouting(unittest.TestCase):
+    """MIGRATION-RETIRE (AUDIT S1/S4): prose-coverage answer acceptance.
+
+    These assertions encode which plain-text responses were "close enough"
+    under the old heuristics; typed answer drafts replace the acceptance
+    rules.
+    """
+
     def test_reply_conversationally_accepted_for_capability_question(self):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("reply_conversationally", {

@@ -70,6 +70,44 @@ class TestDocumentControllerGuards(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 404)
 
+    def test_mark_safe_success(self):
+        with patch.object(
+            document_controller, "transition_to_available"
+        ) as transition:
+            result = document_controller.mark_document_version_safe(
+                self.document_id, self.version_id, self.db, self.admin
+            )
+
+        transition.assert_called_once_with(self.db, self.version)
+        self.assertEqual(result, {"message": "Document version marked as safe"})
+
+    def test_quarantine_success_returns_reason(self):
+        with patch.object(
+            document_controller, "transition_to_quarantined"
+        ) as transition:
+            result = document_controller.quarantine_document_version(
+                self.document_id, self.version_id, self.db, self.admin, "suspicious"
+            )
+
+        transition.assert_called_once_with(self.db, self.version, "suspicious")
+        self.assertEqual(result, {
+            "message": "Document version quarantined",
+            "reason": "suspicious",
+        })
+
+    def test_mark_safe_rejects_admin_from_another_org(self):
+        outsider = SimpleNamespace(
+            role=UserRole.ORG_ADMIN,
+            organizationId=uuid.uuid4(),
+        )
+
+        with self.assertRaises(HTTPException) as raised:
+            document_controller.mark_document_version_safe(
+                self.document_id, self.version_id, self.db, outsider
+            )
+
+        self.assertEqual(raised.exception.status_code, 403)
+
     def test_review_action_bad_request_is_mapped(self):
         with patch.object(
             document_controller,

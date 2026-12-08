@@ -2,7 +2,11 @@
 
 Unit part (DB-free): normalization, threshold math, payload gating.
 Integration part (RUN_DB_TESTS=1): real pgvector store → exact hit,
-semantic hit, tenant isolation, watermark staleness, eviction.
+semantic hit, org/workspace isolation, watermark staleness, eviction.
+
+Scope note: these pin ORG/WORKSPACE isolation only. The cache key's missing
+user/history/tool context (F5) is a known defect; the desired key behavior is
+asserted by the xfail in tests/characterization/test_known_defect_regressions.py.
 """
 
 from __future__ import annotations
@@ -302,7 +306,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 createdBy=self.uid, modifiedBy=self.uid))
             self.db.commit()
 
-        def test_exact_hit_and_tenant_isolation(self):
+        def test_exact_hit_and_org_workspace_isolation(self):
             self._seed_document(self.ws)
             self._store("What is the notice period?", _vector([0.1]))
 

@@ -15,6 +15,38 @@ which gained pytest as a *dev* dependency so the suite runs from `backend/`.
 | `test_known_defect_regressions.py` | Real regression tests against production code (`_validate_scope`, `McpServerClient._post`, `semantic_cache.lookup`, `global_exception_handler`, ...) asserting the DESIRED behavior for confirmed defects; `xfail(strict=True)` today. |
 | `telemetry.py`, `scenarios.py`, `test_telemetry_harness.py`, `test_baseline_scenarios.py` | Reference/characterization tooling for the audit program: a turn telemetry recorder and scripted replays of the audited call shapes. Their tests mostly verify the instrumentation itself — except `provider_failure`, which drives the real `complete_with_resilience` retry engine. They exist so later migration work can prove call-count improvements against a reproducible baseline. |
 
+## Existing test suite: audit outcome
+
+The 19 pre-existing files under `backend/tests/` are **kept** (232 passing +
+2 DB-gated skips before this package existed). They are real application
+tests and are not superseded by the fixtures here. The baseline review did
+correct these accuracy issues:
+
+- `test_tool_args.py`: repair-helper tests are now labeled as legacy helper
+  mechanics, not an execution contract — F7 requires truncated calls to be
+  rejected, which stays an xfail here.
+- `test_rag_guardrails.py`: the uncited-answer test asserts only the
+  degraded flag, not the §5B all-sources citation list; two test names no
+  longer claim provisional streaming where the assertion is silence.
+- `test_semantic_cache.py`: the isolation test is named for org/workspace
+  scope, and its docstring points at the F5 user/context xfail.
+- `test_sql_tool.py`, `test_version_diff_service.py`: docstrings no longer
+  claim to mirror retrieval's NULL-workspace behavior (that divergence is
+  the F2 defect).
+- `test_hybrid_retrieval.py`: added an explicit workspace-scope + parameter
+  assertion alongside the org/latest-version SQL check.
+- `test_integration_workspace_isolation.py`: fixed the org-B fixture label
+  and added a cross-org workspace-UUID probe.
+- `test_document_controller_guards.py`: added mark-safe/quarantine success
+  paths and a cross-org admin check (the audit noted only guard-path tests).
+
+Scenario tests that freeze heuristics slated for replacement are marked
+`MIGRATION-RETIRE (AUDIT S1...)` in place: `test_mcp_gateway.py::
+TestToolSchemaFiltering`, and in `test_rag_guardrails.py` the substantive/
+greeting gate, capability gate, unified router, pipeline MCP routing and
+agentic conversational-routing classes. They must be deleted or rewritten
+when typed planning lands — never treated as permanent routing requirements.
+
 ## Contents
 
 | File | Purpose |
