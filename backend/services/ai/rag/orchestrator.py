@@ -182,6 +182,38 @@ class RagOrchestrator:
             self.answer.gateway = self._gateway
         return self._gateway
 
+    def _safe_rollback(self, db: Session, stage: str) -> None:
+        """Roll a possibly-poisoned session back to a clean state. Best-effort
+        DB work (cache probes, hit accounting, cache stores) must never leave
+        the request session in a failed transaction — the main turn would
+        die on its next commit with an unrelated error."""
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001 — rollback must never raise out
+            logger.warning("Session rollback failed after %s", stage, exc_info=True)
+
+    @staticmethod
+    def _join_bridge_warmup(bridge_thread, turn_deadline, *, fallback_timeout=45.0) -> None:
+        """Join the MCP prewarm thread, bounded by the turn deadline.
+
+        The warmup honors the same deadline/cancellation on every remote
+        connect it makes, so this join can never block past the turn's
+        remaining budget. Without a deadline (unit harnesses) a generous
+        fallback bounds the wait anyway."""
+        if bridge_thread is None or not bridge_thread.is_alive():
+            return
+        if turn_deadline is not None:
+            remaining = turn_deadline - time.monotonic()
+            timeout = max(0.25, remaining)
+        else:
+            timeout = fallback_timeout
+        bridge_thread.join(timeout=timeout)
+        if bridge_thread.is_alive():
+            logger.warning(
+                "MCP bridge warmup did not finish within %.1fs; continuing without it",
+                timeout,
+            )
+
     def _route(
         self, query, recent_turns, history_snippet, followup_note,
         available_mcp_tools=None,
@@ -255,15 +287,30 @@ class RagOrchestrator:
         on_event=None,
         on_token=None,
         cancel_event=None,
+        turn_context=None,
     ) -> ChatMessage:
-        """Full RAG turn. Returns the persisted assistant ChatMessage."""
+        """Full RAG turn. Returns the persisted assistant ChatMessage.
+
+        `turn_context` (services.turn_context.TurnContext) carries the
+        turn's identity, absolute deadline and cancellation event into every
+        row this turn persists and every provider/MCP call it makes. When
+        absent (unit harnesses, direct callers) the turn runs without a
+        turn-level identity or deadline, exactly as before."""
         config = self.config
         gateway = self._gateway_lazy()
         gateway_provider = gateway.provider_name
+        turn_id = turn_context.turn_id if turn_context is not None else None
+        turn_deadline = turn_context.deadline if turn_context is not None else None
+        # One cancellation source per turn: the turn context's event when a
+        # context was supplied, otherwise the caller's bare event.
+        effective_cancel = (
+            turn_context.cancel_event if turn_context is not None else None
+        ) or cancel_event
 
         # 1. Persist the user query FIRST (crash-safe audit trail).
         user_message = ChatMessage(
             conversation_id=conversation.id,
+            turn_id=turn_id,
             role=MessageRole.USER,
             category=MessageCategory.QUERY,
             content=query,
@@ -280,7 +327,9 @@ class RagOrchestrator:
             organization_id=conversation.organization_id,
             user_id=conversation.user_id,
             conversation_id=conversation.id,
-            cancel_event=cancel_event,
+            cancel_event=effective_cancel,
+            deadline=turn_deadline,
+            turn_id=turn_id,
         ))
         try:
             # 2. INPUT guardrail: prompt-injection screening of the user's own
@@ -297,6 +346,7 @@ class RagOrchestrator:
                 )
                 assistant = ChatMessage(
                     conversation_id=conversation.id,
+                    turn_id=turn_id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
                     content=guardrails.refusal_text(),
@@ -384,6 +434,7 @@ class RagOrchestrator:
                 }
                 assistant = ChatMessage(
                     conversation_id=conversation.id,
+                    turn_id=turn_id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
                     content=_capability_answer(_user_tool_calling),
@@ -429,6 +480,7 @@ class RagOrchestrator:
                 }
                 assistant = ChatMessage(
                     conversation_id=conversation.id,
+                    turn_id=turn_id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
                     content=_render_document_list(inventory_state),
@@ -486,6 +538,7 @@ class RagOrchestrator:
                 }
                 assistant = ChatMessage(
                     conversation_id=conversation.id,
+                    turn_id=turn_id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
                     content=content,
@@ -515,7 +568,14 @@ class RagOrchestrator:
                 len(history_context.recent_turns),
                 bool(history_context.older_summary),
             )
-            db.commit()  # persist cached history summary if rebuilt
+            # Persist the rebuilt older-history summary. Best-effort with
+            # rollback: a failure here must never poison the request session
+            # — the turn itself does not depend on the summary being cached.
+            try:
+                db.commit()
+            except Exception as exc:  # noqa: BLE001 — summary cache is best-effort
+                logger.warning("History summary persistence failed (non-fatal): %s", exc)
+                self._safe_rollback(db, "history summary commit")
 
             cache_hit = None
             cache_embedding = None
@@ -545,17 +605,35 @@ class RagOrchestrator:
                 # the bridge itself is DB-free (HTTP + module caches).
                 import threading
                 from services.mcp_service import get_active_mcp_config
+                from services.mcp_gateway import McpBridgeLease
 
                 owner = _owner
                 mcp_config = get_active_mcp_config(owner) if owner is not None else None
                 bridge_box: list = []
+                # Abort switch for the prewarm thread: set on every exit so
+                # a still-running discovery stops promptly instead of
+                # finishing every remote connect after the turn is over
+                # (notably on the cache-hit return, which needs no bridge).
+                warmup_abort = threading.Event()
+
+                class _OrCancel:
+                    """Composite cancellation: the turn's event OR the
+                    warmup abort switch."""
+
+                    def __init__(self, *events):
+                        self._events = [e for e in events if e is not None]
+
+                    def is_set(self) -> bool:
+                        return any(e.is_set() for e in self._events)
+
+                build_cancel = _OrCancel(warmup_abort, effective_cancel)
 
                 def _build_bridge() -> None:
-                    if mcp_config is None:
+                    if mcp_config is None or warmup_abort.is_set():
                         return
                     from services.mcp_gateway import build_mcp_bridge
                     try:
-                        bridge_box.append(build_mcp_bridge(
+                        bridge = build_mcp_bridge(
                             mcp_config,
                             connect_timeout=config.mcp_connect_timeout,
                             tool_timeout=config.mcp_tool_timeout,
@@ -577,7 +655,16 @@ class RagOrchestrator:
                             if config.mcp_semantic_tools_enabled
                             else None,
                             semantic_distance=config.mcp_semantic_distance,
-                        ))
+                            deadline=turn_deadline,
+                            cancel_event=build_cancel,
+                        )
+                        if warmup_abort.is_set():
+                            # Abandoned mid-build (turn finished first):
+                            # nothing will ever consume this bridge — close
+                            # it here so no remote session outlives the turn.
+                            McpBridgeLease(bridge).close()
+                        else:
+                            bridge_box.append(bridge)
                     except Exception:  # noqa: BLE001 — MCP is fault-isolated
                         logger.warning("MCP bridge build failed", exc_info=True)
                         bridge_box.append(None)
@@ -595,42 +682,59 @@ class RagOrchestrator:
                 # traffic internally and is bypassed while a clarifying
                 # question is pending. cache_embedding is passed through so
                 # the completed turn can be cached for future turns.
-                if not pending_needs_info:
-                    probe_started = time.perf_counter()
-                    cache_hit, cache_embedding = self._cache_probe(
+                try:
+                    if not pending_needs_info:
+                        probe_started = time.perf_counter()
+                        cache_hit, cache_embedding = self._cache_probe(
+                            db,
+                            conversation=conversation,
+                            query=query,
+                            document_ids=document_ids,
+                            started=started,
+                            retrieval_metadata=retrieval_metadata,
+                            turn_id=turn_id,
+                        )
+                        if cache_hit is not None:
+                            return cache_hit
+                        logger.info(
+                            "RAG CACHE PROBE: %.2fs (hit=False, embedding=%.1fchars)",
+                            time.perf_counter() - probe_started,
+                            float(len(query)),
+                        )
+                    # Bounded join: the warmup enforces the turn deadline and
+                    # cancellation on every remote connect, so this join can
+                    # never block past the turn's remaining budget.
+                    self._join_bridge_warmup(bridge_thread, turn_deadline)
+                    mcp_bridge = bridge_box[0] if bridge_box else None
+                    return self._answer_agentic(
                         db,
                         conversation=conversation,
                         query=query,
-                        document_ids=document_ids,
-                        started=started,
+                        standalone=query,
+                        history_context=history_context,
                         retrieval_metadata=retrieval_metadata,
+                        budget=budget,
+                        started=started,
+                        document_ids=document_ids,
+                        followup_hint=pending_needs_info,
+                        cache_embedding=cache_embedding,
+                        on_event=on_event,
+                        on_token=on_token,
+                        mcp_bridge=mcp_bridge,
+                        turn_id=turn_id,
+                        turn_deadline=turn_deadline,
                     )
-                    if cache_hit is not None:
-                        return cache_hit
-                    logger.info(
-                        "RAG CACHE PROBE: %.2fs (hit=False, embedding=%.1fchars)",
-                        time.perf_counter() - probe_started,
-                        float(len(query)),
-                    )
-                if bridge_thread is not None:
-                    bridge_thread.join()
-                mcp_bridge = bridge_box[0] if bridge_box else None
-                return self._answer_agentic(
-                    db,
-                    conversation=conversation,
-                    query=query,
-                    standalone=query,
-                    history_context=history_context,
-                    retrieval_metadata=retrieval_metadata,
-                    budget=budget,
-                    started=started,
-                    document_ids=document_ids,
-                    followup_hint=pending_needs_info,
-                    cache_embedding=cache_embedding,
-                    on_event=on_event,
-                    on_token=on_token,
-                    mcp_bridge=mcp_bridge,
-                )
+                finally:
+                    # ONE bridge owner: whatever the prewarm built is closed
+                    # here on EVERY exit — cache hit, answer, build failure
+                    # or exception. _answer_agentic closes only a bridge IT
+                    # built (the mcp_bridge=None hand-off), so a prebuilt
+                    # bridge is closed exactly once, by this lease.
+                    warmup_abort.set()
+                    self._join_bridge_warmup(bridge_thread, turn_deadline)
+                    built = bridge_box[0] if bridge_box else None
+                    if built is not None:
+                        McpBridgeLease(built).close()
 
             # 6. Pipeline mode: source-aware unified routing keeps document
             # questions on the fast path and escalates MCP/hybrid/uncertain
@@ -646,6 +750,7 @@ class RagOrchestrator:
             available_mcp_tools = []
             from database.models.user import User
             from services.mcp_service import get_active_mcp_config
+            from services.mcp_gateway import McpBridgeLease
 
             owner = db.get(User, conversation.user_id)
             mcp_config = get_active_mcp_config(owner) if owner is not None else None
@@ -674,6 +779,8 @@ class RagOrchestrator:
                     if config.mcp_semantic_tools_enabled
                     else None,
                     semantic_distance=config.mcp_semantic_distance,
+                    deadline=turn_deadline,
+                    cancel_event=effective_cancel,
                 )
                 if mcp_bridge.healthy:
                     available_mcp_tools = mcp_bridge.routing_catalog()
@@ -683,56 +790,60 @@ class RagOrchestrator:
                 mcp_bridge = None
                 available_mcp_tools = []
 
-            decision = self._route(
-                query,
-                recent_turns,
-                history_snippet,
-                followup_note,
-                available_mcp_tools=available_mcp_tools or None,
-            )
-            standalone = decision.standalone_question
-            intent_label = decision.intent
-            retrieval_metadata["intent"] = {
-                "label": decision.intent,
-                "confidence": decision.confidence,
-                "classifier": decision.router,
-                "raw_query": query,
-                "standalone_question": standalone,
-                "is_compound": decision.is_compound,
-                "source": decision.source,
-            }
-
-            if decision.source == "documents" and mcp_bridge is not None:
-                mcp_bridge.close()
-                mcp_bridge = None
-
-            if (
-                decision.source == "documents"
-                and intent_label != INTENT_CHIT_CHAT
-                and not pending_needs_info
-            ):
-                cache_hit, cache_embedding = self._cache_probe(
-                    db,
-                    conversation=conversation,
-                    query=query,
-                    document_ids=document_ids,
-                    started=started,
-                    retrieval_metadata=retrieval_metadata,
+            # ONE bridge owner for the whole pipeline branch: the lease
+            # closes the bridge on EVERY exit below (cache hit, escalation,
+            # compound, chit-chat, single-query answer) and on any exception
+            # the branch raises — a router failure can no longer strand the
+            # remote sessions opened for routing.
+            bridge_lease = McpBridgeLease(mcp_bridge)
+            try:
+                decision = self._route(
+                    query,
+                    recent_turns,
+                    history_snippet,
+                    followup_note,
+                    available_mcp_tools=available_mcp_tools or None,
                 )
-                if cache_hit is not None:
-                    return cache_hit
+                standalone = decision.standalone_question
+                intent_label = decision.intent
+                retrieval_metadata["intent"] = {
+                    "label": decision.intent,
+                    "confidence": decision.confidence,
+                    "classifier": decision.router,
+                    "raw_query": query,
+                    "standalone_question": standalone,
+                    "is_compound": decision.is_compound,
+                    "source": decision.source,
+                }
 
-            # Escalation requires tool calling to be ON: with it off, mcp/
-            # hybrid/runtime sources degrade to the pipeline retrieval path.
-            # With it ON, the pipeline router's own judgment still escalates
-            # MCP questions to the tool loop (its existing behavior) — the
-            # toggle gates TOOL USAGE, not the router's routing judgment.
-            if (
-                decision.source in {"mcp", "hybrid", "uncertain", "runtime"}
-                and _user_tool_calling
-            ):
-                retrieval_metadata["intent"]["execution_path"] = "agentic_mcp"
-                try:
+                if (
+                    decision.source == "documents"
+                    and intent_label != INTENT_CHIT_CHAT
+                    and not pending_needs_info
+                ):
+                    cache_hit, cache_embedding = self._cache_probe(
+                        db,
+                        conversation=conversation,
+                        query=query,
+                        document_ids=document_ids,
+                        started=started,
+                        retrieval_metadata=retrieval_metadata,
+                        turn_id=turn_id,
+                    )
+                    if cache_hit is not None:
+                        return cache_hit
+
+                # Escalation requires tool calling to be ON: with it off, mcp/
+                # hybrid/runtime sources degrade to the pipeline retrieval
+                # path. With it ON, the pipeline router's own judgment still
+                # escalates MCP questions to the tool loop (its existing
+                # behavior) — the toggle gates TOOL USAGE, not the router's
+                # routing judgment.
+                if (
+                    decision.source in {"mcp", "hybrid", "uncertain", "runtime"}
+                    and _user_tool_calling
+                ):
+                    retrieval_metadata["intent"]["execution_path"] = "agentic_mcp"
                     return self._answer_agentic(
                         db,
                         conversation=conversation,
@@ -753,14 +864,12 @@ class RagOrchestrator:
                         # Lexical schema filtering stays for agentic-mode
                         # tool selection, where there is no router decision.
                         mcp_tool_query=None,
+                        turn_id=turn_id,
+                        turn_deadline=turn_deadline,
                     )
-                finally:
-                    if mcp_bridge is not None:
-                        mcp_bridge.close()
-
-            if mcp_bridge is not None:
-                mcp_bridge.close()
-                mcp_bridge = None
+                # (lease finally below closes the bridge for every other path)
+            finally:
+                bridge_lease.close()
 
             # 6a. Compound gate (pipeline only): decompose into fixed-intent
             # sub-queries, execute each once (depth-1 fan-out — sub-queries
@@ -779,6 +888,7 @@ class RagOrchestrator:
                     started=started,
                     document_ids=document_ids,
                     on_token=on_token,
+                    turn_id=turn_id,
                 )
 
             # 6b. Chit-chat reroutes (pipeline only) — the deterministic
@@ -814,6 +924,7 @@ class RagOrchestrator:
                         retrieval_metadata=retrieval_metadata,
                         started=started,
                         on_token=on_token,
+                        turn_id=turn_id,
                     )
 
             # 5. Embed the standalone question (dimension-guarded).
@@ -842,6 +953,7 @@ class RagOrchestrator:
             if retrieval.empty:
                 retrieval_row = ChatMessage(
                     conversation_id=conversation.id,
+                    turn_id=turn_id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.RETRIEVAL,
                     content="[retrieval record]",
@@ -860,6 +972,7 @@ class RagOrchestrator:
                 )
                 assistant = ChatMessage(
                     conversation_id=conversation.id,
+                    turn_id=turn_id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
                     content=with_greeting(query, NO_CONTEXT_ANSWER),
@@ -910,6 +1023,7 @@ class RagOrchestrator:
             # 9. Persist retrieval audit + assistant answer.
             retrieval_row = ChatMessage(
                 conversation_id=conversation.id,
+                turn_id=turn_id,
                 role=MessageRole.ASSISTANT,
                 category=MessageCategory.RETRIEVAL,
                 content="[retrieval record]",
@@ -938,6 +1052,7 @@ class RagOrchestrator:
             )
             assistant = ChatMessage(
                 conversation_id=conversation.id,
+                turn_id=turn_id,
                 role=MessageRole.ASSISTANT,
                 category=MessageCategory.ANSWER,
                 content=answer_result.answer,
@@ -986,6 +1101,7 @@ class RagOrchestrator:
                 logger.exception("RAG generation failed for conversation %s", conversation.id)
             assistant = ChatMessage(
                 conversation_id=conversation.id,
+                turn_id=turn_id,
                 role=MessageRole.ASSISTANT,
                 category=MessageCategory.ANSWER,
                 content="Sorry — I couldn't generate an answer right now. Please try again.",
@@ -1000,6 +1116,40 @@ class RagOrchestrator:
                         if isinstance(exc, GatewayCancelled)
                         else "generation_failed"
                     ),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            db.add(assistant)
+            db.commit()
+            raise
+        except Exception as exc:
+            # Terminal failure normalization: every NON-gateway failure
+            # (usage-accounting abort, credit exhaustion, an unexpected
+            # service error) still leaves this turn's failed ANSWER record —
+            # the audit trail never ends mid-turn without an outcome row.
+            # The request session may be poisoned at this point; roll it
+            # back to a clean state BEFORE writing the failure record.
+            logger.exception(
+                "RAG turn terminated by unexpected failure for conversation %s",
+                conversation.id,
+            )
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001 — rollback must never mask the error
+                logger.warning("Session rollback failed during failure handling", exc_info=True)
+            assistant = ChatMessage(
+                conversation_id=conversation.id,
+                turn_id=turn_id,
+                role=MessageRole.ASSISTANT,
+                category=MessageCategory.ANSWER,
+                content="Sorry — I couldn't generate an answer right now. Please try again.",
+                intent=intent_label,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                status="failed",
+                model=None,
+                provider=gateway_provider,
+                metadata_json={
+                    "error": "turn_failed",
                     "error_type": type(exc).__name__,
                 },
             )
@@ -1035,11 +1185,14 @@ class RagOrchestrator:
         document_ids: list[uuid.UUID] | None = None,
         started: float,
         retrieval_metadata: dict,
+        turn_id: uuid.UUID | None = None,
     ) -> tuple[ChatMessage | None, list[float] | None]:
         """Return a cache hit and its query vector, or a miss with the vector.
 
         Cache failures fall through to the normal RAG path except for credit
-        exhaustion, which must remain visible to the caller.
+        exhaustion, which must remain visible to the caller. Every failure
+        here is ISOLATED: the request session is explicitly rolled back so
+        a failed best-effort cache read can never poison the main turn.
         """
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
@@ -1073,7 +1226,9 @@ class RagOrchestrator:
                         _SC.createdBy == conversation.user_id,
                     )
                 ).scalar()
-            except Exception:  # noqa: BLE001 — probe must never break a turn
+            except Exception as exc:  # noqa: BLE001 — probe must never break a turn
+                logger.warning("Semantic cache count failed (non-fatal): %s", exc)
+                self._safe_rollback(db, "cache probe count")
                 entry_count = None
         if entry_count == 0:
             return None, None
@@ -1100,6 +1255,7 @@ class RagOrchestrator:
             if isinstance(exc, (AiCreditsExhaustedError, GatewayCancelled)):
                 raise
             logger.warning("Semantic cache probe failed (non-fatal): %s", exc)
+            self._safe_rollback(db, "cache probe lookup")
             return None, None
         if entry is None:
             return None, embedding
@@ -1123,6 +1279,7 @@ class RagOrchestrator:
             return None, embedding
         retrieval_row = ChatMessage(
             conversation_id=conversation.id,
+            turn_id=turn_id,
             role=MessageRole.ASSISTANT,
             category=MessageCategory.RETRIEVAL,
             content="[retrieval record]",
@@ -1141,6 +1298,7 @@ class RagOrchestrator:
         )
         assistant = ChatMessage(
             conversation_id=conversation.id,
+            turn_id=turn_id,
             role=MessageRole.ASSISTANT,
             category=MessageCategory.ANSWER,
             content=content,
@@ -1158,7 +1316,11 @@ class RagOrchestrator:
         db.add(retrieval_row)
         db.add(assistant)
         db.commit()
-        semantic_cache.record_hit(db, entry)
+        try:
+            semantic_cache.record_hit(db, entry)
+        except Exception as exc:  # noqa: BLE001 — hit accounting is best-effort
+            logger.warning("Semantic cache hit accounting failed (non-fatal): %s", exc)
+            self._safe_rollback(db, "cache hit accounting")
         logger.info("Semantic cache hit (%.3f) for conversation %s", similarity or 0.0, conversation.id)
         return assistant, embedding
 
@@ -1201,24 +1363,28 @@ class RagOrchestrator:
         citations = (assistant.citations or {}).get("sources", [])
         if not _has_verified_citations(citations, sources):
             return
-        semantic_cache.store(
-            db,
-            organization_id=conversation.organization_id,
-            workspace_id=conversation.workspace_id,
-            user_id=user_id,
-            query=query,
-            query_embedding=query_embedding,
-            document_scope=_document_scope_key(document_ids),
-            payload={
-                "content": assistant.content,
-                "citations": citations,
-                "sources": sources,
-                "model": assistant.model,
-                "provider": assistant.provider,
-                "status": assistant.status,
-                "grounded": True,
-            },
-        )
+        try:
+            semantic_cache.store(
+                db,
+                organization_id=conversation.organization_id,
+                workspace_id=conversation.workspace_id,
+                user_id=user_id,
+                query=query,
+                query_embedding=query_embedding,
+                document_scope=_document_scope_key(document_ids),
+                payload={
+                    "content": assistant.content,
+                    "citations": citations,
+                    "sources": sources,
+                    "model": assistant.model,
+                    "provider": assistant.provider,
+                    "status": assistant.status,
+                    "grounded": True,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — cache writes are best-effort
+            logger.warning("Semantic cache store failed (non-fatal): %s", exc)
+            self._safe_rollback(db, "cache store")
 
     # -- agentic path ----------------------------------------------------------
 
@@ -1240,17 +1406,21 @@ class RagOrchestrator:
         on_event=None,
         mcp_bridge=None,
         mcp_tool_query: str | None = None,
+        turn_id: uuid.UUID | None = None,
+        turn_deadline: float | None = None,
     ) -> ChatMessage:
         """Bounded tool-calling loop (RAG_MODE=agentic). The loop is the
         router: the model decides search / re-search / ask-user /
         reply-conversationally / submit; the guards safety net, tenant
         scoping, citation validation and termination stay in code. Every
-        tool step is persisted (TOOL_CALL/TOOL_RESULT) alongside the final
-        answer row."""
+        tool step is persisted (TOOL_CALL/TOOL_RESULT) AT EXECUTION TIME —
+        on its own short-lived session, so an unexpected failure mid-loop
+        can no longer lose the in-flight tool audit rows — alongside the
+        final answer row."""
         from services.ai.rag.agent import AgenticRagService
         from database.models.user import User
         from services.mcp_service import get_active_mcp_config
-        from services.mcp_gateway import build_mcp_bridge
+        from services.mcp_gateway import build_mcp_bridge, McpBridgeLease
 
         config = self.config
         gateway = self._gateway_lazy()
@@ -1260,8 +1430,52 @@ class RagOrchestrator:
             retrieval=self.retrieval, history=self.history,
         )
 
-        # Reuse a bridge opened by pipeline routing. Agentic-only callers
-        # create and own their bridge here.
+        # Execution-time audit recorder: every TOOL_CALL/TOOL_RESULT the
+        # loop records lands in the database immediately, on a dedicated
+        # session (audit failures roll back THAT session — the request
+        # session driving the answer is never poisoned by audit writes).
+        # A started tool always gets its outcome row: the loop records the
+        # TOOL_RESULT even when the call errors.
+        provider_name = gateway.provider_name
+
+        def _record_step(step: dict) -> None:
+            audit_db = None
+            try:
+                audit_db = (
+                    self.db_session_factory()
+                    if self.db_session_factory is not None else db
+                )
+                audit_db.add(ChatMessage(
+                    conversation_id=conversation.id,
+                    turn_id=turn_id,
+                    role=MessageRole.ASSISTANT,
+                    category=step["category"],
+                    content=step["content"],
+                    metadata_json={
+                        **retrieval_metadata,
+                        "agent_turn": True,
+                        **step.get("metadata", {}),
+                    },
+                    intent="agentic",
+                    model=None,
+                    provider=provider_name,
+                    status="complete",
+                ))
+                audit_db.commit()
+            except Exception as exc:  # noqa: BLE001 — audit is best-effort
+                logger.warning("Agent tool audit row could not be persisted: %s", exc)
+                if audit_db is not None:
+                    try:
+                        audit_db.rollback()
+                    except Exception:  # noqa: BLE001 — rollback must never raise out
+                        logger.warning("Audit session rollback failed", exc_info=True)
+            finally:
+                if audit_db is not None and audit_db is not db:
+                    audit_db.close()
+
+        # Reuse a bridge opened by pipeline routing or the prewarm; the
+        # CALLER owns that bridge. Agentic-only callers create and own
+        # their bridge here.
         owns_mcp_bridge = mcp_bridge is None
         if mcp_bridge is None:
             owner = db.get(User, conversation.user_id)
@@ -1290,6 +1504,7 @@ class RagOrchestrator:
                         if config.mcp_semantic_tools_enabled
                         else None,
                         semantic_distance=config.mcp_semantic_distance,
+                        deadline=turn_deadline,
                     )
 
         try:
@@ -1307,36 +1522,18 @@ class RagOrchestrator:
                 query_embedding_seed=cache_embedding,
                 on_event=on_event,
                 on_token=on_token,
+                on_step=_record_step,
+                turn_deadline=turn_deadline,
             )
         finally:
             if owns_mcp_bridge and mcp_bridge is not None:
-                mcp_bridge.close()
+                McpBridgeLease(mcp_bridge).close()
 
         retrieval_metadata["intent"] = {
             "label": result.intent,
             "router": "agentic_loop",
             "raw_query": query,
         }
-
-        # Persist per-step tool audit rows (not rendered in the UI; the
-        # history fetch only reads QUERY/ANSWER rows, so they don't pollute
-        # future context).
-        for step in result.steps:
-            db.add(ChatMessage(
-                conversation_id=conversation.id,
-                role=MessageRole.ASSISTANT,
-                category=step["category"],
-                content=step["content"],
-                metadata_json={
-                    **retrieval_metadata,
-                    "agent_turn": True,
-                    **step["metadata"],
-                },
-                intent="agentic",
-                model=result.model,
-                provider=gateway.provider_name,
-                status="complete",
-            ))
 
         # OUTPUT guardrail (agentic): same egress filter as the pipeline path,
         # applied before the answer is persisted or streamed.
@@ -1354,6 +1551,7 @@ class RagOrchestrator:
         # PREVIOUS turn's retrieval row — stale sources shown for this turn.
         db.add(ChatMessage(
             conversation_id=conversation.id,
+            turn_id=turn_id,
             role=MessageRole.ASSISTANT,
             category=MessageCategory.RETRIEVAL,
             content="[retrieval record]",
@@ -1374,6 +1572,7 @@ class RagOrchestrator:
 
         assistant = ChatMessage(
             conversation_id=conversation.id,
+            turn_id=turn_id,
             role=MessageRole.ASSISTANT,
             category=MessageCategory.ANSWER,
             content=result.answer,
@@ -1488,6 +1687,7 @@ class RagOrchestrator:
         retrieval_metadata: dict,
         started: float,
         on_token=None,
+        turn_id: uuid.UUID | None = None,
     ) -> ChatMessage:
         """Conversational reply for greetings/small talk: no retrieval, no citations.
 
@@ -1539,6 +1739,7 @@ class RagOrchestrator:
 
         assistant = ChatMessage(
             conversation_id=conversation.id,
+            turn_id=turn_id,
             role=MessageRole.ASSISTANT,
             category=MessageCategory.ANSWER,
             content=chit_content,
@@ -1573,6 +1774,7 @@ class RagOrchestrator:
         started: float,
         document_ids: list[uuid.UUID] | None,
         on_token=None,
+        turn_id: uuid.UUID | None = None,
     ) -> ChatMessage:
         """Depth-1 fan-out: decompose → run each sub-query through its intent
         flow → synthesize. Sub-queries never re-classify (termination guard).
@@ -1625,6 +1827,7 @@ class RagOrchestrator:
             # Persist one retrieval audit row per sub-query, win or lose.
             db.add(ChatMessage(
                 conversation_id=conversation.id,
+                turn_id=turn_id,
                 role=MessageRole.ASSISTANT,
                 category=MessageCategory.RETRIEVAL,
                 content="[retrieval record]",
@@ -1701,6 +1904,7 @@ class RagOrchestrator:
             answer_result = draft["answer_result"]
             assistant = ChatMessage(
                 conversation_id=conversation.id,
+                turn_id=turn_id,
                 role=MessageRole.ASSISTANT,
                 category=MessageCategory.ANSWER,
                 content=answer_result.answer,
@@ -1755,6 +1959,7 @@ class RagOrchestrator:
         )
         assistant = ChatMessage(
             conversation_id=conversation.id,
+            turn_id=turn_id,
             role=MessageRole.ASSISTANT,
             category=MessageCategory.ANSWER,
             content=synthesis.answer,

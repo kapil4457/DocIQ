@@ -214,6 +214,8 @@ class McpToolBridge:
         embedding_loader=None,
         seed_query_embedding: list[float] | None = None,
         semantic_distance: float = 0.72,
+        deadline: float | None = None,
+        cancel_event=None,
     ) -> None:
         # entries: [{"openai_name", "server", "tool", "description", "input_schema"}]
         self.entries = entries
@@ -228,6 +230,10 @@ class McpToolBridge:
         self._connect_timeout = connect_timeout
         self._policy = policy
         self._server_specs = server_specs or {}
+        # Absolute turn budget + cancellation, propagated to every client
+        # this bridge opens (discovery and lazy per-server reconnects).
+        self._deadline = deadline
+        self._cancel_event = cancel_event
         self._by_name = {e["openai_name"]: e for e in entries}
         self._validated_tools = set(discovered_tools or ())
         self._validated_tools.update(
@@ -487,6 +493,8 @@ class McpToolBridge:
             transport=spec.transport,
             connect_timeout=self._connect_timeout,
             call_timeout=self._tool_timeout,
+            deadline=self._deadline,
+            cancel_event=self._cancel_event,
         )
         try:
             client.connect()
@@ -649,6 +657,8 @@ def build_mcp_bridge(
     embedding_loader=None,
     seed_query_embedding: list[float] | None = None,
     semantic_distance: float = 0.72,
+    deadline: float | None = None,
+    cancel_event=None,
 ) -> McpToolBridge:
     """Load cached per-server tool catalogues and discover uncached servers.
 
@@ -656,11 +666,15 @@ def build_mcp_bridge(
     application using ``<server-url>::<tool-name>`` and marked read-only by
     the server. Server annotations alone never grant permission. ``all`` is
     an explicit operator opt-in that exposes every discovered tool.
+
+    `deadline` (absolute time.monotonic()) and `cancel_event` bound every
+    connection this build opens, and are remembered by the bridge for lazy
+    per-server reconnects during the turn.
     """
     if policy not in {"read_only", "all"}:
         raise ValueError(f"Unsupported MCP tool policy {policy!r}")
     if not config or not config.servers:
-        return McpToolBridge(entries=[], clients=[], failures=[], tool_timeout=tool_timeout,policy=policy)
+        return McpToolBridge(entries=[], clients=[], failures=[], tool_timeout=tool_timeout, policy=policy)
 
     normalized_allowlist = frozenset(
         normalized
@@ -730,12 +744,18 @@ def build_mcp_bridge(
     def discover_server(
         spec: McpServerSpec,
     ) -> tuple[McpServerClient | None, list[dict[str, Any]], Exception | None]:
+        if cancel_event is not None and cancel_event.is_set():
+            return None, [], McpError("MCP discovery cancelled by the caller")
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, [], McpError("MCP discovery exceeded the turn deadline")
         client = McpServerClient(
             url=spec.url,
             headers=dict(spec.headers),
             transport=spec.transport,
             connect_timeout=connect_timeout,
             call_timeout=tool_timeout,
+            deadline=deadline,
+            cancel_event=cancel_event,
         )
         keep_open = False
         try:
@@ -869,4 +889,43 @@ def build_mcp_bridge(
     embedding_loader=embedding_loader,
     seed_query_embedding=seed_query_embedding,
     semantic_distance=semantic_distance,
+    deadline=deadline,
+    cancel_event=cancel_event,
     )
+
+
+class McpBridgeLease:
+    """Single-owner lifecycle wrapper for one MCP bridge.
+
+    Exactly ONE lease owner closes a bridge, exactly once, on EVERY exit
+    path — success, cache hit, build failure, cancellation or unexpected
+    exception. close() is idempotent and thread-safe, so a lease held by
+    the orchestrator composes safely with bridges that closed themselves.
+    The underlying close performs protocol session termination where the
+    servers support it (see McpServerClient.close)."""
+
+    def __init__(self, bridge) -> None:
+        self.bridge = bridge
+        self._closed = False
+        self._guard = threading.Lock()
+
+    @property
+    def healthy(self) -> bool:
+        return bool(self.bridge is not None and self.bridge.healthy)
+
+    def close(self) -> None:
+        with self._guard:
+            if self._closed:
+                return
+            self._closed = True
+        if self.bridge is not None:
+            try:
+                self.bridge.close()
+            except Exception as exc:  # noqa: BLE001 — cleanup must never raise
+                logger.warning("MCP bridge close failed: %s", exc)
+
+    def __enter__(self) -> "McpBridgeLease":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()

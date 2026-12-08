@@ -44,6 +44,10 @@ async def lifespan(app: FastAPI):
         logger.warning("Object storage unavailable at startup (deferred to first use): %s", exc)
     yield
     logger.info("Shutting down DocuSama backend...")
+    # Stop accepting new chat turn tasks; the pool tracks its live workers
+    # so no turn thread silently outlives the process.
+    from middlewares.stream_concurrency import chat_turn_pool
+    chat_turn_pool().shutdown(wait=False)
 
 app = FastAPI(lifespan=lifespan)
 

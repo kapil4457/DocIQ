@@ -17,8 +17,10 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -27,6 +29,15 @@ import requests
 logger = logging.getLogger("app.services.mcp_client")
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+
+# Hard bounds for one SSE response stream. A server that trickles bytes
+# forever, never terminates its events, or returns an oversized body cannot
+# hold a worker thread past these caps (the deadline watcher also closes
+# the underlying response, unblocking a stalled read).
+_SSE_MAX_BYTES = 1_000_000
+_SSE_MAX_EVENTS = 5_000
+_SSE_WATCH_INTERVAL = 0.05
+_SESSION_TERMINATE_TIMEOUT = 3.0
 
 # Redirect policy:
 #   * NEVER downgrade protocol — an HTTPS endpoint may not redirect to HTTP
@@ -110,17 +121,47 @@ def _assert_public_host(url: str) -> None:
             )
 
 
-def _parse_sse_stream(response: requests.Response, want_id: int | str | None) -> dict:
+def _parse_sse_stream(
+    response: requests.Response,
+    want_id: int | str | None,
+    *,
+    deadline: float | None = None,
+    cancel_event=None,
+    max_bytes: int = _SSE_MAX_BYTES,
+    max_events: int = _SSE_MAX_EVENTS,
+) -> dict:
     """Read an SSE event stream and return the JSON-RPC message with the
     requested id (or the first message when want_id is None — notifications
-    have no response)."""
+    have no response).
+
+    Hard caps: the read terminates at the byte cap, the event cap, the
+    absolute deadline or a caller cancellation — never at the server's
+    leisure. The caller additionally wraps the response in a watcher that
+    force-closes it on deadline/cancel so a stalled (not just slow) read
+    unblocks."""
     data_lines: list[str] = []
+    bytes_read = 0
+    events_seen = 0
     for raw in response.iter_lines(decode_unicode=True):
+        if cancel_event is not None and cancel_event.is_set():
+            raise McpError("MCP SSE stream cancelled by the caller")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise McpError("MCP SSE stream exceeded the turn deadline")
         if raw is None:
             continue
+        bytes_read += len(raw)
+        if bytes_read > max_bytes:
+            raise McpError(
+                f"MCP SSE stream exceeded the {max_bytes}-byte cap"
+            )
         if raw.startswith("data:"):
             data_lines.append(raw[5:].strip())
         elif raw == "" and data_lines:
+            events_seen += 1
+            if events_seen > max_events:
+                raise McpError(
+                    f"MCP SSE stream exceeded the {max_events}-event cap"
+                )
             payload = "\n".join(data_lines)
             data_lines = []
             try:
@@ -132,20 +173,79 @@ def _parse_sse_stream(response: requests.Response, want_id: int | str | None) ->
     raise McpError("SSE stream ended without the expected JSON-RPC response")
 
 
+@contextmanager
+def _close_response_on_deadline_or_cancel(response, deadline: float | None, cancel_event):
+    """Force-close an in-flight response when the turn deadline passes or
+    the caller cancels — the only way a blocked read (server that never
+    sends another byte) unblocks and terminates at the deadline."""
+    if deadline is None and cancel_event is None:
+        yield
+        return
+
+    finished = threading.Event()
+
+    def watch() -> None:
+        while not finished.wait(_SSE_WATCH_INTERVAL):
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            expired = deadline is not None and time.monotonic() >= deadline
+            if cancelled or expired:
+                try:
+                    response.close()
+                except Exception as exc:  # noqa: BLE001 — best-effort unblock
+                    logger.debug("MCP response force-close failed: %s", exc)
+                return
+
+    watcher = threading.Thread(
+        target=watch, name="mcp-response-watch", daemon=True
+    )
+    watcher.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        watcher.join(timeout=0.2)
+
+
 @dataclass
 class McpServerClient:
     """One connection to one MCP server. Methods raise McpError; callers
-    decide whether a failure kills the turn or just drops the server."""
+    decide whether a failure kills the turn or just drops the server.
+
+    `deadline` is the ABSOLUTE time.monotonic() budget of the owning turn;
+    every request clamps its timeout to the time remaining, so a turn can
+    never wait on a slow server past its overall budget. `cancel_event`
+    (the turn's cancel event) stops in-flight requests on disconnect."""
 
     url: str
     headers: dict[str, str]
     transport: str = "http"  # "http" (streamable) | "sse"
     connect_timeout: float = 6.0
     call_timeout: float = 30.0
+    deadline: float | None = None
+    cancel_event: object | None = None
 
     session_id: str | None = None
     _next_id: int = 0
     _http: requests.Session | None = None
+
+    def _remaining_seconds(self) -> float | None:
+        if self.deadline is None:
+            return None
+        return self.deadline - time.monotonic()
+
+    def _clamped_timeout(self, timeout: float) -> float:
+        """Per-request timeout clamped to the turn deadline; raises once the
+        deadline has passed so no new request can start."""
+        remaining = self._remaining_seconds()
+        if remaining is None:
+            return float(timeout)
+        if remaining <= 0:
+            raise McpError("MCP turn deadline exceeded")
+        return min(float(timeout), remaining)
+
+    def _raise_if_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise McpError("MCP call cancelled by the caller")
 
     def _post(self, payload: dict, timeout: float) -> tuple[requests.Response, bool]:
         """POST a JSON-RPC message. Returns (response, is_notification).
@@ -168,6 +268,8 @@ class McpServerClient:
         url = self.url
         credentials_forwarded = True  # still on the configured origin
         for _ in range(4):  # bounded redirect chain
+            self._raise_if_cancelled()
+            timeout = self._clamped_timeout(timeout)
             headers = dict(base_headers)
             if credentials_forwarded:
                 # Configured credentials (e.g. Authorization) + the session
@@ -247,8 +349,20 @@ class McpServerClient:
             ctype = resp.headers.get("Content-Type", "")
             if "text/event-stream" in ctype:
                 try:
-                    msg = _parse_sse_stream(resp, want_id=rid)
+                    with _close_response_on_deadline_or_cancel(
+                        resp, self.deadline, self.cancel_event
+                    ):
+                        msg = _parse_sse_stream(
+                            resp,
+                            want_id=rid,
+                            deadline=self.deadline,
+                            cancel_event=self.cancel_event,
+                        )
                 except requests.RequestException as exc:
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        raise McpError("MCP SSE stream cancelled by the caller") from exc
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                        raise McpError("MCP SSE stream exceeded the turn deadline") from exc
                     raise McpError(
                         f"MCP response stream failed ({type(exc).__name__})"
                     ) from exc
@@ -273,6 +387,7 @@ class McpServerClient:
 
     def connect(self) -> None:
         """Resolve the host (SSRF guard) and run the initialize handshake."""
+        self._raise_if_cancelled()
         _assert_public_host(self.url)
         self._http = requests.Session()
         self._next_id = 0
@@ -324,11 +439,44 @@ class McpServerClient:
         return "\n".join(texts) if texts else "(no content returned)"
 
     def close(self) -> None:
+        """Terminate the MCP session (protocol-level DELETE where the server
+        supports it) and release the HTTP session. Idempotent."""
         if self._http is not None:
             try:
-                self._http.close()
+                self._terminate_session()
             finally:
-                self._http = None
+                http, self._http = self._http, None
+                try:
+                    http.close()
+                except Exception as exc:  # noqa: BLE001 — close must never raise
+                    logger.debug("MCP HTTP session close failed: %s", exc)
+
+    def _terminate_session(self) -> None:
+        """Best-effort protocol session termination for the streamable HTTP
+        transport: DELETE the server endpoint with the negotiated session
+        id so the server releases its per-session state. Servers that do not
+        implement it (405/404) are simply left to expire the session; this
+        must never fail a close."""
+        if not self.session_id or self._http is None:
+            return
+        try:
+            timeout = _SESSION_TERMINATE_TIMEOUT
+            remaining = self._remaining_seconds()
+            if remaining is not None:
+                timeout = min(timeout, max(0.05, remaining))
+            resp = self._http.delete(
+                self.url,
+                headers={"Mcp-Session-Id": self.session_id},
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            resp.close()
+            logger.debug(
+                "MCP session terminated for %s (DELETE %s)",
+                self.url, resp.status_code,
+            )
+        except Exception as exc:  # noqa: BLE001 — termination is best-effort
+            logger.debug("MCP session termination failed for %s: %s", self.url, exc)
 
 
 def new_request_id() -> str:

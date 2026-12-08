@@ -242,4 +242,11 @@ class HistoryService:
             raise
         except Exception as exc:
             logger.warning("History condensation failed (%s); continuing without summary", exc)
+            # A failed summary write must never poison the request session:
+            # roll the aborted transaction back so the turn's own commits
+            # (answer rows, retrieval rows) still succeed.
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001 — rollback must never raise out
+                logger.warning("History summary rollback failed", exc_info=True)
         return cached or ""

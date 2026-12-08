@@ -336,12 +336,26 @@ def move_object(source_key: str, destination_key: str) -> None:
         raise
 
 
-def get_object_bytes(object_key: str) -> bytes | None:
-    """Download one object's bytes (small artifacts: canonical JSON snapshots,
-    ingestion summaries). Returns None when the object doesn't exist."""
+# Hard byte cap for one `get_object_bytes` read. Canonical JSON snapshots
+# are tens of KB; a multi-GB object must never be streamed into memory whole.
+MAX_OBJECT_BYTES = int(os.getenv("R2_MAX_OBJECT_BYTES", str(8 * 1024 * 1024)))
+_READ_CHUNK = 256 * 1024
+
+
+def get_object_bytes(object_key: str, *, max_bytes: int | None = None) -> bytes | None:
+    """Download one object's bytes (small artifacts: canonical JSON
+    snapshots, ingestion summaries). Returns None when the object doesn't
+    exist; raises ObjectStorageError when it is larger than the configured
+    byte cap (`max_bytes`, default R2_MAX_OBJECT_BYTES) or the storage
+    layer failed — an oversized/unreadable object must never be mistaken
+    for a missing one.
+
+    The body is closed on every path (context-managed) and read in bounded
+    chunks up to the cap, so a hostile/huge object cannot pin a connection
+    or exhaust memory."""
+    byte_cap = MAX_OBJECT_BYTES if max_bytes is None else int(max_bytes)
     try:
         response = _client().get_object(Bucket=BUCKET_NAME, Key=object_key)
-        return response["Body"].read()
     except ClientError as exc:
         code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
         if code in ("NoSuchKey", "404"):
@@ -350,7 +364,39 @@ def get_object_bytes(object_key: str) -> bytes | None:
             "Failed to download object", exc_info=True,
             extra={"extra_data": {"objectKey": object_key}},
         )
+        from core.exception_handler import ObjectStorageError
+
+        raise ObjectStorageError("Object storage could not serve the request") from exc
+    body = response.get("Body")
+    if body is None:
         return None
+    try:
+        buffer = bytearray()
+        while True:
+            chunk = body.read(_READ_CHUNK)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if len(buffer) > byte_cap:
+                logger.error(
+                    "Object exceeds the download byte cap",
+                    extra={"extra_data": {
+                        "objectKey": object_key,
+                        "capBytes": byte_cap,
+                    }},
+                )
+                from core.exception_handler import ObjectStorageError
+
+                raise ObjectStorageError(
+                    f"Object {object_key[:80]} is too large to download "
+                    f"(cap {byte_cap} bytes)"
+                )
+        return bytes(buffer)
+    finally:
+        try:
+            body.close()
+        except Exception as exc:  # noqa: BLE001 — close must never raise out
+            logger.debug("Object body close failed: %s", exc)
 
 
 def get_storage_folder(status: str) -> str:

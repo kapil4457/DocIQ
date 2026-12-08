@@ -243,13 +243,15 @@ def test_semantic_cache_lookup_filters_by_user_context():
 # =====================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: QUERY/RETRIEVAL/TOOL/ANSWER rows carry no turn_id, "
-           "so response assembly rediscovers latest-timestamp rows that can "
-           "belong to a concurrent turn (chat.py:94-131). Remove this marker "
-           "when turn identity lands on chat rows.",
-)
+# =====================================================================
+# Chat rows carry no turn identity (HIGH) — FIXED: every row of a turn
+# (QUERY/RETRIEVAL/TOOL_CALL/TOOL_RESULT/ANSWER) is stamped with the turn's
+# id (database/models/chat.py), and the turn lifecycle (idempotent replay,
+# one active turn per conversation, direct result references) lives in
+# services/turn_context.py + services/chat_service.py.
+# =====================================================================
+
+
 def test_chat_rows_carry_turn_identity():
     assert "turn_id" in ChatMessage.__table__.columns
 

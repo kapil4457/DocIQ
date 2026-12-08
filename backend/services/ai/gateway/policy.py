@@ -182,6 +182,11 @@ class PolicyGateway(BaseGateway):
         except ValueError:
             total_timeout = 120.0
         deadline = time.monotonic() + total_timeout
+        # Turn-level budget: when the caller carries an absolute turn
+        # deadline, the whole attempt chain (retries + fallbacks included)
+        # ends at the EARLIER of the per-call budget and the turn budget.
+        if ctx is not None and ctx.deadline is not None:
+            deadline = min(deadline, ctx.deadline)
 
         prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
         track_usage = ctx is not None and not is_mock
@@ -303,6 +308,10 @@ class PolicyGateway(BaseGateway):
         except ValueError:
             total_timeout = 120.0
         deadline = time.monotonic() + total_timeout
+        # Same turn-level budget as completions: one embedding chain may
+        # retry, but never past the turn's absolute deadline.
+        if ctx is not None and ctx.deadline is not None:
+            deadline = min(deadline, ctx.deadline)
         retries = max_retries()
         retry_base = retry_base_seconds()
         last_error: GatewayError | None = None

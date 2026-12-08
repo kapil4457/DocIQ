@@ -66,7 +66,13 @@ class MessageDTO(BaseModel):
 
 class SendMessageResponse(BaseResponse):
     conversation_id: uuid.UUID
-    user_message_id: uuid.UUID
+    # Identity of the turn that produced this answer — every audit row of
+    # the turn (query, retrieval, tool calls, answer) carries it.
+    turn_id: Optional[uuid.UUID] = None
+    # True when the response is a replay of a completed turn's original
+    # result (same Idempotency-Key) rather than a fresh execution.
+    replayed: bool = False
+    user_message_id: Optional[uuid.UUID] = None
     answer: MessageDTO
     citations: list[CitationDTO] = []
     retrieved: list[RetrievedSourceDTO] = []

@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from enum import Enum as PyEnum
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, Enum as SAEnum
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -25,6 +25,12 @@ from database.models.base_model import Base
 class MessageRole(str, PyEnum):
     USER = "user"
     ASSISTANT = "assistant"
+
+
+# Turn-request lifecycle states (chat_turn_requests.status).
+TURN_STATUS_ACTIVE = "active"
+TURN_STATUS_COMPLETE = "complete"
+TURN_STATUS_FAILED = "failed"
 
 
 class MessageCategory(str, PyEnum):
@@ -91,6 +97,46 @@ class ChatConversation(Base, _ChatAuditMixin):
     )
 
 
+class ChatTurnRequest(Base, _ChatAuditMixin):
+    """One turn request per unique (conversation_id, idempotency_key).
+
+    The record has two jobs:
+    1. Idempotent replay — a request retried with the same key returns the
+       ORIGINAL result references (user/assistant message ids) instead of
+       running another provider/tool turn.
+    2. Turn-in-progress detection — an active row means a turn is already
+       executing for that key; concurrent duplicates fail fast instead of
+       interleaving writes.
+
+    Rows are only written when the client supplies an idempotency key.
+    """
+
+    __tablename__ = "chat_turn_requests"
+    __table_args__ = (
+        UniqueConstraint(
+            "conversation_id", "idempotency_key",
+            name="uq_chat_turn_requests_conversation_key",
+        ),
+        Index("ix_chat_turn_requests_conversation", "conversation_id", "createdAt"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("chat_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    # Client-supplied replay key (header Idempotency-Key), truncated/normalized.
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    # The turn this request executed under (chat_messages.turn_id).
+    turn_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # active | complete | failed (constants above).
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default=TURN_STATUS_ACTIVE)
+    # Result references for replay — resolved directly, never by "latest row"
+    # queries that could pick up a concurrent turn's messages.
+    user_message_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
+    assistant_message_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
+
+
 class ChatMessage(Base, _ChatAuditMixin):
     """One message in a conversation — query, answer, retrieval record, or
     (future) MCP tool interaction. Category drives UI rendering and flow logic."""
@@ -101,6 +147,12 @@ class ChatMessage(Base, _ChatAuditMixin):
     conversation_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("chat_conversations.id", ondelete="CASCADE"), nullable=False
     )
+    # Identity of the RAG turn this row belongs to. Every row of one turn —
+    # QUERY, RETRIEVAL, TOOL_CALL, TOOL_RESULT, ANSWER — carries the SAME
+    # id, so a turn's audit trail can be reassembled exactly even when
+    # multiple turns overlap in wall-clock time. NULL on rows written before
+    # this column existed.
+    turn_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
     role: Mapped[MessageRole] = mapped_column(
         SAEnum(MessageRole, name="chat_message_role", values_callable=lambda e: [m.value for m in e]),
         nullable=False,
@@ -128,4 +180,6 @@ class ChatMessage(Base, _ChatAuditMixin):
 
     __table_args__ = (
         Index("ix_chat_messages_conversation", "conversation_id", "createdAt"),
+        # Turn-scoped audit reassembly and turn-direct source lookup.
+        Index("ix_chat_messages_turn", "conversation_id", "turn_id"),
     )

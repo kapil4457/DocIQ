@@ -7,12 +7,21 @@ Authorization model:
 """
 
 import logging
+import threading
+import time
 import uuid
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from database.models.chat import ChatConversation, ChatMessage, MessageCategory, MessageRole
+from database.models.chat import (
+    ChatConversation,
+    ChatMessage,
+    MessageCategory,
+    TURN_STATUS_ACTIVE,
+    TURN_STATUS_COMPLETE,
+    TURN_STATUS_FAILED,
+)
 from services.ai.config import get_ai_config
 from services.ai.rag.orchestrator import RagOrchestrator
 from services.conversation_scope import (
@@ -21,6 +30,15 @@ from services.conversation_scope import (
     turn_scope_from_conversation,
 )
 from services.shared import log_event
+from services.turn_context import (
+    TurnContext,
+    TurnInProgressError,
+    conversation_turn_guard,
+    find_turn_request,
+    finish_turn_request,
+    normalize_idempotency_key,
+    register_turn_request,
+)
 from core.exception_handler import NotFoundError, ForbiddenError, BadRequestError
 
 logger = logging.getLogger("app.services.chat")
@@ -125,6 +143,7 @@ def send_message_handler(
     on_event=None,
     on_token=None,
     cancel_event=None,
+    idempotency_key: str | None = None,
 ) -> dict:
     """One RAG turn. Guardrails: query length, ownership, scope, documents.
 
@@ -132,6 +151,18 @@ def send_message_handler(
     member, an org-moved user or a soft-deleted workspace loses access on
     their next message — cached answers cannot restore access because scope
     revalidation precedes every cache probe.
+
+    Turn lifecycle (one identity for the whole turn):
+      * a fresh `turn_id` stamps every QUERY/RETRIEVAL/TOOL/ANSWER row;
+      * only ONE turn executes per conversation at a time — a concurrent
+        duplicate fails fast with 409 instead of interleaving writes
+        (independent conversations run in parallel);
+      * a request retried with the same `Idempotency-Key` returns the
+        ORIGINAL result with no second provider or tool call;
+      * one absolute deadline bounds the entire turn;
+      * the response carries THIS turn's user/assistant ids and sources —
+        resolved directly and by turn identity, never by "latest row"
+        queries that a concurrent turn could hijack.
 
     `on_event(label, detail)` receives realtime agentic-progress events for
     the SSE stream; None = non-streaming (default)."""
@@ -147,62 +178,176 @@ def send_message_handler(
 
     # Per-turn scope revalidation (organization membership, workspace
     # membership and soft-delete state) + document visibility against the
-    # exact same scope — the OLD check validated organization only and let a
-    # workspace conversation target any org document.
-    turn_scope_from_conversation(
+    # exact same scope. This also precedes idempotent replay: a revoked
+    # member must not receive their previously generated answer either.
+    turn_scope = turn_scope_from_conversation(
         db, conversation=conversation, user=user, document_ids=document_ids,
     )
+    idempotency_key = normalize_idempotency_key(idempotency_key)
 
-    orchestrator = RagOrchestrator(_config, db_session_factory=lambda: SessionLocal())
-    assistant = orchestrator.answer_query(
-        db,
-        conversation=conversation,
-        query=query,
-        document_ids=document_ids,
-        on_event=on_event,
-        on_token=on_token,
-        cancel_event=cancel_event,
-    )
+    # Idempotent replay: the same (conversation, key) resolves the original
+    # result references with NO provider, tool or embedding call.
+    if idempotency_key:
+        existing = find_turn_request(db, conversation.id, idempotency_key)
+        if existing is not None and existing.status == TURN_STATUS_COMPLETE:
+            replay = _replay_turn_result(db, conversation, existing)
+            if replay is not None:
+                log_event(
+                    logger, "Chat turn replayed from its original result",
+                    conversationId=conversation.id, turnId=str(existing.turn_id),
+                )
+                return replay
+            # Stored references no longer resolve (rows pruned by an
+            # operator, etc.): mark the record failed so the turn below
+            # re-executes on a clean, honestly-tracked record.
+            finish_turn_request(db, existing, status=TURN_STATUS_FAILED)
+        # An ACTIVE record means a concurrent execution of this very
+        # request is in flight — fail fast (at most one side effect).
+        if existing is not None and existing.status == TURN_STATUS_ACTIVE:
+            raise TurnInProgressError()
 
-    citations = (assistant.citations or {}).get("sources", [])
-    retrieved = []
-    # Only THIS turn's retrieval record counts. The user message is the first
-    # row persisted in a turn, so a retrieval row from an earlier turn is
-    # always older than it — e.g. after a chit-chat turn (which writes no
-    # retrieval row), the previous QA turn's sources must not resurface.
-    last_user = (
-        db.query(ChatMessage)
-        .filter(
-            ChatMessage.conversation_id == conversation.id,
-            ChatMessage.role == MessageRole.USER,
+    with conversation_turn_guard(db, conversation.id):
+        turn_id = uuid.uuid4()
+        request_id = uuid.uuid4()
+        # Register the turn request record (unique per conversation+key).
+        # A record that completed between the checks above is served as a
+        # replay; an active one raises; a failed one is reset for retry.
+        request_row = register_turn_request(
+            db,
+            conversation_id=conversation.id,
+            user_id=user.id,
+            idempotency_key=idempotency_key,
+            turn_id=turn_id,
+            user_message_id=None,
+            query=query,
         )
-        .order_by(ChatMessage.createdAt.desc(), ChatMessage.id.desc())
-        .first()
-    )
-    retrieval_row = (
-        db.query(ChatMessage)
-        .filter(
-            ChatMessage.conversation_id == conversation.id,
-            ChatMessage.category == MessageCategory.RETRIEVAL,
-        )
-        .order_by(ChatMessage.createdAt.desc())
-        .first()
-    )
-    if (
-        retrieval_row
-        and retrieval_row.metadata_json
-        and last_user is not None
-        and retrieval_row.createdAt >= last_user.createdAt
-    ):
-        retrieved = retrieval_row.metadata_json.get("sources", [])
+        if (
+            request_row is not None
+            and request_row.status == TURN_STATUS_COMPLETE
+        ):
+            replay = _replay_turn_result(db, conversation, request_row)
+            if replay is not None:
+                return replay
+            # Broken references won the race: claim the record for THIS
+            # execution so a concurrent duplicate cannot also run.
+            finish_turn_request(db, request_row, status=TURN_STATUS_ACTIVE)
 
+        # One cancellation event and one absolute deadline for the turn.
+        effective_cancel = cancel_event or threading.Event()
+        if _config.turn_deadline_seconds > 0:
+            deadline = time.monotonic() + _config.turn_deadline_seconds
+        else:
+            deadline = None
+        turn_ctx = TurnContext(
+            turn_id=turn_id,
+            request_id=request_id,
+            conversation_id=conversation.id,
+            user_message_id=None,
+            idempotency_key=idempotency_key,
+            deadline=deadline,
+            cancel_event=effective_cancel,
+            scope=turn_scope,
+            mode=_config.rag_mode,
+        )
+
+        orchestrator = RagOrchestrator(_config, db_session_factory=lambda: SessionLocal())
+        try:
+            assistant = orchestrator.answer_query(
+                db,
+                conversation=conversation,
+                query=query,
+                document_ids=document_ids,
+                on_event=on_event,
+                on_token=on_token,
+                cancel_event=effective_cancel,
+                turn_context=turn_ctx,
+            )
+        except BaseException:
+            finish_turn_request(db, request_row, status=TURN_STATUS_FAILED)
+            raise
+
+        user_message_id = _turn_query_message_id(db, conversation.id, turn_id)
+        finish_turn_request(
+            db, request_row,
+            status=TURN_STATUS_COMPLETE,
+            assistant_message_id=assistant.id,
+            user_message_id=user_message_id,
+        )
+
+        return {
+            "conversation_id": conversation.id,
+            "turn_id": turn_id,
+            "user_message_id": user_message_id,
+            "assistant_message_id": assistant.id,
+            "assistant": assistant,
+            # THIS turn's citations, from the answer row itself.
+            "citations": (assistant.citations or {}).get("sources", []),
+            # THIS turn's retrieval record, resolved by turn identity —
+            # never a "latest row" that a concurrent turn could own.
+            "retrieved": _turn_retrieval_sources(db, conversation.id, turn_id),
+            "replayed": False,
+        }
+
+
+def _replay_turn_result(db: Session, conversation, record) -> dict | None:
+    """Resolve a completed turn request's original result, or None when the
+    stored references no longer resolve (the answer is then regenerated as
+    a fresh turn after the record is reset)."""
+    if record.assistant_message_id is None:
+        return None
+    try:
+        assistant = db.get(ChatMessage, record.assistant_message_id)
+    except Exception as exc:  # noqa: BLE001 — broken references regenerate
+        logger.warning("Turn replay lookup failed: %s", exc)
+        return None
+    if assistant is None or str(assistant.conversation_id) != str(conversation.id):
+        return None
     return {
         "conversation_id": conversation.id,
-        "user_message_id": _last_user_message_id(db, conversation.id),
+        "turn_id": record.turn_id,
+        "user_message_id": record.user_message_id,
+        "assistant_message_id": assistant.id,
         "assistant": assistant,
-        "citations": citations,
-        "retrieved": retrieved,
+        "citations": (assistant.citations or {}).get("sources", []),
+        "retrieved": _turn_retrieval_sources(db, conversation.id, record.turn_id),
+        "replayed": True,
     }
+
+
+def _turn_query_message_id(db: Session, conversation_id, turn_id) -> uuid.UUID | None:
+    """The turn's own QUERY row id (turn identity, not timestamp ordering)."""
+    if turn_id is None:
+        return None
+    row = (
+        db.query(ChatMessage.id)
+        .filter(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.turn_id == turn_id,
+            ChatMessage.category == MessageCategory.QUERY,
+        )
+        .first()
+    )
+    return row[0] if row else None
+
+
+def _turn_retrieval_sources(db: Session, conversation_id, turn_id) -> list[dict]:
+    """The turn's own retrieval record (sources shown for THIS answer)."""
+    if turn_id is None:
+        return []
+    row = (
+        db.query(ChatMessage)
+        .filter(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.turn_id == turn_id,
+            ChatMessage.category == MessageCategory.RETRIEVAL,
+        )
+        .order_by(ChatMessage.createdAt.asc(), ChatMessage.id.asc())
+        .first()
+    )
+    if row is None or not row.metadata_json:
+        return []
+    sources = row.metadata_json.get("sources")
+    return sources if isinstance(sources, list) else []
 
 
 def delete_conversation_handler(db: Session, conversation_id: uuid.UUID, user) -> dict:
@@ -229,19 +374,6 @@ def delete_conversation_handler(db: Session, conversation_id: uuid.UUID, user) -
         "message": f"Conversation deleted ({message_count} message(s))",
         "message_count": message_count,
     }
-
-
-def _last_user_message_id(db: Session, conversation_id: uuid.UUID) -> uuid.UUID:
-    row = (
-        db.query(ChatMessage.id)
-        .filter(
-            ChatMessage.conversation_id == conversation_id,
-            ChatMessage.role == MessageRole.USER,
-        )
-        .order_by(ChatMessage.createdAt.desc())
-        .first()
-    )
-    return row[0] if row else None
 
 
 # Late import to avoid circulars with db_engine in tests

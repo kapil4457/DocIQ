@@ -65,6 +65,12 @@ class AIConfig:
     # Documents returned per list_documents tool page (paginated so a large
     # workspace cannot blow the prompt budget).
     agent_list_documents_page_size: int = _env_int("RAG_AGENT_LIST_DOCS_PAGE_SIZE", 25)
+    # ONE absolute wall-clock budget for a whole turn, propagated to every
+    # blocking operation (model calls, embeddings, MCP discovery, tool
+    # calls). Per-call timeouts stay as they are; this bounds their SUM so a
+    # turn can never outlive its welcome (disconnects, retries, trickling
+    # providers included). 0 disables the turn-level bound.
+    turn_deadline_seconds: float = _env_float("RAG_TURN_DEADLINE_SECONDS", 150.0)
 
     # --- Pipeline router (RAG_MODE=pipeline only) ---
     # "unified" → ONE structured LLM call per turn producing the standalone

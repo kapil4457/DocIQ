@@ -4,7 +4,13 @@ from database.models.document_chunk import DocumentChunk, ChunkType
 from database.models.organization import Organization
 from database.models.user import User
 from database.models.workspace import Workspace, WorkspaceMember
-from database.models.chat import ChatConversation, ChatMessage, MessageRole, MessageCategory
+from database.models.chat import (
+    ChatConversation,
+    ChatMessage,
+    ChatTurnRequest,
+    MessageRole,
+    MessageCategory,
+)
 from database.models.review_action import DocumentReviewAction, ReviewActionStatus
 from database.models.version_diff import DocumentVersionDiff
 from database.models.semantic_cache import SemanticCache
@@ -27,6 +33,7 @@ __all__ = [
     "WorkspaceMember",
     "ChatConversation",
     "ChatMessage",
+    "ChatTurnRequest",
     "MessageRole",
     "MessageCategory",
     "DocumentReviewAction",

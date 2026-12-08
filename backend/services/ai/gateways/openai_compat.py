@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import threading
 from contextlib import contextmanager
@@ -210,12 +211,23 @@ def _collect_stream(
     response,
     on_delta: Callable[[dict[str, Any]], None],
     cancel_event=None,
+    max_stream_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Collect an OpenAI-compatible SSE completion while forwarding draft deltas."""
+    """Collect an OpenAI-compatible SSE completion while forwarding draft deltas.
+
+    `max_stream_bytes` (default: RAG_STREAM_MAX_BYTES, 1 MiB) is a HARD cap on
+    the accumulated streamed content — a trickling or runaway provider
+    stream cannot buffer unbounded data in memory."""
+    if max_stream_bytes is None:
+        try:
+            max_stream_bytes = max(1024, int(os.getenv("RAG_STREAM_MAX_BYTES", str(1_048_576))))
+        except ValueError:
+            max_stream_bytes = 1_048_576
     content: list[str] = []
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
     usage: dict[str, Any] = {}
+    bytes_collected = 0
 
     try:
         for line in response.iter_lines(decode_unicode=True, chunk_size=1):
@@ -227,6 +239,11 @@ def _collect_stream(
             payload = line[5:].strip()
             if payload == "[DONE]":
                 break
+            bytes_collected += len(payload)
+            if bytes_collected > max_stream_bytes:
+                raise GatewayError(
+                    f"Streaming response exceeded the {max_stream_bytes}-byte cap"
+                )
             event = json.loads(payload)
             if not isinstance(event, dict):
                 continue

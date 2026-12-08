@@ -38,6 +38,11 @@ def _apply_column_migrations(conn) -> None:
         ("workspaces", "deleted_at", 'ALTER TABLE workspaces ADD COLUMN deleted_at TIMESTAMP WITH TIME ZONE'),
         ("chat_conversations", "is_deleted", 'ALTER TABLE chat_conversations ADD COLUMN is_deleted BOOLEAN DEFAULT FALSE NOT NULL'),
         ("chat_conversations", "deleted_at", 'ALTER TABLE chat_conversations ADD COLUMN deleted_at TIMESTAMP WITH TIME ZONE'),
+        # Turn identity: every chat row of one RAG turn carries the same
+        # turn_id (nullable for pre-existing rows).
+        ("chat_messages", "turn_id", 'ALTER TABLE chat_messages ADD COLUMN turn_id UUID'),
+        ("chat_messages", None,
+         'CREATE INDEX IF NOT EXISTS ix_chat_messages_turn ON chat_messages (conversation_id, turn_id)'),
         ("users", "mcp_config", "ALTER TABLE users ADD COLUMN mcp_config JSONB"),
         ("users", "mcp_enabled", "ALTER TABLE users ADD COLUMN mcp_enabled BOOLEAN DEFAULT FALSE NOT NULL"),
         ("users", "tool_calling_enabled", "ALTER TABLE users ADD COLUMN tool_calling_enabled BOOLEAN DEFAULT TRUE NOT NULL"),

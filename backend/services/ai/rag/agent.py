@@ -991,6 +991,8 @@ class AgenticRagService:
         query_embedding_seed: list[float] | None = None,
         on_event=None,
         on_token=None,
+        on_step=None,
+        turn_deadline: float | None = None,
     ) -> AgentTurnResult:
         """One bounded tool loop. Always terminates with an AgentTurnResult —
         every failure mode degrades to an answer row, never an exception leak
@@ -1000,13 +1002,32 @@ class AgenticRagService:
         `query` is the user's raw message (for greeting acknowledgment on
         canned replies); `standalone` drives the actual search. `mcp_bridge`
         (optional) exposes the user's connected MCP servers as extra tools —
-        fault-isolated upstream, so `None`/unhealthy simply means no MCP."""
+        fault-isolated upstream, so `None`/unhealthy simply means no MCP.
+
+        `on_step(step_dict)` is invoked for every TOOL_CALL/TOOL_RESULT the
+        loop records, AT EXECUTION TIME — the caller persists each audit row
+        as it happens, so an unexpected failure mid-loop can no longer lose
+        the in-flight tool audit trail. `turn_deadline` (absolute
+        time.monotonic()) bounds the whole loop on top of the per-call
+        budgets: past it, the loop degrades exactly like a gateway failure.
+        """
         config = self.config
         allowed_doc_ids = {str(d) for d in document_ids} if document_ids else None
         pool = AgentSourcePool()
         steps: list[dict] = []
         progress_events: list[dict] = []
         _last_event: list[tuple[str, str | None]] = []
+
+        def _record_step(step: dict) -> None:
+            """In-memory step record + execution-time audit callback. The
+            callback must never break the loop; its own failure handling
+            (rollback, isolated session) belongs to the caller."""
+            steps.append(step)
+            if on_step is not None:
+                try:
+                    on_step(step)
+                except Exception:  # noqa: BLE001 — audit must never break the turn
+                    logger.debug("on_step audit callback failed", exc_info=True)
 
         def _emit(label: str, detail: str | None = None) -> None:
             """Realtime progress hook for the SSE stream (None = no stream).
@@ -1148,6 +1169,11 @@ class AgenticRagService:
         _emit("Analyzing your question", (query or standalone)[:100])
         while iteration < max_iters + 1:
             raise_if_cancelled()
+            if turn_deadline is not None and time.monotonic() >= turn_deadline:
+                # Whole-turn budget exhausted: degrade exactly like a mid-loop
+                # gateway failure — sources-backed summary when evidence
+                # exists, otherwise the orchestrator's failed-answer record.
+                raise GatewayError("Turn deadline exceeded before the next model iteration")
             iteration += 1
             # Anti-stall bookkeeping at the TOP of the iteration: an
             # iteration that produced no new sources and no new successful
@@ -1493,7 +1519,7 @@ class AgenticRagService:
 
                 if evidence_type is not None and tool_fingerprint in executed_tool_registry:
                     cached = executed_tool_registry[tool_fingerprint]
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"{fn} (duplicate execution skipped)",
                         "metadata": {
@@ -1508,7 +1534,7 @@ class AgenticRagService:
                         "tool_call_id": tool_call_id,
                         "content": cached["result_text"],
                     })
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_RESULT,
                         "content": "[duplicate tool result reused]",
                         "metadata": {
@@ -1533,7 +1559,7 @@ class AgenticRagService:
                         f"Using the {described['mcp_server']} integration",
                         f"calling {described['mcp_tool']}",
                     )
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"mcp[{described['mcp_server']}] {described['mcp_tool']}",
                         "metadata": {
@@ -1555,7 +1581,7 @@ class AgenticRagService:
                             "You may retry with adjusted arguments or continue "
                             "without it."
                         )
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_RESULT,
                         "content": f"[tool result: {min(len(result_text), 200)} chars]",
                         "metadata": {
@@ -1607,7 +1633,7 @@ class AgenticRagService:
                         default=str,
                     )
 
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": "get_runtime_context",
                         "metadata": {
@@ -1618,7 +1644,7 @@ class AgenticRagService:
                         },
                     })
 
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_RESULT,
                         "content": "[tool result: runtime context]",
                         "metadata": {
@@ -1694,7 +1720,7 @@ class AgenticRagService:
                     )
                     _emit("Searching your documents", f"looking for: {q[:60]}{'…' if len(q) > 60 else ''}")
                     counts, search_error = self._run_search(
-                        conversation, q, req_doc_ids, pool, steps, tool_call_id
+                        conversation, q, req_doc_ids, pool, _record_step, tool_call_id
                     )
                     document_search_executed = True
                     if counts:
@@ -1737,7 +1763,7 @@ class AgenticRagService:
                         f"{args.get('document_ref')}: {args.get('from_version') or 'previous'} → {args.get('to_version') or 'latest'}",
                     )
 
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"compare_document_versions: {args.get('document_ref')}",
                         "metadata": {
@@ -1807,7 +1833,7 @@ class AgenticRagService:
                     result_text = _json.dumps(diff_result, ensure_ascii=False, default=str)
                     if len(result_text) > 24_000:
                         result_text = result_text[:24_000] + ' …[TRUNCATED — rerun with a narrower "scope" to see the full diff]'
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_RESULT,
                         "content": "[tool result: version diff]",
                         "metadata": {
@@ -1854,7 +1880,7 @@ class AgenticRagService:
                                 "to answer it."
                             ),
                         })
-                        steps.append({
+                        _record_step({
                             "category": MessageCategory.TOOL_CALL,
                             "content": "list_documents (redirected: capability question)",
                             "metadata": {
@@ -1864,7 +1890,7 @@ class AgenticRagService:
                                 "redirected": True,
                             },
                         })
-                        steps.append({
+                        _record_step({
                             "category": MessageCategory.TOOL_RESULT,
                             "content": "[tool result: redirected]",
                             "metadata": {
@@ -1907,7 +1933,7 @@ class AgenticRagService:
                             f" — {remaining} more not shown; call list_documents "
                             f"with offset={offset + len(page)} to continue."
                         )
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"list_documents: offset={offset}",
                         "metadata": {
@@ -1916,7 +1942,7 @@ class AgenticRagService:
                             "tool_call_id": tool_call_id,
                         },
                     })
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_RESULT,
                         "content": f"[tool result: {len(page)}/{len(docs)} document(s)]",
                         "metadata": {
@@ -1972,7 +1998,7 @@ class AgenticRagService:
                           "looking up user and workspace metadata")
 
                     sql = str(args.get("sql") or "").strip()
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"query_data: {sql[:200]}",
                         "metadata": {
@@ -2004,7 +2030,7 @@ class AgenticRagService:
                                 header += " (result truncated — refine the query to return less)"
                             if not result.rows:
                                 header = "0 rows — the query matched nothing in this scope"
-                            steps.append({
+                            _record_step({
                                 "category": MessageCategory.TOOL_RESULT,
                                 "content": f"[tool result: {header}]",
                                 "metadata": {
@@ -2020,7 +2046,7 @@ class AgenticRagService:
                                 "content": f"{header}\n\n{rows_text}" if result.rows else header,
                             })
                         except SqlToolError as exc:
-                            steps.append({
+                            _record_step({
                                 "category": MessageCategory.TOOL_RESULT,
                                 "content": f"[tool result: error]",
                                 "metadata": {
@@ -2036,7 +2062,7 @@ class AgenticRagService:
                             })
                         except Exception as exc:  # noqa: BLE001 — report to the model, never crash the turn
                             logger.warning("query_data failed (%s)", exc)
-                            steps.append({
+                            _record_step({
                                 "category": MessageCategory.TOOL_RESULT,
                                 "content": "[tool result: error]",
                                 "metadata": {
@@ -2069,7 +2095,7 @@ class AgenticRagService:
                         record["execution_status"] in {"success", "empty"}
                         for record in evidence_by_call_id.values()
                     )
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"ask_user: {question}",
                         "metadata": {
@@ -2115,7 +2141,7 @@ class AgenticRagService:
                     else:
                         asked_question = question
                         _emit("Waiting for your answer", question[:100])
-                        steps.append({
+                        _record_step({
                             "category": MessageCategory.TOOL_RESULT,
                             "content": "[tool result: turn ended — question sent to user]",
                             "metadata": {
@@ -2131,7 +2157,7 @@ class AgenticRagService:
 
                 elif fn == "reply_conversationally":
                     message = str(args.get("message") or "").strip()
-                    steps.append({
+                    _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"reply_conversationally: {message}",
                         "metadata": {
@@ -2167,7 +2193,7 @@ class AgenticRagService:
                             ),
                         })
                     else:
-                        steps.append({
+                        _record_step({
                             "category": MessageCategory.TOOL_RESULT,
                             "content": "[tool result: turn ended — conversational reply]",
                             "metadata": {
@@ -2621,11 +2647,13 @@ class AgenticRagService:
         query: str,
         document_ids: set[str] | None,
         pool: AgentSourcePool,
-        steps: list[dict],
+        record_step,
         tool_call_id: str,
-    ) -> int:
+    ) -> tuple[int, str | None]:
         """Embed + retrieve (tenant-scoped server-side), add to pool, persist
-        one TOOL_CALL + one TOOL_RESULT step. Returns (new_sources, error)."""
+        one TOOL_CALL + one TOOL_RESULT step via the caller's recorder (which
+        also forwards each step to the execution-time audit callback).
+        Returns (new_sources, error)."""
         config = self.config
         started = time.perf_counter()
         doc_uuids = None
@@ -2663,7 +2691,7 @@ class AgenticRagService:
 
         new_count = pool.add(retrieval.chunks)
 
-        steps.append({
+        record_step({
             "category": MessageCategory.TOOL_CALL,
             "content": f"search_documents: {query}",
             "metadata": {
@@ -2672,7 +2700,7 @@ class AgenticRagService:
                 "tool_call_id": tool_call_id,
             },
         })
-        steps.append({
+        record_step({
             "category": MessageCategory.TOOL_RESULT,
             "content": f"[tool result: {new_count} new source(s)]",
             "metadata": {
