@@ -89,7 +89,7 @@ class RetrievalService:
                 FROM documents d
                 JOIN document_versions dv ON dv."documentId" = d.id
                 WHERE d."organizationId" = :org_id
-                  AND (d."workspaceId" = :ws_id OR d."workspaceId" IS NULL)
+                  AND (:ws_id::uuid IS NULL OR d."workspaceId" = :ws_id OR d."workspaceId" IS NULL)
                   AND dv.status = 'available'
                   {document_filter}
                 ORDER BY d.id, dv."createdAt" DESC, dv."versionId" DESC
@@ -231,7 +231,7 @@ class RetrievalService:
                     JOIN documents d ON d.id = c.document_id
                     JOIN latest_versions lv ON lv.version_id = c.version_id
                     WHERE c.organization_id = :org_id
-                      AND (c.workspace_id = :ws_id OR c.workspace_id IS NULL)
+                      AND (:ws_id::uuid IS NULL OR c.workspace_id = :ws_id OR c.workspace_id IS NULL)
                       -- Filter BEFORE ranking: short chunks must not consume
                       -- per-document rank slots that relevant longer chunks
                       -- below them in the ordering would otherwise lose.
@@ -266,7 +266,7 @@ class RetrievalService:
                             JOIN documents d ON d.id = c.document_id
                             JOIN latest_versions lv ON lv.version_id = c.version_id
                             WHERE c.organization_id = :org_id
-                              AND (c.workspace_id = :ws_id OR c.workspace_id IS NULL)
+                              AND (:ws_id::uuid IS NULL OR c.workspace_id = :ws_id OR c.workspace_id IS NULL)
                               AND c.search_tsv @@ websearch_to_tsquery('english', :kw)
                               AND length(c.content) >= :min_chars
                         )

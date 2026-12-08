@@ -48,6 +48,7 @@ _SMALL_TALK_QUESTION_RE = re.compile(
 _CAPABILITY_RE = re.compile(
     r"^(?:(?:why|how come|ok(?:ay)?|so|well|hmm+|umm*|hey|hi|hello|excuse me|sorry)\b[\s?.,!]+)?"
     r"(?:what can you (?:do|help(?: me)?(?: with)?)"
+    r"|what (?:all\s+)?(?:can\s+)?(?:u|you)\s+(?:do|help)"
     r"|what (?:about )?(?:the )?tools? (?:do you have access to|you have access to|can you access|you can use|are available to you)"
     r"|which (?:tools?|integrations?) (?:can you access|can you use|are available to you)"
     r"|what (?:about )?(?:the )?integrations? (?:do you have access to|you have access to|can you access|you can use|are available to you)"
@@ -161,7 +162,7 @@ _INVENTORY_RE = re.compile(
     r"(?:all\s+|the\s+|my\s+)?(?:available\s+|uploaded\s+)?"
     r"(?:documents?|files?)\b"
     r"(?:\s+(?:in|across|from)\s+(?:the\s+)?(?:workspace|database|organization|knowledge base))?"
-    r"(?:\s+(?:do (?:i|you|we) have|i have|are there|are available))?"
+    r"(?:\s+(?:do (?:i|you|we) have|i have|are there|are available|you have access to|can (?:i|you) access))?"
     r"[\s?.!]*$"
     r"|"
     r"^(?:list|show|enumerate)\s+(?:(?:them|all of them|it)\s+)?all\b[\s?.!]*$"
