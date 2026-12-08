@@ -13,10 +13,10 @@ from services.ai.tokens import PromptBudget
 
 # Shared fixtures: robust to both discovery modes (package vs top-level).
 try:
-    from tests.test_rag_guardrails import _result, _tool_call, _chunk
+    from tests.test_rag_guardrails import _result, _submit_args, _tool_call, _chunk
     from tests.test_mcp_gateway import _FakeRecordingGateway, _RecordingRetrieval
 except ImportError:  # top-level discovery
-    from test_rag_guardrails import _result, _tool_call, _chunk  # type: ignore
+    from test_rag_guardrails import _result, _submit_args, _tool_call, _chunk  # type: ignore
     from test_mcp_gateway import _FakeRecordingGateway, _RecordingRetrieval  # type: ignore
 
 
@@ -58,7 +58,11 @@ class TestCompareVersionsTool(unittest.TestCase):
                     "to_version": "latest",
                     "scope": ["termination"],
                 })]),
-                _result(tool_calls=[_tool_call("submit_answer", {"answer": "The termination notice changed from 30 to 45 days and an arbitration clause was added."})]),
+                _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                    "The termination notice changed from 30 to 45 days and "
+                    "an arbitration clause was added.",
+                    evidence_call_ids=["tc_1"],
+                ))]),
             ])
             retrieval = _RecordingRetrieval()
             retrieval.db_session_factory = lambda: _FakeSession()

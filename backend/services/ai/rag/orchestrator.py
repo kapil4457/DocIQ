@@ -2,24 +2,28 @@
 
 Step order and crash-safety:
   1. persist user message (category=query)          ← audit FIRST
-  2. deterministic short-circuits (greeting, capability) — provider-free
-  3. history: verbatim recent turns + cached older-turn summary
-  4. routing:
+  2. history: verbatim recent turns + cached older-turn summary;
+     a pending clarifying question is read BEFORE routing
+  3. routing — one native structured call per turn:
      - RAG_MODE=agentic: the agent loop IS the router — it decides
-       search / re-search / ask-user / reply-conversationally / submit,
-       validated by the guards safety net (services/ai/rag/guards.py)
-     - RAG_MODE=pipeline: one unified router call (RAG_ROUTER=unified)
-       produces standalone question + intent + compound flag; the legacy
-       two-step rewrite + Jev classifier remains under RAG_ROUTER=legacy
-  5. embed standalone question (dimension-guarded)
-  6. retrieve latest-available-version chunks (tenant-scoped)
-  7. empty retrieval → graceful no-context answer (zero citations)
-  8. generate answer, parse citations
-  9. persist retrieval row + assistant row (even on failure)
+       search / re-search / ask-user / reply-conversationally / submit
+       through native tool calls
+     - RAG_MODE=pipeline: the unified router returns a typed
+       TurnDecision (standalone question, intent, source, subquestions);
+       the orchestrator dispatches on the typed intent — small talk gets
+       a conversational reply, capability/inventory/self-profile are
+       answered by deterministic code renderers, everything else is
+       document_qa
+  4. embed standalone question (dimension-guarded)
+  5. retrieve latest-available-version chunks (tenant-scoped)
+  6. empty retrieval → graceful no-context answer (zero citations)
+  7. generate answer as a typed AnswerDraft (status + evidence-bound
+     blocks), validate grounding in code
+  8. persist retrieval row + assistant row (even on failure)
 
 Invariants that never move into the model: tenant scoping (retrieval SQL),
-citation validation, termination caps, audit persistence, and the exact
-not-found protocol.
+citation/evidence validation, termination caps, audit persistence, and
+the exact not-found protocol.
 """
 
 from __future__ import annotations
@@ -43,31 +47,22 @@ from services.ai.rag.retrieval import RetrievalService
 from services.ai.rag import semantic_cache
 from services.ai import guardrails
 from services.ai.rag.history import HistoryService
-from services.ai.rag import answer as answer_module
-from services.ai.rag.answer import AnswerService, synthesize_answers, with_greeting
+from services.ai.rag.answer import (
+    AnswerService,
+    NOT_FOUND_ANSWER,
+    synthesize_answers,
+)
 from database.models.user import User as ChatUser
 from services.ai.rag.history import _FOLLOWUP_REWRITE_NOTE
 from services.mcp_tool_embeddings import load_tool_embeddings
 from services.ai.tokens import PromptBudget
-from services.ai.classifiers.registry import get_intent_classifier_service
-from services.ai.classifiers.base import (
-    INTENT_DOCUMENT_QA,
+from services.ai.contracts import (
     INTENT_CHIT_CHAT,
-    is_greeting,
+    INTENT_DOCUMENT_QA,
+    SubQueryPlan,
+    persisted_intent_label,
 )
-from services.ai.rag.agent import _render_document_list, _clean_about
-from services.ai.rag.guards import (
-    SMALL_TALK_QUESTION_RE as _SMALL_TALK_QUESTION_RE,
-    is_inventory_question as _is_inventory_question,
-    is_self_info_question as _is_self_info_question,
-    CAPABILITY_RE as _CAPABILITY_RE,
-    contains_substantive_question as _contains_substantive_question,
-    is_capability_question as _is_capability_question,
-    is_pure_acknowledgment as _is_pure_acknowledgment,
-    is_short_meta_question as _is_short_meta_question,
-    mentions_runtime_capabilities as _mentions_runtime_capabilities,
-    is_short_nonquestion as _is_short_nonquestion,
-)
+from services.ai.rag.agent import _render_document_list, _bounded_about
 
 logger = logging.getLogger("app.ai.rag.orchestrator")
 
@@ -170,7 +165,6 @@ class RagOrchestrator:
         self.history = HistoryService(gateway=None, config=config)
         self.answer = AnswerService(gateway=None, config=config)
         self._gateway = None
-        self._decomposer = None
         self._router = None
         self.db_session_factory = db_session_factory
 
@@ -215,46 +209,26 @@ class RagOrchestrator:
             )
 
     def _route(
-        self, query, recent_turns, history_snippet, followup_note,
+        self, query, recent_turns, followup_note,
         available_mcp_tools=None,
     ):
-        """One routing decision for pipeline mode.
+        """One typed routing decision for pipeline mode.
 
-        RAG_ROUTER=unified (default): a single structured LLM call produces
-        the standalone question AND the intent/compound decision — one
-        round-trip instead of two. RAG_ROUTER=legacy: the original
-        rewrite_standalone_question + intent classifier two-step when no MCP
-        catalogue is available. If MCP tools are available, the unified
-        source-aware call replaces that legacy two-step route rather than
-        adding a model call."""
-        if self.config.rag_router == "unified" or available_mcp_tools:
-            if self._router is None:
-                from services.ai.rag.router import RouterService
-                self._router = RouterService(self._gateway, self.config)
-            return self._router.route(
-                query,
-                recent_turns,
-                followup_note=followup_note,
-                timeout=self.config.intent_timeout,
-                available_mcp_tools=available_mcp_tools,
-            )
-
-        standalone = self.history.rewrite_standalone_question(
+        A single native structured call produces the standalone question,
+        the typed intent, the source of truth and the subquestions of a
+        compound request (``services.ai.contracts.TurnDecision``). Routing
+        failures fail open to document_qa — retrieval is the safe
+        direction — and to an ``uncertain`` source when MCP tools are
+        available so the caller can use the agentic path."""
+        if self._router is None:
+            from services.ai.rag.router import RouterService
+            self._router = RouterService(self._gateway, self.config)
+        return self._router.route(
             query,
             recent_turns,
-            timeout=self.config.generation_timeout,
             followup_note=followup_note,
-        )
-        classification = get_intent_classifier_service().classify(
-            standalone, history_snippet, self.config.intent_timeout
-        )
-        from services.ai.rag.router import RoutingDecision
-        return RoutingDecision(
-            standalone_question=standalone,
-            intent=classification.intent,
-            is_compound=classification.is_compound,
-            confidence=classification.confidence,
-            router=f"legacy:{classification.classifier}",
+            timeout=self.config.intent_timeout,
+            available_mcp_tools=available_mcp_tools,
         )
 
     def _pending_needs_info(self, db: Session, conversation_id) -> str | None:
@@ -387,175 +361,11 @@ class RagOrchestrator:
             _owner = db.get(ChatUser, conversation.user_id) if hasattr(db, "get") else None
             _user_tool_calling = getattr(_owner, "tool_calling_enabled", True)
 
-            # 3a. Deterministic greeting/non-question short-circuit: a pure
-            # greeting — or a ≤5-token message with no question mark and no
-            # interrogative vocabulary ("Yo gnnng!", "sup dawg") — is ALWAYS
-            # answered conversationally. Retrieval on such a message can
-            # only produce the canned not-found reply, which reads as broken.
-            # No rewrite, no classification call, no retrieval; works even
-            # with every AI provider down.
-            if is_greeting(query) or _is_short_nonquestion(query):
-                intent_label = INTENT_CHIT_CHAT
-                retrieval_metadata["intent"] = {
-                    "label": INTENT_CHIT_CHAT,
-                    "confidence": 1.0,
-                    "classifier": "rule",
-                }
-                history_context = self.history.build_history_context(
-                    db, conversation, recent_turns, budget,
-                    gateway_timeout=config.generation_timeout,
-                )
-                return self._answer_chit_chat(
-                    db,
-                    conversation=conversation,
-                    query=query,
-                    history_context=history_context,
-                    retrieval_metadata=retrieval_metadata,
-                    started=started,
-                    on_token=on_token,
-                )
-
-            # 3b. Deterministic capability short-circuit: assistant-capability
-            # questions ("what can you do?", "what tools do you have access
-            # to?") are answered provider-free from the fixed capability
-            # text — no rewrite, no classification, no retrieval, no model
-            # round-trip, and no get_runtime_context call. This removes the
-            # spurious "Inspecting runtime capabilities" detour on ordinary
-            # content questions too: the loop only ever sees get_runtime_
-            # context when the message plausibly concerns the assistant's own
-            # runtime (see guards.mentions_runtime_capabilities).
-            if _is_capability_question(query) or _is_short_meta_question(query):
-                intent_label = INTENT_CHIT_CHAT
-                retrieval_metadata["intent"] = {
-                    "label": INTENT_CHIT_CHAT,
-                    "confidence": 1.0,
-                    "classifier": "rule",
-                    "short_circuit": "capability",
-                }
-                assistant = ChatMessage(
-                    conversation_id=conversation.id,
-                    turn_id=turn_id,
-                    role=MessageRole.ASSISTANT,
-                    category=MessageCategory.ANSWER,
-                    content=_capability_answer(_user_tool_calling),
-                    citations={"sources": []},
-                    intent=intent_label,
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    model=None,
-                    provider=gateway_provider,
-                    status="complete",
-                    metadata_json={"small_talk": True, **retrieval_metadata},
-                )
-                db.add(assistant)
-                db.commit()
-                return assistant
-
-            # 3c. Deterministic inventory short-circuit (both modes): a
-            # closed-intent question about the document inventory is answered
-            # provider-free — code-rendered list, zero LLM calls, zero
-            # retrieval. This is where the agentic loop's list_documents
-            # turns land instantly now too.
-            if _is_inventory_question(query):
-                docs = self.retrieval.list_available_documents(
-                    organization_id=conversation.organization_id,
-                    workspace_id=conversation.workspace_id,
-                    document_ids=document_ids,
-                )
-                ui_lines = []
-                for i, d in enumerate(docs, start=1):
-                    about = _clean_about(d.get("about"))
-                    about = f' — "{about}"' if about else ""
-                    ui_lines.append(f"{i}. {d['document_name']}{about}")
-                inventory_state = {
-                    "lines": [],
-                    "ui_lines": ui_lines,
-                    "names": [d["document_name"] for d in docs],
-                    "total": len(docs),
-                }
-                intent_label = INTENT_DOCUMENT_QA
-                retrieval_metadata["intent"] = {
-                    "label": intent_label,
-                    "classifier": "rule",
-                    "short_circuit": "inventory",
-                }
-                assistant = ChatMessage(
-                    conversation_id=conversation.id,
-                    turn_id=turn_id,
-                    role=MessageRole.ASSISTANT,
-                    category=MessageCategory.ANSWER,
-                    content=_render_document_list(inventory_state),
-                    citations={"sources": []},
-                    intent=intent_label,
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    model=None,
-                    provider=gateway_provider,
-                    status="complete",
-                    metadata_json={**retrieval_metadata},
-                )
-                db.add(assistant)
-                db.commit()
-                return assistant
-
-            # 3d. Deterministic self-info short-circuit (both modes): the
-            # caller's own profile from the security-scoped view — one SQL
-            # round-trip, zero LLM calls. Personal-info questions are
-            # intentionally exposed to the user's own session.
-            if _is_self_info_question(query):
-                from services.ai.rag.sql_tool import run_scoped_query
-                try:
-                    profile = run_scoped_query(
-                        self.retrieval.db_session_factory,
-                        "SELECT id, name, role FROM scoped_users",
-                        organization_id=conversation.organization_id,
-                        workspace_id=conversation.workspace_id,
-                        user_id=conversation.user_id,
-                    )
-                    row = profile.rows[0] if profile.rows else {}
-                    name = str(row.get("name") or "").strip()
-                    role = str(row.get("role") or "").strip()
-                except Exception as exc:  # noqa: BLE001 — degrade, never break the turn
-                    logger.warning("Self-info short-circuit query failed: %s", exc)
-                    name, role = "", ""
-                if name:
-                    content = (
-                        f"You're **{name}**"
-                        + (f", with the {role} role in this organization." if role else ".")
-                        + " I don't hold any other personal information — document "
-                        "search covers your uploaded documents, not personal records. "
-                        "Ask me anything about your documents and I'll search them "
-                        "with cited sources."
-                    )
-                else:
-                    content = (
-                        "I don't have a profile record on file for this session's "
-                        "account yet. Ask me anything about your documents and "
-                        "I'll search them with cited sources."
-                    )
-                retrieval_metadata["intent"] = {
-                    "label": INTENT_DOCUMENT_QA,
-                    "classifier": "rule",
-                    "short_circuit": "self_info",
-                }
-                assistant = ChatMessage(
-                    conversation_id=conversation.id,
-                    turn_id=turn_id,
-                    role=MessageRole.ASSISTANT,
-                    category=MessageCategory.ANSWER,
-                    content=content,
-                    citations={"sources": []},
-                    intent=INTENT_DOCUMENT_QA,
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    model=None,
-                    provider=gateway_provider,
-                    status="complete",
-                    metadata_json={**retrieval_metadata},
-                )
-                db.add(assistant)
-                db.commit()
-                return assistant
-
             # 4. History presentation: verbatim recent turns + older-turn
-            # summary (cached). Shared by both modes.
+            # summary (cached). Shared by both modes. The pending
+            # clarifying question (if any) is read BEFORE routing so the
+            # router can merge a short reply ("Q1 2024") with the question
+            # it answers.
             preflight_started = time.perf_counter()
             pending_needs_info = self._pending_needs_info(db, conversation.id)
             history_context = self.history.build_history_context(
@@ -581,11 +391,12 @@ class RagOrchestrator:
             cache_embedding = None
 
             # 5. Agentic mode: the LOOP is the router. No rewrite call, no
-            # classifier call, no compound gate — the agent decides routing,
-            # search wording and re-searching itself. reply_conversationally
-            # covers non-document turns (validated by the guards safety net);
-            # multi-part questions are absorbed by its natural multi-search
-            # behavior. RAG_MODE=pipeline keeps the conservative routed flow.
+            # compound gate — the agent decides routing, search wording and
+            # re-searching itself. reply_conversationally covers non-document
+            # turns (the typed submit gate still requires evidence for any
+            # answer); multi-part questions are absorbed by its natural
+            # multi-search behavior. RAG_MODE=pipeline keeps the conservative
+            # routed flow.
             # Effective mode: computed above from the user's toggle.
             effective_mode = (
                 "agentic" if (config.rag_mode == "agentic" and _user_tool_calling)
@@ -736,13 +547,7 @@ class RagOrchestrator:
                     if built is not None:
                         McpBridgeLease(built).close()
 
-            # 6. Pipeline mode: source-aware unified routing keeps document
-            # questions on the fast path and escalates MCP/hybrid/uncertain
-            # questions to the existing agentic tool loop.
-            history_snippet = "\n".join(
-                f"{'User' if t['role'] == 'user' else 'Assistant'}: {t['content'][:500]}"
-                for t in recent_turns[-4:]
-            )
+            # 6. Pipeline mode: ONE typed routing call decides the turn.
             followup_note = (
                 _FOLLOWUP_REWRITE_NOTE if pending_needs_info else None
             )
@@ -792,7 +597,7 @@ class RagOrchestrator:
 
             # ONE bridge owner for the whole pipeline branch: the lease
             # closes the bridge on EVERY exit below (cache hit, escalation,
-            # compound, chit-chat, single-query answer) and on any exception
+            # compound, dispatch, single-query answer) and on any exception
             # the branch raises — a router failure can no longer strand the
             # remote sessions opened for routing.
             bridge_lease = McpBridgeLease(mcp_bridge)
@@ -800,25 +605,30 @@ class RagOrchestrator:
                 decision = self._route(
                     query,
                     recent_turns,
-                    history_snippet,
                     followup_note,
                     available_mcp_tools=available_mcp_tools or None,
                 )
                 standalone = decision.standalone_question
-                intent_label = decision.intent
+                typed_intent = decision.intent
+                intent_label = persisted_intent_label(typed_intent)
                 retrieval_metadata["intent"] = {
-                    "label": decision.intent,
+                    "label": intent_label,
+                    "typed_intent": typed_intent,
                     "confidence": decision.confidence,
-                    "classifier": decision.router,
+                    "router": decision.router,
                     "raw_query": query,
                     "standalone_question": standalone,
-                    "is_compound": decision.is_compound,
                     "source": decision.source,
+                    "subquery_count": len(decision.subqueries),
+                    **(
+                        {"clarification": decision.clarification}
+                        if decision.clarification else {}
+                    ),
                 }
 
                 if (
-                    decision.source == "documents"
-                    and intent_label != INTENT_CHIT_CHAT
+                    typed_intent == "document_qa"
+                    and decision.source == "documents"
                     and not pending_needs_info
                 ):
                     cache_hit, cache_embedding = self._cache_probe(
@@ -840,7 +650,8 @@ class RagOrchestrator:
                 # behavior) — the toggle gates TOOL USAGE, not the router's
                 # routing judgment.
                 if (
-                    decision.source in {"mcp", "hybrid", "uncertain", "runtime"}
+                    typed_intent == "document_qa"
+                    and decision.source in {"mcp", "hybrid", "uncertain", "runtime"}
                     and _user_tool_calling
                 ):
                     retrieval_metadata["intent"]["execution_path"] = "agentic_mcp"
@@ -861,8 +672,8 @@ class RagOrchestrator:
                         mcp_bridge=mcp_bridge,
                         # The router already escalated this turn to external
                         # tools — offer the full MCP surface in the loop.
-                        # Lexical schema filtering stays for agentic-mode
-                        # tool selection, where there is no router decision.
+                        # Catalog filtering stays for agentic-mode tool
+                        # selection, where there is no router decision.
                         mcp_tool_query=None,
                         turn_id=turn_id,
                         turn_deadline=turn_deadline,
@@ -871,16 +682,137 @@ class RagOrchestrator:
             finally:
                 bridge_lease.close()
 
-            # 6a. Compound gate (pipeline only): decompose into fixed-intent
-            # sub-queries, execute each once (depth-1 fan-out — sub-queries
-            # NEVER re-classify), synthesize. Chit-chat never decomposes.
-            if decision.is_compound and intent_label != INTENT_CHIT_CHAT:
+            # 6a. Typed dispatch: the router's intent is the single source
+            # of routing truth. Deterministic renderers answer the closed
+            # intents provider-free (capability text, code-rendered
+            # inventory, scoped profile) — presentation is a code contract,
+            # never model prose.
+            if typed_intent == "small_talk":
+                return self._answer_chit_chat(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    history_context=history_context,
+                    retrieval_metadata=retrieval_metadata,
+                    started=started,
+                    on_token=on_token,
+                    turn_id=turn_id,
+                )
+
+            if typed_intent == "capability":
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    turn_id=turn_id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=_capability_answer(_user_tool_calling),
+                    citations={"sources": []},
+                    intent=intent_label,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=None,
+                    provider=gateway_provider,
+                    status="complete",
+                    metadata_json={"small_talk": True, **retrieval_metadata},
+                )
+                db.add(assistant)
+                db.commit()
+                return assistant
+
+            if typed_intent == "inventory":
+                docs = self.retrieval.list_available_documents(
+                    organization_id=conversation.organization_id,
+                    workspace_id=conversation.workspace_id,
+                    document_ids=document_ids,
+                )
+                ui_lines = []
+                for i, d in enumerate(docs, start=1):
+                    about = _bounded_about(d.get("about"))
+                    about = f' — "{about}"' if about else ""
+                    ui_lines.append(f"{i}. {d['document_name']}{about}")
+                inventory_state = {
+                    "lines": [],
+                    "ui_lines": ui_lines,
+                    "names": [d["document_name"] for d in docs],
+                    "total": len(docs),
+                }
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    turn_id=turn_id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=_render_document_list(inventory_state),
+                    citations={"sources": []},
+                    intent=intent_label,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=None,
+                    provider=gateway_provider,
+                    status="complete",
+                    metadata_json={**retrieval_metadata},
+                )
+                db.add(assistant)
+                db.commit()
+                return assistant
+
+            if typed_intent == "self_profile":
+                from services.ai.rag.sql_tool import run_scoped_query
+                try:
+                    profile = run_scoped_query(
+                        self.retrieval.db_session_factory,
+                        "SELECT id, name, role FROM scoped_users",
+                        organization_id=conversation.organization_id,
+                        workspace_id=conversation.workspace_id,
+                        user_id=conversation.user_id,
+                    )
+                    row = profile.rows[0] if profile.rows else {}
+                    name = str(row.get("name") or "").strip()
+                    role = str(row.get("role") or "").strip()
+                except Exception as exc:  # noqa: BLE001 — degrade, never break the turn
+                    logger.warning("Self-profile query failed: %s", exc)
+                    name, role = "", ""
+                if name:
+                    content = (
+                        f"You're **{name}**"
+                        + (f", with the {role} role in this organization." if role else ".")
+                        + " I don't hold any other personal information — document "
+                        "search covers your uploaded documents, not personal records. "
+                        "Ask me anything about your documents and I'll search them "
+                        "with cited sources."
+                    )
+                else:
+                    content = (
+                        "I don't have a profile record on file for this session's "
+                        "account yet. Ask me anything about your documents and "
+                        "I'll search them with cited sources."
+                    )
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    turn_id=turn_id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=content,
+                    citations={"sources": []},
+                    intent=intent_label,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=None,
+                    provider=gateway_provider,
+                    status="complete",
+                    metadata_json={**retrieval_metadata},
+                )
+                db.add(assistant)
+                db.commit()
+                return assistant
+
+            # 6b. Compound gate (pipeline only): the router already split a
+            # multi-part request into self-contained subquestions — execute
+            # each once (depth-1 fan-out, subquestions NEVER re-classify)
+            # and synthesize.
+            if len(decision.subqueries) > 1:
                 return self._answer_compound(
                     db,
                     conversation=conversation,
                     original_query=query,
                     standalone=standalone,
-                    history_snippet=history_snippet,
+                    subqueries=decision.subqueries,
                     recent_turns=recent_turns,
                     history_context=history_context,
                     retrieval_metadata=retrieval_metadata,
@@ -890,42 +822,6 @@ class RagOrchestrator:
                     on_token=on_token,
                     turn_id=turn_id,
                 )
-
-            # 6b. Chit-chat reroutes (pipeline only) — the deterministic
-            # guards are the safety net: a router can misroute a substantive
-            # question to chit_chat because the message opens with a greeting
-            # ("Hola!! what is 401k?"), so any message containing a real
-            # question must go through retrieval — never answered
-            # conversationally, where parametric knowledge could leak.
-            if intent_label == INTENT_CHIT_CHAT and _contains_substantive_question(query):
-                retrieval_metadata["intent"]["rerouted"] = (
-                    "chit_chat → document_qa (substantive question detected)"
-                )
-                intent_label = INTENT_DOCUMENT_QA
-
-            if intent_label == INTENT_CHIT_CHAT:
-                if pending_needs_info and not _is_pure_acknowledgment(query):
-                    # The previous assistant turn asked a clarifying question
-                    # and this message is not small talk — it is very likely
-                    # the ANSWER ("Q1 2024", "yes, the supplier agreement").
-                    # Answering it conversationally would silently drop the
-                    # pending question, so route through the QA flow. Pure
-                    # acknowledgments stay conversational.
-                    retrieval_metadata["intent"]["rerouted"] = (
-                        "chit_chat → document_qa (reply to pending clarifying question)"
-                    )
-                    intent_label = INTENT_DOCUMENT_QA
-                else:
-                    return self._answer_chit_chat(
-                        db,
-                        conversation=conversation,
-                        query=query,
-                        history_context=history_context,
-                        retrieval_metadata=retrieval_metadata,
-                        started=started,
-                        on_token=on_token,
-                        turn_id=turn_id,
-                    )
 
             # 5. Embed the standalone question (dimension-guarded).
             query_embedding = self._retrieval_embedding(
@@ -975,7 +871,7 @@ class RagOrchestrator:
                     turn_id=turn_id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
-                    content=with_greeting(query, NO_CONTEXT_ANSWER),
+                    content=NO_CONTEXT_ANSWER,
                     citations={"sources": []},
                     metadata_json={"retrieval": {**retrieval_metadata, "chunks_found": 0}},
                     intent=intent_label,
@@ -989,7 +885,7 @@ class RagOrchestrator:
                 db.commit()
                 return assistant
 
-            # 8. Generate with citation markers.
+            # 8. Generate the typed answer draft (block chunk-id references).
             # Runtime context for the pipeline LLM: capability/configuration
             # questions are answered INTELLIGENTLY by the model from this
             # injected authoritative metadata — respecting the current toggle
@@ -1200,13 +1096,10 @@ class RagOrchestrator:
         # Org-global conversations (workspace_id NULL) participate too: the
         # lookup filters workspace_id IS NULL (same-org isolation unchanged),
         # the document-scope key covers per-turn restrictions, and the
-        # watermark fingerprints org-global documents.
-        # The guards only ever pull toward retrieval; using `is_small_talk` to
-        # skip the embed/lookup (not retrieval itself) keeps conversational
-        # traffic from paying an embedding call.
-        from services.ai.rag.guards import is_small_talk_question
-        if is_small_talk_question(query):
-            return None, None
+        # watermark fingerprints org-global documents. Conversational
+        # traffic never reaches this probe: it only runs for typed
+        # document_qa turns, and it is bypassed while a clarifying
+        # question is pending.
         # Empty-scope short-circuit: if this org has NO cacheable entries at
         # all, no lookup can possibly hit — skip the embedding round-trip
         # (5-15s when the embedding provider is slow). One indexed count, no
@@ -1271,11 +1164,12 @@ class RagOrchestrator:
                 or payload.get("needs_info")
                 or not _has_verified_citations(citations, sources)):
             return None, embedding
-        # Defense in depth: a not-found/canned reply must never replay from
+        # Defense in depth: a canned not-found reply must never replay from
         # the cache even if a buggy writer stored it — it carries no
         # citations, and serving it would look like a broken turn with no
-        # thinking trail at all.
-        if answer_module._is_pure_not_found(content):
+        # thinking trail at all. Exact-match against the canonical reply
+        # (a constant comparison, never prose detection).
+        if content.strip() == NOT_FOUND_ANSWER:
             return None, embedding
         retrieval_row = ChatMessage(
             conversation_id=conversation.id,
@@ -1411,8 +1305,8 @@ class RagOrchestrator:
     ) -> ChatMessage:
         """Bounded tool-calling loop (RAG_MODE=agentic). The loop is the
         router: the model decides search / re-search / ask-user /
-        reply-conversationally / submit; the guards safety net, tenant
-        scoping, citation validation and termination stay in code. Every
+        reply-conversationally / submit; the typed submit gate, tenant
+        scoping, evidence validation and termination stay in code. Every
         tool step is persisted (TOOL_CALL/TOOL_RESULT) AT EXECUTION TIME —
         on its own short-lived session, so an unexpected failure mid-loop
         can no longer lose the in-flight tool audit rows — alongside the
@@ -1766,7 +1660,7 @@ class RagOrchestrator:
         conversation: ChatConversation,
         original_query: str,
         standalone: str,
-        history_snippet: str,
+        subqueries: list[SubQueryPlan],
         recent_turns: list[dict[str, str]],
         history_context,
         retrieval_metadata: dict,
@@ -1776,34 +1670,28 @@ class RagOrchestrator:
         on_token=None,
         turn_id: uuid.UUID | None = None,
     ) -> ChatMessage:
-        """Depth-1 fan-out: decompose → run each sub-query through its intent
-        flow → synthesize. Sub-queries never re-classify (termination guard).
+        """Depth-1 fan-out: the router's subquestions each run through their
+        intent flow → one synthesis. Subquestions never re-classify
+        (termination guard).
         """
         config = self.config
         gateway = self._gateway_lazy()
-        from services.ai.rag.decomposition import Decomposer
-
-        if self._decomposer is None:
-            self._decomposer = Decomposer(gateway, config)
-        sub_queries = self._decomposer.decompose(
-            standalone, history_snippet, timeout=config.intent_timeout
-        )
 
         # Budget split: each sub-flow gets an equal share of the SOURCES
         # budget; history was prepared once and is reused verbatim per draft.
-        n = len(sub_queries)
+        n = max(1, len(subqueries))
         per_sub_sources = max(budget.sources_budget // n, 500)
 
         drafts: list[dict] = []
-        for index, sub in enumerate(sub_queries):
-            # version_comparison sub-queries fall through to document_qa
+        for index, sub in enumerate(subqueries):
+            # version_comparison subquestions fall through to document_qa
             # handling (latest versions) until the comparison flow lands.
             effective_intent = (
                 sub.intent if sub.intent != INTENT_CHIT_CHAT else INTENT_DOCUMENT_QA
             )
             try:
                 embedding = gateway.embed_query(
-                    sub.sub_query,
+                    sub.question,
                     model=None,
                     timeout=config.embedding_timeout,
                     dimensions=config.embedding_dimensions,
@@ -1821,10 +1709,10 @@ class RagOrchestrator:
             except GatewayError as exc:
                 if isinstance(exc, GatewayCancelled):
                     raise
-                logger.warning("Sub-retrieval failed for %r (%s)", sub.sub_query, exc)
+                logger.warning("Sub-retrieval failed for %r (%s)", sub.question, exc)
                 retrieval = None
 
-            # Persist one retrieval audit row per sub-query, win or lose.
+            # Persist one retrieval audit row per subquestion, win or lose.
             db.add(ChatMessage(
                 conversation_id=conversation.id,
                 turn_id=turn_id,
@@ -1833,7 +1721,7 @@ class RagOrchestrator:
                 content="[retrieval record]",
                 metadata_json={
                     **retrieval_metadata,
-                    "sub_query": sub.sub_query,
+                    "sub_query": sub.question,
                     "intent": effective_intent,
                     "chunks_found": len(retrieval.chunks) if retrieval else 0,
                     "sources": [
@@ -1863,7 +1751,7 @@ class RagOrchestrator:
                     sources_budget=per_sub_sources,
                 )
                 answer_result = self.answer.generate(
-                    query=sub.sub_query,
+                    query=sub.question,
                     history=history_context.recent_turns,
                     older_summary=history_context.older_summary,
                     retrieval=retrieval,
@@ -1880,7 +1768,7 @@ class RagOrchestrator:
                         "output": {"violations": output_screen.violations},
                     }
                 drafts.append({
-                    "sub_query": sub.sub_query,
+                    "sub_query": sub.question,
                     "intent": effective_intent,
                     "answer": answer_result.answer,
                     "answer_result": answer_result,
@@ -1888,7 +1776,7 @@ class RagOrchestrator:
                 })
             else:
                 drafts.append({
-                    "sub_query": sub.sub_query,
+                    "sub_query": sub.question,
                     "intent": effective_intent,
                     "answer": NO_CONTEXT_ANSWER,
                     "chunks": [],
@@ -1917,7 +1805,7 @@ class RagOrchestrator:
                 provider=answer_result.provider,
                 status="complete" if answer_result.citations_complete else "degraded",
                 metadata_json={
-                    "decomposition": {
+                    "subqueries": {
                         "original_query": original_query,
                         "sub_queries": [
                             {"sub_query": d["sub_query"], "intent": d["intent"],
@@ -1972,7 +1860,7 @@ class RagOrchestrator:
             provider=synthesis.provider,
             status="complete" if synthesis.citations_complete else "degraded",
             metadata_json={
-                "decomposition": {
+                "subqueries": {
                     "original_query": original_query,
                     "sub_queries": [
                         {"sub_query": d["sub_query"], "intent": d["intent"],

@@ -189,7 +189,6 @@ def run_suite(suite_name: str, mode: str = "live", limit: int | None = None,
         # RAG model selection is database-managed.
         "model_config_source": "database",
         "rag_mode": _backend_env("RAG_MODE"),
-        "rag_router": _backend_env("RAG_ROUTER"),
         "embedding_dimensions": _backend_env("RAG_EMBEDDING_DIMENSIONS"),
         "semantic_cache_bypass": _backend_env("RAG_CACHE_BYPASS"),
         "judge_model": CONF.judge_model,

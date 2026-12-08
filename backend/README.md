@@ -152,26 +152,26 @@ flowchart TB
     MSG["user message"] --> PERSIST1["persist user message<br/>(crash-safe audit first)"]
     PERSIST1 --> INGUARD{"input guardrail:<br/>prompt-injection screen<br/>(deterministic, zero-cost)"}
     INGUARD -- "injection detected" --> REFUSE["canned refusal<br/>+ violations in audit metadata"]
-    INGUARD -- clean --> SHORT{"deterministic short-circuit?<br/>(greeting, capability)"}
-    SHORT -- yes --> CONV["conversational reply<br/>(no provider call)<br/>output guardrail applied"]
-    SHORT -- no --> HIST["history: verbatim recent turns<br/>+ cached older-turn summary"]
+    INGUARD -- clean --> HIST["history: verbatim recent turns<br/>+ cached older-turn summary"]
     HIST --> CACHE{"semantic cache probe<br/>exact match → cosine hit;<br/>watermark-staled"}
     CACHE -- hit --> REPLAY["replay cached answer<br/>+ stored citations/sources<br/>(flagged cache_hit)"]
     CACHE -- miss --> MODE{"RAG_MODE"}
-    MODE -- agentic --> AGENT["agent loop IS the router:<br/>search_documents · query_data ·<br/>list_documents · compare_versions ·<br/>reply_conversationally · ask_user · submit_answer"]
-    MODE -- pipeline --> ROUTER["unified router call:<br/>standalone question + intent +<br/>compound flag (fails open)"]
-    ROUTER --> COMPOUND{"compound question?"}
-    COMPOUND -- yes --> DECOMP["decompose → answer parts → synthesize"]
+    MODE -- agentic --> AGENT["agent loop IS the router:<br/>evidence tools + reply_conversationally · ask_user ·<br/>submit_answer (typed AnswerDraft blocks)"]
+    MODE -- pipeline --> ROUTER["typed router call:<br/>strict TurnDecision (standalone question +<br/>intent + source + subqueries; fails open)"]
+    ROUTER --> INTENT{"closed intent?<br/>(capability · inventory · self profile)"}
+    INTENT -- yes --> CONV["code-rendered reply<br/>(presentation is a code contract)"]
+    INTENT -- no --> COMPOUND{"subqueries?"}
+    COMPOUND -- yes --> DECOMP["retrieve all parts → generate once → synthesize"]
     COMPOUND -- no --> RETR["embed → retrieve (tenant-scoped)<br/>→ generate"]
-    AGENT --> GATE{"grounding gate"}
-    GATE -- "zero-source plain-text" --> FORCE["refused: forced search<br/>(re-prompted with search requirement)"]
+    AGENT --> GATE{"typed submit gate"}
+    GATE -- "no evidence reference" --> FORCE["refused: one evidence nudge<br/>(chunk id / executed tool_call_id required)"]
     FORCE --> AGENT
     GATE -- grounded --> OUTGUARD["output guardrail:<br/>PII egress filter (mask/flag)<br/>+ leak detection"]
     DECOMP --> OUTGUARD
     RETR --> OUTGUARD
-    OUTGUARD --> CITES["parse [n] citations"]
-    CITES --> VALIDATE{"citations valid?<br/>(validated in code)"}
-    VALIDATE -- "invalid / ungrounded" --> REPLACE["strip markers, replace not-found<br/>statements with the canned reply"]
+    OUTGUARD --> CITES["render validated AnswerDraft blocks<br/>(citations from block chunk ids)"]
+    CITES --> VALIDATE{"blocks grounded?<br/>(validated in code)"}
+    VALIDATE -- "ungrounded block" --> REPLACE["drop the block; an empty draft<br/>becomes the canned not_found reply"]
     VALIDATE -- ok --> STORE
     REPLACE --> STORE{"cache a grounded answer?"}
     STORE -- yes --> STORED["store payload + sources<br/>stamped with the workspace watermark"]
@@ -182,7 +182,7 @@ flowchart TB
     CONV --> PERSIST2
     REFUSE --> PERSIST2
     PERSIST2 --> SSE["SSE stream to the client"]
-    class INGUARD,CACHE,MODE,COMPOUND,GATE,VALIDATE,STORE,SHORT decision
+    class INGUARD,CACHE,MODE,INTENT,COMPOUND,GATE,VALIDATE,STORE decision
     class REFUSE failure
     class PERSIST2 store
     class SSE done
@@ -193,8 +193,8 @@ flowchart TB
 | Invariant | Where |
 |---|---|
 | Tenant scoping in retrieval SQL (`organization_id` filter + latest `available` version per document) | `retrieval.py` — model-supplied `document_ids` can only *narrow* within the org |
-| Citation validation (`_extract_citations`, `_strip_and_validate`) | `agent.py` / `orchestrator.py` |
-| Guard regexes only pull messages **toward** retrieval, never toward a conversational answer | `guards.py` — and the guardrail screens only REFUSE (input) or MASK/FLAG (output), never route |
+| Answer grounding (`AnswerDraft` blocks cite `document_chunk_ids` / `evidence_call_ids`) | `agent.py` / `answer.py` - refs are validated against chunks actually shown and tools actually executed; ungrounded blocks never render |
+| Deterministic screens never route | `guardrails/` - input screens REFUSE and output screens MASK/FLAG; routing is the typed model decision |
 | Only `GatewayError` is caught; every turn persists user message + failed answer row | orchestrator error path |
 | History fetch reads only `QUERY`/`ANSWER` rows — tool/retrieval rows never pollute future context | `history.py` |
 | The semantic cache is tenant-scoped unconditionally and staled by a document watermark — an answer can't outlive its evidence | `semantic_cache.py` |
@@ -325,7 +325,8 @@ sequenceDiagram
             A->>A: dispatch (search_documents, query_data, …)
             A->>DB: TOOL_CALL + TOOL_RESULT rows
         else submit_answer
-            A->>A: strip [n] markers, validate against retrieved pool
+            A->>A: validate block refs (chunk ids / executed tool_call_ids);
+            A->>A: render only grounded blocks, else the not_found reply
         end
     end
     A-->>O: AgentTurnResult(answer, citations, steps)
@@ -527,7 +528,7 @@ the database. Each service loads its own `.env` (copy the `.env.example`):
 | Model gateway | `RAG_GATEWAY_MAX_RETRIES`, `RAG_GATEWAY_RETRY_BASE_S`, `RAG_GATEWAY_TOTAL_TIMEOUT` | — | recorded in `run_meta` |
 | AI credits | Model catalog prices (DB) | `RAG_MODEL_PRICES` (worker pricing) | — |
 | Embeddings | `services/ai/config.py`, `RAG_EMBEDDING_DIMENSIONS` | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `VECTOR_DIMENSION` | — |
-| Routing | `RAG_MODE` (agentic/pipeline), `RAG_ROUTER` | — | recorded in `run_meta` |
+| Routing | `RAG_MODE` (agentic/pipeline); pipeline mode makes one typed router call per turn | - | recorded in `run_meta` |
 | Storage | `R2_*` (or `R2_ENDPOINT_URL` for any S3-compatible store) | shares the same store | — |
 | MCP | `RAG_MCP_TOOL_POLICY`, `RAG_MCP_READ_ONLY_TOOLS`, `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |
 | Noise floor | `RAG_MIN_CHUNK_CHARS` | `MIN_CHUNK_CHARS` (keep in sync) | — |

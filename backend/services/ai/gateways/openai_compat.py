@@ -18,6 +18,30 @@ from services.ai.gateways.base import (
     GenerationResult,
 )
 
+# Name of the forced schema-returning function used when a provider has no
+# native response_format support: the model "calls" this function with the
+# payload as its arguments — still a native structured channel, never text
+# parsing.
+STRUCTURED_OUTPUT_TOOL = "submit_structured_output"
+
+# Channel preference per provider, discovered at runtime and cached for the
+# process: "response_format" | "tool" | None (no structured support found).
+_structured_capabilities: dict[str, str | None] = {}
+
+
+def structured_output_capability(provider: str) -> str | None:
+    """The structured-output channel this provider adapter settled on.
+
+    None until discovery ran, or when no channel could be established.
+    """
+    return _structured_capabilities.get(provider)
+
+
+def _default_channel() -> str:
+    """First channel to try for a provider (overridable per deployment)."""
+    import os
+    return os.getenv("RAG_STRUCTURED_OUTPUT_CHANNEL", "response_format")
+
 
 class OpenAICompatGateway(BaseGateway):
     def __init__(self, *, provider_name: str, base_url: str, api_key: str) -> None:
@@ -39,7 +63,132 @@ class OpenAICompatGateway(BaseGateway):
                  tool_choice: Any = None,
                  task: str = "generation",
                  on_delta: Callable[[dict[str, Any]], None] | None = None,
-                 cancel_event=None) -> GenerationResult:
+                 cancel_event=None,
+                 response_schema: dict[str, Any] | None = None,
+                 schema_name: str | None = None,
+                 schema_strict: bool = False) -> GenerationResult:
+        _raise_if_cancelled(cancel_event)
+        if not model:
+            raise GatewayError("A model must be selected before calling the provider")
+        if response_schema is not None and tools:
+            raise GatewayError(
+                "response_schema and tools cannot be combined in one request"
+            )
+        channel = None
+        if response_schema is not None:
+            if not isinstance(response_schema, dict) or not response_schema:
+                raise GatewayError("response_schema must be a non-empty JSON Schema object")
+            if _structured_capabilities.get(self.provider_name, "") is None:
+                # Previously discovered: this provider supports no
+                # structured channel at all. Fail safely without another
+                # round-trip.
+                raise GatewayError(
+                    f"{self.provider_name} supports no structured-output "
+                    "channel (response_format and forced-function both "
+                    "rejected); configure a capable gateway"
+                )
+            channel = (
+                _structured_capabilities.get(self.provider_name)
+                or _default_channel()
+            )
+        result = self._complete_with_schema(
+            system=system, messages=messages, max_tokens=max_tokens,
+            temperature=temperature, timeout=timeout, model=model,
+            tools=tools, tool_choice=tool_choice, task=task,
+            on_delta=on_delta, cancel_event=cancel_event,
+            response_schema=response_schema, schema_name=schema_name,
+            schema_strict=schema_strict, channel=channel,
+        )
+        if response_schema is None:
+            return result
+        # Reject truncated structured output outright: a payload cut by the
+        # output cap may be syntactically salvageable but semantically
+        # incomplete — it must never be treated as a decision.
+        if result.finish_reason == "length":
+            raise GatewayError(
+                f"{self.provider_name} truncated the structured response at "
+                "the output cap; raise the cap or simplify the schema"
+            )
+        if result.structured is None:
+            raise GatewayError(
+                f"{self.provider_name} returned no structured payload for "
+                f"schema {schema_name or 'structured_output'!r}"
+            )
+        return result
+
+    def _complete_with_schema(self, *, system, messages, max_tokens, temperature,
+                              timeout, model, tools, tool_choice, task, on_delta,
+                              cancel_event, response_schema, schema_name,
+                              schema_strict, channel) -> GenerationResult:
+        """One provider round-trip, dispatching the requested structured
+        channel (if any). A provider that rejects the native response_format
+        channel gets ONE bounded fallback attempt through the forced-function
+        channel; if that is refused too, the capability is recorded as
+        unsupported and the call fails safely (no text-repair path)."""
+        try:
+            return self._complete_once(
+                system=system, messages=messages, max_tokens=max_tokens,
+                temperature=temperature, timeout=timeout, model=model,
+                tools=tools, tool_choice=tool_choice, task=task,
+                on_delta=on_delta, cancel_event=cancel_event,
+                response_schema=response_schema, schema_name=schema_name,
+                schema_strict=schema_strict, channel=channel,
+            )
+        except GatewayError as exc:
+            if response_schema is None or not _looks_like_schema_rejection(exc):
+                raise
+            if channel != "response_format":
+                # The forced-function channel was refused too: this
+                # provider has no structured channel at all. Record the
+                # capability and fail safely — there is NO path that
+                # repairs prose into a payload.
+                _structured_capabilities[self.provider_name] = None
+                raise GatewayError(
+                    f"{self.provider_name} supports no structured-output "
+                    "channel (response_format and forced-function both "
+                    "rejected); configure a capable gateway"
+                ) from exc
+            # Capability discovery: remember and retry once via the forced
+            # schema-returning function. This is the ONLY fallback — the
+            # retry is bounded to one and the failure paths still fail
+            # closed.
+            _structured_capabilities[self.provider_name] = "tool"
+            logger = __import__("logging").getLogger("app.ai.gateways")
+            logger.info(
+                "Provider %s rejected native response_format; using the "
+                "forced-function structured channel", self.provider_name,
+            )
+            try:
+                return self._complete_once(
+                    system=system, messages=messages, max_tokens=max_tokens,
+                    temperature=temperature, timeout=timeout, model=model,
+                    tools=tools, tool_choice=tool_choice, task=task,
+                    on_delta=on_delta, cancel_event=cancel_event,
+                    response_schema=response_schema, schema_name=schema_name,
+                    schema_strict=schema_strict, channel="tool",
+                )
+            except GatewayError as retry_exc:
+                if not _looks_like_schema_rejection(retry_exc):
+                    raise
+                _structured_capabilities[self.provider_name] = None
+                raise GatewayError(
+                    f"{self.provider_name} supports no structured-output "
+                    "channel (response_format and forced-function both "
+                    "rejected); configure a capable gateway"
+                ) from retry_exc
+
+    def _complete_once(self, *, system: str, messages: list[dict[str, str]],
+                       max_tokens: int, temperature: float, timeout: float,
+                       model: str | None,
+                       tools: list[dict[str, Any]] | None = None,
+                       tool_choice: Any = None,
+                       task: str = "generation",
+                       on_delta: Callable[[dict[str, Any]], None] | None = None,
+                       cancel_event=None,
+                       response_schema: dict[str, Any] | None = None,
+                       schema_name: str | None = None,
+                       schema_strict: bool = False,
+                       channel: str | None = None) -> GenerationResult:
         _raise_if_cancelled(cancel_event)
         if not model:
             raise GatewayError("A model must be selected before calling the provider")
@@ -53,6 +202,31 @@ class OpenAICompatGateway(BaseGateway):
             body["tools"] = tools
         if tool_choice is not None:
             body["tool_choice"] = tool_choice
+        if response_schema is not None and channel == "response_format":
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name or "structured_output",
+                    "schema": response_schema,
+                    "strict": bool(schema_strict),
+                },
+            }
+        elif response_schema is not None and channel == "tool":
+            body["tools"] = [{
+                "type": "function",
+                "function": {
+                    "name": STRUCTURED_OUTPUT_TOOL,
+                    "description": (
+                        "Submit the response payload for this request. The "
+                        "payload must validate against the provided schema."
+                    ),
+                    "parameters": response_schema,
+                },
+            }]
+            body["tool_choice"] = {
+                "type": "function",
+                "function": {"name": STRUCTURED_OUTPUT_TOOL},
+            }
         if on_delta is not None:
             body["stream"] = True
             body["stream_options"] = {"include_usage": True}
@@ -89,9 +263,13 @@ class OpenAICompatGateway(BaseGateway):
                     f"{self.provider_name} returned an invalid streaming response"
                 ) from exc
             elapsed = int((time.perf_counter() - started) * 1000)
-            return _parse(
-                body, elapsed_ms=elapsed, provider=self.provider_name,
-                requested_model=model,
+            return _finish_structured(
+                _parse(
+                    body, elapsed_ms=elapsed, provider=self.provider_name,
+                    requested_model=model,
+                ),
+                response_schema=response_schema, channel=channel,
+                schema_name=schema_name, provider=self.provider_name,
             )
         try:
             with _cancel_response_on_event(res, cancel_event):
@@ -107,9 +285,13 @@ class OpenAICompatGateway(BaseGateway):
             if cancel_event is not None and cancel_event.is_set():
                 raise GatewayCancelled("Generation cancelled by the caller") from exc
             raise GatewayError(f"{self.provider_name} returned invalid JSON") from exc
-        return _parse(
-            response_body, elapsed_ms=elapsed, provider=self.provider_name,
-            requested_model=model,
+        return _finish_structured(
+            _parse(
+                response_body, elapsed_ms=elapsed, provider=self.provider_name,
+                requested_model=model,
+            ),
+            response_schema=response_schema, channel=channel,
+            schema_name=schema_name, provider=self.provider_name,
         )
 
     def embed_query(self, text: str, model: str | None, timeout: float,
@@ -191,6 +373,97 @@ class OpenAICompatGateway(BaseGateway):
                 f"vectors for {len(texts)} inputs"
             )
         return vectors
+
+
+def _looks_like_schema_rejection(exc: GatewayError) -> bool:
+    """True when a provider 400 plausibly rejects the response_format field
+    itself (unknown/unsupported parameter) rather than the payload."""
+    return "HTTP 400" in str(exc) and any(
+        marker in str(exc).lower()
+        for marker in (
+            "response_format", "json_schema", "structured output",
+            "unsupported parameter", "unknown field", "not supported",
+        )
+    )
+
+
+def _finish_structured(
+    result: GenerationResult,
+    *,
+    response_schema: dict[str, Any] | None,
+    channel: str | None,
+    schema_name: str | None,
+    provider: str,
+) -> GenerationResult:
+    """Attach the parsed structured payload to a generation result.
+
+    The payload is extracted from the channel the request used — parsed
+    ONCE as standard JSON, with no code-fence stripping or brace slicing.
+    Anything that is not a complete JSON object is a fail-safe GatewayError;
+    semantic validation against the schema happens in the caller's strict
+    contract model.
+    """
+    if response_schema is None:
+        return result
+    if channel == "tool":
+        calls = result.tool_calls or []
+        if len(calls) != 1 or calls[0].get("function", {}).get("name") != STRUCTURED_OUTPUT_TOOL:
+            raise GatewayError(
+                f"{provider} did not call {STRUCTURED_OUTPUT_TOOL} for the "
+                f"schema {schema_name or 'structured_output'!r}"
+            )
+        raw_arguments = calls[0]["function"].get("arguments") or "{}"
+        if isinstance(raw_arguments, dict):
+            payload = raw_arguments
+        else:
+            try:
+                payload = json.loads(raw_arguments)
+            except ValueError:
+                raise GatewayError(
+                    f"{provider} returned invalid JSON for schema "
+                    f"{schema_name or 'structured_output'!r}"
+                ) from None
+        if not isinstance(payload, dict):
+            raise GatewayError(
+                f"{provider} returned a structured payload that is not an object"
+            )
+        return GenerationResult(
+            text=result.text,
+            model=result.model,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            total_tokens=result.total_tokens,
+            provider=result.provider,
+            tool_calls=result.tool_calls,
+            finish_reason=result.finish_reason,
+            structured=payload,
+            raw=result.raw,
+        )
+    # Native response_format channel: the whole response body must BE the
+    # JSON object. Anything else (prose, code fences, partial JSON) fails.
+    try:
+        payload = json.loads(result.text)
+    except ValueError:
+        raise GatewayError(
+            f"{provider} returned non-JSON text for schema "
+            f"{schema_name or 'structured_output'!r}"
+        ) from None
+    if not isinstance(payload, dict):
+        raise GatewayError(
+            f"{provider} returned a structured payload that is not an object"
+        )
+    return GenerationResult(
+        text=result.text,
+        model=result.model,
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        total_tokens=result.total_tokens,
+        provider=result.provider,
+        tool_calls=result.tool_calls,
+        finish_reason=result.finish_reason,
+        structured=payload,
+        raw=result.raw,
+    )
 
 
 def _response_error(response: requests.Response, provider: str) -> GatewayError:

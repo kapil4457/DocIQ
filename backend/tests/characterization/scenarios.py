@@ -1,6 +1,9 @@
 """Scripted baseline scenarios reproducing the recorded turn shapes
 (the end-to-end flow map and call-count findings).
 
+They intentionally preserve the pre-optimization shapes below so later work
+can prove call-count improvements against a fixed, reproducible baseline.
+
 Each function reproduces ONE recorded turn shape DB-free, using the telemetry
 harness with scripted gateways, so the provider-attempt / token / resource
 amplification documented for each shape is captured as a REPRODUCIBLE trace:
@@ -9,7 +12,8 @@ amplification documented for each shape is captured as a REPRODUCIBLE trace:
   ------------------+-----------------------------------------------------------
   document_only     | router completion + cache-probe embed + answer generation
   follow_up         | router + answer generation (history context)
-  compound          | router + decomposer + N subquery (embed+draft) + synthesis
+  compound          | router + baseline subquery extraction + N subquery
+                    | (embed+draft) + synthesis
   mcp               | MCP discovery (client open/close) + agent plan + final
   hybrid            | agent plan with document search + MCP tool + final
   version_diff      | per-item embedding loop (one provider call per text)
@@ -110,9 +114,10 @@ def follow_up() -> TurnTrace:
 
 
 def compound() -> TurnTrace:
-    """Compound pipeline turn: 1 router + 1 decomposer + N=3
-    sequential subquery (embed → draft) pairs + 1 synthesis = N+3 = 6
-    logical completions and 4 embedding calls (probe + one per subquery)."""
+    """Compound pipeline turn (recorded baseline): 1 router + 1 separate
+    subquery-extraction completion + N=3 sequential subquery (embed → draft)
+    pairs + 1 synthesis = N+3 = 6 logical completions and 4 embedding calls
+    (probe + one per subquery)."""
     tel = TurnTelemetry("compound")
     outcomes = [
         _result("route: compound", prompt=340, completion=60),
@@ -125,7 +130,7 @@ def compound() -> TurnTrace:
         gw.complete(**_base_kwargs("routing"))
     with tel.stage("embed.cache_probe"):
         EmbeddingRecorder(_embed_fn, tel)("original compound question")
-    with tel.stage("decomposition"):
+    with tel.stage("subqueries.extract"):
         gw.complete(**_base_kwargs("routing"))
     for i in (1, 2, 3):
         with tel.stage(f"subquery.{i}.embed"):

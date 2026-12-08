@@ -56,8 +56,15 @@ class RetrievedChunk:
         }
 
     def to_source_block(self, source_no: int) -> str:
+        """Numbered source block for the model. The chunk id is part of the
+        block: answers reference evidence BY ID, and the id is what the
+        answer contract validates — the model can never cite what it was
+        not given."""
         pages = f" (pages {', '.join(str(p) for p in self.pages)})" if self.pages else ""
-        return f"[{source_no}] {self.document_name}{pages}:\n{self.content}"
+        return (
+            f"[{source_no}] (id: {self.chunk_id}) "
+            f"{self.document_name}{pages}:\n{self.content}"
+        )
 
 
 @dataclass

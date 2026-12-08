@@ -38,8 +38,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from core.exception_handler import ForbiddenError, global_exception_handler  # noqa: E402
 from database.models.chat import ChatMessage  # noqa: E402
 from services.chat_service import _validate_scope  # noqa: E402
-from services.ai.rag import guards  # noqa: E402
-from services.ai.rag import answer as ans  # noqa: E402
 from services.tools.contracts import ToolContractError, parse_tool_arguments  # noqa: E402
 from services.ai.rag import semantic_cache as sc  # noqa: E402
 from services.ai.tokens import estimate_tokens  # noqa: E402
@@ -289,61 +287,21 @@ def test_truncated_tool_arguments_with_open_bracket_are_rejected():
 
 
 # =====================================================================
-# Short-nonquestion guard diverts valid searches (HIGH)
-# services/ai/rag/guards.py:197-211, orchestrator.py:314-340 —
-# fix planned with the structured-output (typed planning) migration.
+# Short-nonquestion guard diverts valid searches (HIGH) — FIXED: the
+# keyword guard is gone. The model returns a typed TurnDecision and the
+# orchestrator requires validated evidence for answers; "notice period",
+# "401k" and pending-clarification answers all reach retrieval. Coverage:
+# tests/test_rag_guardrails.py (TestUnifiedRouter, TestTypedNotFoundProtocol).
 # =====================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: 'notice period' — a two-token document search — is "
-           "routed to chit-chat by the short-nonquestion guard "
-           "(guards.py:197-211, orchestrator.py:314-340). Remove this marker "
-           "when typed planning replaces the heuristic.",
-)
-def test_short_noun_searches_are_not_diverted_to_small_talk():
-    assert guards.is_short_nonquestion("notice period") is False
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: '401k' is a one-token document search diverted to "
-           "chit-chat by the short-nonquestion guard. Remove this marker when "
-           "the token-count heuristic is replaced by typed planning.",
-)
-def test_domain_noun_queries_are_not_diverted_to_small_talk():
-    assert guards.is_short_nonquestion("401k") is False
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: answering a pending clarification with 'Q1 2024' is "
-           "diverted to chit-chat before pending needs_info state is read "
-           "(orchestrator.py:314-340 checks guards before :478-485). Remove "
-           "this marker when pending clarification state is resolved before "
-           "any social short-circuit.",
-)
-def test_pending_clarification_answers_are_not_diverted_to_small_talk():
-    assert guards.is_short_nonquestion("Q1 2024") is False
-
-
 # =====================================================================
-# All-sources fallback licenses ungrounded text (CRITICAL)
-# services/ai/rag/answer.py:328-342 — fix planned with typed answer blocks.
+# All-sources fallback licenses ungrounded text (CRITICAL) — FIXED:
+# citations come from validated AnswerDraft blocks, never from "no [n]
+# markers → cite every source". An ungrounded block is dropped and an
+# empty draft collapses to the declared not_found outcome. Coverage:
+# tests/test_rag_guardrails.py (TestAnswerService, TestTypedNotFoundProtocol).
 # =====================================================================
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: a pipeline answer with no [n] markers "
-           "auto-cites EVERY source (answer.py:328-342), so ungrounded text "
-           "carries fabricated citations. Remove this marker when citations "
-           "are bound to validated answer blocks.",
-)
-def test_uncited_answer_never_auto_attributes_all_sources():
-    _, cited, _ = ans._extract_citations("an answer with no markers", source_count=4)
-    assert cited != set(range(1, 4 + 1))
 
 
 # =====================================================================

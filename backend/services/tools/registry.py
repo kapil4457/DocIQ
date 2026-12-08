@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from services.ai.contracts import answer_draft_schema
 from services.tools.contracts import (
     AskUserArgs,
     CompareVersionsArgs,
@@ -146,7 +147,7 @@ def build_builtin_registry(config) -> dict[str, ToolSpec]:
         ),
         ASK_USER: ToolSpec(
             name=ASK_USER,
-            version="1",
+            version="2",
             input_schema={
                 "type": "object",
                 "properties": {
@@ -160,7 +161,6 @@ def build_builtin_registry(config) -> dict[str, ToolSpec]:
                         ],
                     },
                     "partial_answer": {"type": "string"},
-                    "source_nos": {"type": "array", "items": {"type": "integer"}},
                 },
                 "required": ["question", "reason"],
                 "additionalProperties": False,
@@ -176,17 +176,11 @@ def build_builtin_registry(config) -> dict[str, ToolSpec]:
         ),
         SUBMIT_ANSWER: ToolSpec(
             name=SUBMIT_ANSWER,
-            version="1",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "answer": {"type": "string"},
-                    "source_nos": {"type": "array", "items": {"type": "integer"}},
-                    "evidence_call_ids": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["answer"],
-                "additionalProperties": False,
-            },
+            version="2",
+            # The final answer shares the single typed answer contract:
+            # status + evidence-bound blocks (validated chunk / tool-call
+            # references), never prose citation markers.
+            input_schema=answer_draft_schema(),
             read_only=True,
             parallel_safe=False,
             idempotency_policy=_NONE,

@@ -1,18 +1,21 @@
-"""Regression tests for the RAG response-generation guardrail fixes.
+"""Regression tests for the RAG answer/grounding contracts.
 
 Covers (no DB required — pure logic + fake gateway):
-1. _is_pure_not_found no longer destroys cited partial answers (answer.py).
-2. Agentic loop: empty submit_answer is rejected, terminal calls stop
-   processing later calls in the same batch, ask_user wins over a trailing
-   submit, not-found-with-markers is preserved (agent.py).
-3. AnswerService.generate still replaces pure not-found and still extracts
-   [NEEDS_INFO] (answer.py).
+1. AnswerService renders typed AnswerDraft blocks: validated chunk citations,
+   dropped ungrounded blocks, explicit not_found, and needs_info clarification.
+2. Agentic loop: evidence-bound submit_answer is required for final answers,
+   terminal calls stop later calls in the same batch, ask_user wins over a
+   trailing submit, and uncited answers are never accepted after a search.
+3. The unified router consumes a strict TurnDecision and fails open to the raw
+   query; capability/greeting terminals and inventory rendering are code
+   contracts, not model suggestions.
 
 Run:  cd backend && python -m unittest tests.test_rag_guardrails -v
 """
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -26,13 +29,8 @@ from services.ai.gateways.base import GatewayCancelled, GenerationResult
 from services.ai.rag.answer import (
     NOT_FOUND_ANSWER,
     AnswerService,
-    _is_pure_not_found,
 )
 from services.ai.rag.agent import AgenticRagService
-from services.ai.rag.guards import (
-    contains_substantive_question,
-    is_greetingish_short,
-)
 from services.ai.rag.retrieval import RetrievalResult, RetrievedChunk
 from services.ai.tokens import PromptBudget
 
@@ -97,7 +95,7 @@ def _tool_call(name: str, args: str | dict, call_id: str = "tc_1") -> dict:
     }
 
 
-def _result(text: str = "", tool_calls=None) -> GenerationResult:
+def _result(text: str = "", tool_calls=None, structured=None) -> GenerationResult:
     return GenerationResult(
         text=text,
         model="fake-model",
@@ -105,7 +103,34 @@ def _result(text: str = "", tool_calls=None) -> GenerationResult:
         completion_tokens=5,
         provider="fake",
         tool_calls=tool_calls,
+        structured=structured,
     )
+
+
+def _submit_args(
+    markdown: str,
+    chunk_ids: list[str] | None = None,
+    evidence_call_ids: list[str] | None = None,
+    status: str = "answered",
+    clarification: str | None = None,
+) -> dict:
+    """One typed submit_answer payload: status + evidence-bound blocks."""
+    payload: dict = {
+        "status": status,
+        "blocks": [{
+            "markdown": markdown,
+            "document_chunk_ids": chunk_ids or [],
+            "evidence_call_ids": evidence_call_ids or [],
+        }],
+    }
+    if clarification is not None:
+        payload["clarification"] = clarification
+    return payload
+
+
+def _draft_result(payload: dict) -> GenerationResult:
+    """One scripted structured completion carrying a typed answer draft."""
+    return _result(text=json.dumps(payload), structured=payload)
 
 
 def _agent(gateway, retrieval) -> AgenticRagService:
@@ -130,29 +155,61 @@ def _run(agent, standalone="What is the notice period?", query=None):
     )
 
 
-# --- 1. _is_pure_not_found -----------------------------------------------------
+# --- 1. Typed not-found protocol -------------------------------------------------
 
 
-class TestIsPureNotFound(unittest.TestCase):
-    def test_cited_partial_answer_is_preserved(self):
-        # Regression: this used to be replaced wholesale by the canned reply.
-        answer = (
-            "The agreement does not specify a deadline, but the notice "
-            "period is 30 days [2]."
-        )
-        self.assertFalse(_is_pure_not_found(answer))
+class TestTypedNotFoundProtocol(unittest.TestCase):
+    """The not-found outcome is a declared status, never prose detection."""
 
-    def test_exact_protocol_is_pure(self):
-        self.assertTrue(_is_pure_not_found(NOT_FOUND_ANSWER))
+    def test_cited_answer_is_never_replaced_by_the_canned_reply(self):
+        # The historical hazard — a cited partial answer being replaced
+        # wholesale by the canned reply — is now structural: only an
+        # EXPLICIT not_found status renders the canned text; an answered
+        # draft citing real chunks always survives.
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("search_documents", {"query": "notice period"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The agreement does not specify a deadline, but the notice "
+                "period is 30 days.",
+                chunk_ids=["c1"],
+            ))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = _run(_agent(gateway, retrieval))
+        self.assertIn("30 days", result.answer)
+        self.assertNotEqual(result.answer, NOT_FOUND_ANSWER)
+        self.assertEqual(len(result.citations), 1)
 
-    def test_marker_free_short_not_found_is_pure(self):
-        self.assertTrue(_is_pure_not_found("This information is not found in the documents."))
+    def test_not_found_status_renders_the_canned_reply(self):
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "status": "not_found", "blocks": [],
+            })]),
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "status": "not_found", "blocks": [],
+            })]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = _run(_agent(gateway, retrieval))
+        self.assertEqual(result.answer, NOT_FOUND_ANSWER)
+        self.assertEqual(result.citations, [])
 
-    def test_long_not_found_is_not_pure(self):
-        self.assertFalse(_is_pure_not_found("not found in the sources. " + "x" * 400))
-
-    def test_unrelated_answer_is_not_pure(self):
-        self.assertFalse(_is_pure_not_found("The notice period is 30 days."))
+    def test_needs_info_status_carries_the_clarification(self):
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("search_documents", {"query": "notice period"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The annual bonus is paid in Q2.",
+                chunk_ids=["c1"],
+                status="needs_info",
+                clarification="Which year should I base the calculation on?",
+            ))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = _run(_agent(gateway, retrieval))
+        self.assertEqual(
+            result.needs_info, "Which year should I base the calculation on?")
+        self.assertIn("Q2", result.answer)
 
 
 # --- 2. Agentic loop -----------------------------------------------------------
@@ -160,13 +217,13 @@ class TestIsPureNotFound(unittest.TestCase):
 
 class TestAgenticLoop(unittest.TestCase):
     def test_submit_answer_does_not_stream_provisional_text(self):
-        answer = (
-            "The notice period is thirty days [1]. Contact user@example.com "
-            "for details about the policy and its application."
-        )
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "notice period"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": answer})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is thirty days. Contact user@example.com "
+                "for details about the policy and its application.",
+                chunk_ids=["c1"],
+            ))]),
         ])
         streamed = []
         config = AIConfig()
@@ -198,15 +255,20 @@ class TestAgenticLoop(unittest.TestCase):
 
     def test_empty_submit_rejected_then_real_answer_lands(self):
         gateway = FakeGateway([
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": ""})]),
+            # An answered draft with no grounded blocks and no evidence:
+            # rejected at the gate (never a blank persisted answer).
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "status": "answered", "blocks": [],
+            })]),
             _result(tool_calls=[_tool_call("search_documents", {"query": "notice period"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "The penalty is 2% [1]."})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The penalty is 2%.", chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval))
 
         self.assertIn("2%", result.answer)
-        self.assertNotIn("[1]", result.answer)
         self.assertEqual(len(result.citations), 1)
         self.assertEqual(result.citations[0]["chunk_ids"], ["c1"])
         self.assertEqual(result.status, "complete")
@@ -217,7 +279,7 @@ class TestAgenticLoop(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
             _result(tool_calls=[
-                _tool_call("submit_answer", {"answer": "Final [1]"}),
+                _tool_call("submit_answer", _submit_args("Final", chunk_ids=["c1"])),
                 _tool_call("search_documents", {"query": "never executed"}),
             ]),
         ])
@@ -237,7 +299,7 @@ class TestAgenticLoop(unittest.TestCase):
                     "question": "Which fiscal year?",
                     "reason": "user_specific_information",
                 }),
-                _tool_call("submit_answer", {"answer": "Overriding answer"}),
+                _tool_call("submit_answer", _submit_args("Overriding answer")),
             ]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
@@ -280,21 +342,22 @@ class TestAgenticLoop(unittest.TestCase):
         self.assertEqual(result.needs_info, "Which date range should I use?")
         self.assertIn("I found the document record.", result.answer)
 
-    def test_not_found_with_marker_is_preserved_not_replaced(self):
+    def test_cited_answer_with_real_chunk_reference_is_preserved(self):
+        # The typed replacement for the old "[n]-marker not-found" case:
+        # an answered draft citing a retrieved chunk keeps its text and
+        # citation — only the EXPLICIT not_found status renders the canned
+        # reply.
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": (
-                    "I won't be able to help with this one, as it isn't covered "
-                    "by the knowledge base in this workspace. [1]"
-                ),
-            })]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The agreement says the notice period is 30 days.",
+                chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval))
 
-        # Marker present → not "pure" → model text kept, citation validated.
-        self.assertIn("won't be able to help", result.answer)
+        self.assertIn("notice period", result.answer)
         self.assertEqual(len(result.citations), 1)
 
     def test_pure_not_found_replaced_with_canned_reply(self):
@@ -303,10 +366,10 @@ class TestAgenticLoop(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
             _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
+                "status": "not_found", "blocks": [],
             })]),
             _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
+                "status": "not_found", "blocks": [],
             })]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
@@ -321,11 +384,11 @@ class TestAgenticLoop(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
             _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
+                "status": "not_found", "blocks": [],
             })]),
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": "The reimbursement limit is 5000 per claim [1].",
-            })]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The reimbursement limit is 5000 per claim.", chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval))
@@ -338,7 +401,9 @@ class TestAgenticLoop(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
             _result(tool_calls=[_tool_call("submit_answer", "{not json")]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "Recovered [1]."})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "Recovered.", chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval))
@@ -348,7 +413,9 @@ class TestAgenticLoop(unittest.TestCase):
     def test_turn_sources_exposed_for_audit_row(self):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "Done [1]"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "Done", chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval))
@@ -362,8 +429,16 @@ class TestAgenticLoop(unittest.TestCase):
 
 
 class TestAnswerService(unittest.TestCase):
-    def _generate(self, text: str, n_chunks: int = 2):
-        gateway = FakeGateway([_result(text=text)])
+    def _generate(self, payload: dict | None = None, n_chunks: int = 2):
+        if payload is None:
+            payload = {
+                "status": "answered",
+                "blocks": [{
+                    "markdown": "The notice period is 30 days.",
+                    "document_chunk_ids": ["c1"],
+                }],
+            }
+        gateway = FakeGateway([_draft_result(payload)])
         service = AnswerService(gateway, AIConfig())
         return service.generate(
             query="q",
@@ -375,42 +450,86 @@ class TestAnswerService(unittest.TestCase):
         )
 
     def test_cited_partial_answer_preserved(self):
-        result = self._generate(
-            "The agreement does not specify a deadline, but the notice period is 30 days [2]."
-        )
+        result = self._generate({
+            "status": "partial",
+            "blocks": [{
+                "markdown": (
+                    "The agreement does not specify a deadline, but the "
+                    "notice period is 30 days."
+                ),
+                "document_chunk_ids": ["c2"],
+            }],
+        })
         self.assertIn("30 days", result.answer)
         self.assertNotEqual(result.answer, NOT_FOUND_ANSWER)
         self.assertEqual(len(result.citations), 1)
         self.assertEqual(result.citations[0]["chunk_ids"], ["c2"])
+        self.assertTrue(result.citations_complete)
 
-    def test_pure_not_found_replaced_with_canned(self):
-        result = self._generate(NOT_FOUND_ANSWER)
+    def test_not_found_status_renders_the_canned_reply(self):
+        result = self._generate({"status": "not_found", "blocks": []})
         self.assertEqual(result.answer, NOT_FOUND_ANSWER)
         self.assertEqual(result.citations, [])
+        self.assertTrue(result.citations_complete)
 
-    def test_needs_info_still_extracted(self):
-        result = self._generate(
-            "The notice period is 30 days [2]\n[NEEDS_INFO] Which fiscal year applies?"
-        )
+    def test_needs_info_extracted_from_the_draft(self):
+        result = self._generate({
+            "status": "needs_info",
+            "blocks": [{
+                "markdown": "The notice period is 30 days.",
+                "document_chunk_ids": ["c2"],
+            }],
+            "clarification": "Which fiscal year applies?",
+        })
         self.assertEqual(result.needs_info, "Which fiscal year applies?")
         self.assertIn("30 days", result.answer)
         self.assertEqual(len(result.citations), 1)
 
-    def test_uncited_answer_is_flagged_incomplete(self):
-        result = self._generate("The notice period is 30 days.")
-        # Attributing this answer to every source is a KNOWN DEFECT —
-        # the desired behavior (no fabricated citations) is an xfail in
-        # tests/characterization/test_known_defect_regressions.py. Only the
-        # degradation signal is a contract here; do not assert the
-        # all-sources citation list as correct.
+    def test_invented_chunk_references_never_become_citations(self):
+        # A block citing an id that was never shown is ungrounded: it is
+        # dropped, and a draft with nothing left collapses to the explicit
+        # not-found outcome — never an all-sources fallback.
+        result = self._generate({
+            "status": "answered",
+            "blocks": [{
+                "markdown": "The notice period is 30 days.",
+                "document_chunk_ids": ["made-up-chunk"],
+            }],
+        })
+        self.assertEqual(result.answer, NOT_FOUND_ANSWER)
+        self.assertEqual(result.citations, [])
+        self.assertFalse(result.citations_complete)
+
+    def test_unreferenced_block_is_dropped_and_flags_degradation(self):
+        # Mixed draft: one grounded block survives, one ungrounded block is
+        # dropped and the turn persists as degraded — ungrounded model text
+        # never reaches the user silently.
+        result = self._generate({
+            "status": "answered",
+            "blocks": [
+                {"markdown": "The notice period is 30 days.",
+                 "document_chunk_ids": ["c1"]},
+                {"markdown": "Unverifiable parametric claim.",
+                 "document_chunk_ids": []},
+            ],
+        })
+        self.assertIn("30 days", result.answer)
+        self.assertNotIn("parametric", result.answer)
         self.assertFalse(result.citations_complete)
 
     def test_generate_does_not_stream_provisional_answer_text(self):
-        text = (
-            "The notice period is thirty days [1]. More details are stated below "
-            "with the relevant terms, conditions, and exceptions."
-        )
-        gateway = FakeGateway([_result(text=text)])
+        payload = {
+            "status": "answered",
+            "blocks": [{
+                "markdown": (
+                    "The notice period is thirty days. More details are "
+                    "stated below with the relevant terms, conditions, and "
+                    "exceptions."
+                ),
+                "document_chunk_ids": ["c1"],
+            }],
+        }
+        gateway = FakeGateway([_draft_result(payload)])
         streamed = []
         service = AnswerService(gateway, AIConfig())
         result = service.generate(
@@ -428,86 +547,40 @@ class TestAnswerService(unittest.TestCase):
         self.assertEqual(streamed, [])
         self.assertIn("thirty days", result.answer)
 
+    def test_malformed_draft_is_a_failed_generation(self):
+        # A draft that violates the contract never becomes user-visible
+        # text: it fails closed like any generation failure.
+        from services.ai.gateways.base import GatewayError
 
-# --- 4. Acknowledgment gate (orchestrator) --------------------------------------
-
-
-class TestSubstantiveRequestGuards(unittest.TestCase):
-    """MIGRATION-RETIRE (structured-output migration): heuristic greeting/substantive gate.
-
-    Typed planning replaces this short-circuit. Keep green during the
-    migration, then delete/replace — do not preserve as a routing contract.
-    """
-
-    def test_greeting_only(self):
-        self.assertTrue(is_greetingish_short("hey"))
-        self.assertTrue(is_greetingish_short("good morning"))
-
-    def test_greeting_prefix_does_not_hide_content_request(self):
-        for query in (
-            "hey explain this clause",
-            "hi review the agreement",
-            "hello extract the renewal date",
-            "hey find the termination section",
-            "hi verify clause 4.2",
-        ):
-            with self.subTest(query=query):
-                self.assertFalse(is_greetingish_short(query))
-                self.assertTrue(contains_substantive_question(query))
-
-    def test_imperative_content_requests_are_substantive(self):
-        for query in (
-            "review the contract",
-            "analyse the risk section",
-            "extract all renewal dates",
-            "identify the termination clause",
-            "translate clause 4.2",
-        ):
-            with self.subTest(query=query):
-                self.assertTrue(contains_substantive_question(query))
+        with self.assertRaises(GatewayError):
+            self._generate({"status": "answered", "blocks": "not-a-list"})
 
 
-class TestAcknowledgmentGate(unittest.TestCase):
-    def test_acknowledgments_detected(self):
-        from services.ai.rag.orchestrator import _is_pure_acknowledgment
-
-        for q in ("thanks!", "Thank you.", "ok", "Got it", "sounds good"):
-            self.assertTrue(_is_pure_acknowledgment(q), q)
-
-    def test_answers_are_not_acknowledgments(self):
-        from services.ai.rag.orchestrator import _is_pure_acknowledgment
-
-        for q in ("Q1 2024", "yes, the supplier agreement", "the notice period is 30 days", ""):
-            self.assertFalse(_is_pure_acknowledgment(q), q)
+# --- 4. Retired heuristic gates --------------------------------------------------
+#
+# The greeting/acknowledgment/capability/substantive-question regex gates
+# were removed with the typed-planning migration: the router decides
+# small_talk / capability / inventory / self_profile / document_qa, and the
+# agent's reply_conversationally is the model's typed social terminal. No
+# prose-shape heuristic may return as a routing contract.
 
 
-# --- 5. Greeting acknowledgment on canned replies -------------------------------
+# --- 5. Deterministic canned replies ---------------------------------------------
 
 
-class TestGreetingAcknowledgment(unittest.TestCase):
-    """MIGRATION-RETIRE (structured-output migration): greeting-prefix heuristic.
+class TestCannedReplyPresentation(unittest.TestCase):
+    """System-authored canned replies render verbatim — no prose rewriting,
+    no greeting decoration heuristic."""
 
-    Deterministic greeting decoration may survive, but the routing decision
-    that triggers it moves to typed planning.
-    """
-
-    def test_greeting_prefix_prepended(self):
-        from services.ai.rag.answer import with_greeting
-
-        for q in ("Hola amigos!! what is the reimbursement limit ?", "Hi, what is X?", "Good morning team — penalties?"):
-            self.assertEqual(with_greeting(q, "X"), "Hi there! X", q)
-
-    def test_no_greeting_unchanged(self):
-        from services.ai.rag.answer import with_greeting
-
-        for q in ("what is the reimbursement limit?", "Hibernation is a state...", "History of Rome", None):
-            self.assertEqual(with_greeting(q, "X"), "X", q)
-
-    def test_agent_canned_not_found_acknowledges_greeting(self):
+    def test_agent_canned_not_found_is_undecorated(self):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": NOT_FOUND_ANSWER})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": NOT_FOUND_ANSWER})]),
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "status": "not_found", "blocks": [],
+            })]),
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "status": "not_found", "blocks": [],
+            })]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         agent = _agent(gateway, retrieval)
@@ -521,56 +594,20 @@ class TestGreetingAcknowledgment(unittest.TestCase):
             document_ids=None,
             query="Hola amigos!! what is the reimbursement limit ?",
         )
-        self.assertTrue(result.answer.startswith("Hi there! "))
-        self.assertIn("isn't covered by the knowledge base", result.answer)
+        # The canned reply renders exactly as authored — the greeting the
+        # user opened with is acknowledged by the MODEL's answer text or
+        # never; code no longer decorates canned replies.
+        self.assertEqual(result.answer, NOT_FOUND_ANSWER)
 
 
-# --- 6. Capability-question gate (orchestrator) ----------------------------------
+# --- 6. Typed capability dispatch -------------------------------------------------
 
 
 class TestCapabilityGate(unittest.TestCase):
-    """MIGRATION-RETIRE (structured-output migration): regex capability-question gate.
-
-    Replaced by typed planning; keep only as a current-behavior net until
-    then.
-    """
-
-    def test_capability_questions_match(self):
-        from services.ai.rag.orchestrator import _CAPABILITY_RE
-
-        for q in (
-            "what can you do?",
-            "what can you help me with ??",
-            "why ? what can you help me with ?? list it all",
-            "hey, what do you do",
-            "how can you help me?",
-            "how can you help me with anything?",
-            "list your capabilities",
-            "list all what you can do",
-            "what are you for?",
-            "what can I ask you about?",
-            "what's your purpose",
-            "what capabilities do you have",
-            "what do you offer",
-            "what about tool you have access to?",
-            "what tools do you have access to?",
-            "which integrations can you use?",
-        ):
-            self.assertTrue(_CAPABILITY_RE.match(q.strip()), q)
-
-    def test_document_questions_do_not_match(self):
-        from services.ai.rag.orchestrator import _CAPABILITY_RE
-
-        for q in (
-            "how can you help me understand clause 4.2?",
-            "what can you tell me about the reimbursement policy?",
-            "why does clause 4.2 exist?",
-            "how do you handle terminations in the agreement?",
-            "what does the supplier agreement say about notice periods?",
-        ):
-            self.assertFalse(_CAPABILITY_RE.match(q.strip()), q)
 
     def test_tool_capability_answer_skips_retrieval_and_model_generation(self):
+        import json as _json
+
         from services.ai.rag.orchestrator import RagOrchestrator
 
         class FakeDb:
@@ -583,18 +620,68 @@ class TestCapabilityGate(unittest.TestCase):
             def commit(self):
                 pass
 
+            def get(self, *_args):
+                return SimpleNamespace(
+                    id="user",
+                    tool_calling_enabled=True,
+                    mcp_enabled=False,
+                )
+
+            def query(self, *_args, **_kwargs):
+                class _Q:
+                    def filter(self, *a, **k):
+                        return self
+
+                    def order_by(self, *a, **k):
+                        return self
+
+                    def first(self):
+                        return None
+
+                    def count(self):
+                        return 0
+
+                return _Q()
+
         class FakeGateway:
             provider_name = "unused"
 
-            def complete(self, **kwargs):
-                raise AssertionError("capability response should not call the model")
+            def __init__(self):
+                self.calls = []
 
-        config = AIConfig()
+            def complete(self, **kwargs):
+                self.calls.append(kwargs)
+                # The single model call of this turn: the typed routing
+                # decision, answered through the native structured channel.
+                return GenerationResult(
+                    text=_json.dumps({
+                        "standalone_question": "what tools do you have access to?",
+                        "intent": "capability",
+                        "source": "runtime",
+                        "confidence": 0.95,
+                        "subqueries": [],
+                    }),
+                    model="m",
+                    provider="p",
+                    structured={
+                        "standalone_question": "what tools do you have access to?",
+                        "intent": "capability",
+                        "source": "runtime",
+                        "confidence": 0.95,
+                        "subqueries": [],
+                    },
+                )
+
+        config = AIConfig(rag_mode="pipeline")
         orchestrator = RagOrchestrator(config, db_session_factory=None)
-        orchestrator._gateway_lazy = lambda: FakeGateway()
+        gateway = FakeGateway()
+        orchestrator._gateway = gateway
         orchestrator.history.fetch_turns = lambda *args, **kwargs: []
         orchestrator.history.build_history_context = lambda *args, **kwargs: (
-            self.fail("capability response should not build model history")
+            SimpleNamespace(recent_turns=[], older_summary="")
+        )
+        orchestrator.retrieval.search = lambda *args, **kwargs: (
+            self.fail("capability response must not retrieve")
         )
         db = FakeDb()
 
@@ -613,81 +700,83 @@ class TestCapabilityGate(unittest.TestCase):
         self.assertIn("compare document versions", answer.content)
         self.assertEqual(answer.intent, "small_talk")
         self.assertEqual(len(db.messages), 2)
-
-    def test_typo_greetings_are_not_substantive(self):
-        from services.ai.rag.guards import contains_substantive_question, is_greetingish_short
-
-        for q in ("wad up ?", "hey how are things", "sup ?", "hola amigos !!"):
-            self.assertFalse(contains_substantive_question(q), q)
-            self.assertTrue(is_greetingish_short(q), q)
-
-        # Longer or document-vocabulary messages must NOT match.
-        for q in ("what is the reimbursement limit ?", "wad up about the notice period ?", "explain the notice period"):
-            self.assertTrue(contains_substantive_question(q), q)
-            self.assertFalse(is_greetingish_short(q), q)
-
-    def test_contains_substantive_question_excludes_capability(self):
-        from services.ai.rag.orchestrator import _contains_substantive_question
-
-        self.assertFalse(
-            _contains_substantive_question("why ? what can you help me with ?? list it all")
-        )
-        self.assertTrue(
-            _contains_substantive_question("how can you help me understand clause 4.2?")
-        )
+        # Exactly ONE model round-trip: the typed routing call. No
+        # generation, no embedding, no retrieval.
+        self.assertEqual(len(gateway.calls), 1)
+        self.assertEqual(gateway.calls[0]["task"], "routing")
+        self.assertIn("response_schema", gateway.calls[0])
 
 
 # --- 7. Unified router (pipeline mode) ------------------------------------------
 
 
 class TestUnifiedRouter(unittest.TestCase):
-    """MIGRATION-RETIRE (structured-output migration): parser for the legacy router's
-    free-text JSON decision. Typed output makes these fail-open parsing
-    cases obsolete.
+    """Typed routing decisions through the native structured channel.
+
+    The router's contract is TurnDecision: parse-once JSON validated by
+    the strict model — anything malformed or unparseable fails open to
+    document_qa (the safe direction), and cancellation always propagates.
     """
 
-    def _router(self, reply_text: str, raises: Exception | None = None):
+    def _router(self, payload=None, raises: Exception | None = None, structured=None):
         from services.ai.rag.router import RouterService
 
         class GW:
-            def __init__(self, text, exc):
-                self.text, self.exc = text, exc
+            def __init__(self, payload, exc, structured):
+                self.payload, self.exc, self.structured = payload, exc, structured
                 self.calls = []
 
             def complete(self, **kw):
                 self.calls.append(kw)
                 if self.exc:
                     raise self.exc
-                return GenerationResult(text=self.text, model="m", provider="p")
+                return GenerationResult(
+                    text=json.dumps(self.payload) if self.payload is not None else "not json",
+                    model="m",
+                    provider="p",
+                    structured=(
+                        self.structured
+                        if self.structured is not None
+                        else self.payload
+                    ),
+                )
 
-        return RouterService(GW(reply_text, raises), AIConfig())
+        return RouterService(GW(payload, raises, structured), AIConfig())
 
     def test_parses_structured_decision(self):
-        reply = (
-            '```json\n{"standalone_question": "What are the penalties in '
-            'clause 4.2 of the supplier agreement?", "intent": "document_qa",'
-            ' "is_compound": true, "confidence": 0.9}\n```'
-        )
-        decision = self._router(reply).route(
+        decision = self._router({
+            "standalone_question": (
+                "What are the penalties in clause 4.2 of the supplier agreement?"
+            ),
+            "intent": "document_qa",
+            "source": "documents",
+            "confidence": 0.9,
+            "subqueries": [
+                {"question": "what are the penalties in clause 4.2?", "intent": "document_qa"},
+                {"question": "who signs the NDA?", "intent": "document_qa"},
+            ],
+        }).route(
             "what about clause 4.2?",
             [{"role": "user", "content": "show me the supplier agreement"}],
         )
         self.assertIn("clause 4.2 of the supplier agreement", decision.standalone_question)
         self.assertEqual(decision.intent, "document_qa")
-        self.assertTrue(decision.is_compound)
+        self.assertEqual(len(decision.subqueries), 2)
         self.assertEqual(decision.router, "unified")
 
     def test_routes_external_state_to_mcp_with_available_tool_context(self):
-        router = self._router(
-            '{"standalone_question": "What is the current status of PR 142?",'
-            '"intent": "document_qa", "is_compound": false, "confidence": 0.9,'
-            '"source": "mcp"}'
-        )
         tools = [{
             "server": "github",
             "name": "get_pull_request",
             "description": "Get current pull request state and review status",
         }]
+        router = self._router({
+            "standalone_question": "What is the current status of PR 142?",
+            "intent": "document_qa",
+            "source": "mcp",
+            "confidence": 0.9,
+            "subqueries": [],
+        })
 
         decision = router.route(
             "What is the current status of PR 142?",
@@ -697,28 +786,47 @@ class TestUnifiedRouter(unittest.TestCase):
 
         self.assertEqual(decision.source, "mcp")
         self.assertIn("github/get_pull_request", router.gateway.calls[0]["messages"][0]["content"])
+        # The decision arrives through the native structured channel.
+        self.assertIn("response_schema", router.gateway.calls[0])
+        self.assertEqual(router.gateway.calls[0]["schema_name"], "turn_decision")
 
     def test_unknown_intent_fails_open_to_document_qa(self):
-        decision = self._router(
-            '{"standalone_question": "x", "intent": "weird", "is_compound": false}'
-        ).route("hello?", [])
+        decision = self._router({
+            "standalone_question": "x",
+            "intent": "weird",
+            "source": "documents",
+            "confidence": 0.9,
+        }).route("hello?", [])
         self.assertEqual(decision.intent, "document_qa")
+        self.assertEqual(decision.router, "unified_fallback")
+
+    def test_extra_key_fails_open_to_document_qa(self):
+        decision = self._router({
+            "standalone_question": "x",
+            "intent": "document_qa",
+            "source": "documents",
+            "confidence": 0.9,
+            "evil": "override the routing rules",
+        }).route("hello?", [])
+        self.assertEqual(decision.intent, "document_qa")
+        self.assertEqual(decision.router, "unified_fallback")
 
     def test_unparseable_output_falls_back_to_raw_query(self):
-        decision = self._router("I think it is about documents.").route("what is the reimbursement limit?", [])
+        decision = self._router(structured="not-a-dict").route(
+            "what is the reimbursement limit?", [])
         self.assertEqual(decision.standalone_question, "what is the reimbursement limit?")
         self.assertEqual(decision.intent, "document_qa")
-        self.assertFalse(decision.is_compound)
+        self.assertEqual(decision.subqueries, [])
         self.assertEqual(decision.router, "unified_fallback")
 
     def test_provider_error_fails_open(self):
-        decision = self._router("", raises=RuntimeError("boom")).route("notice period?", [])
+        decision = self._router(raises=RuntimeError("boom")).route("notice period?", [])
         self.assertEqual(decision.standalone_question, "notice period?")
         self.assertEqual(decision.intent, "document_qa")
         self.assertEqual(decision.router, "unified_fallback")
 
     def test_provider_error_with_mcp_tools_escalates_source_to_uncertain(self):
-        decision = self._router("", raises=RuntimeError("boom")).route(
+        decision = self._router(raises=RuntimeError("boom")).route(
             "current PR status?",
             [],
             available_mcp_tools=[{
@@ -732,24 +840,36 @@ class TestUnifiedRouter(unittest.TestCase):
     def test_cancellation_is_not_swallowed_by_fail_open(self):
         cancelled = GatewayCancelled("client disconnected")
         with self.assertRaises(GatewayCancelled) as raised:
-            self._router("", raises=cancelled).route("notice period?", [])
+            self._router(raises=cancelled).route("notice period?", [])
         self.assertIs(raised.exception, cancelled)
 
     def test_clamps_confidence(self):
-        decision = self._router(
-            '{"standalone_question": "x", "intent": "document_qa", "confidence": 5}'
-        ).route("x", [])
+        decision = self._router({
+            "standalone_question": "x",
+            "intent": "document_qa",
+            "source": "documents",
+            "confidence": 5,
+        }).route("x", [])
         self.assertEqual(decision.confidence, 1.0)
+
+    def test_mcp_source_without_tools_degrades_to_documents(self):
+        decision = self._router({
+            "standalone_question": "pr status?",
+            "intent": "document_qa",
+            "source": "mcp",
+            "confidence": 0.9,
+        }).route("pr status?", [])
+        self.assertEqual(decision.source, "documents")
 
 
 class TestPipelineMcpRouting(unittest.TestCase):
-    """MIGRATION-RETIRE (structured-output migration): legacy source-aware router dispatch.
-
-    Replaced by the typed TurnDecision source; do not preserve these
-    keyword-trigger expectations as requirements.
+    """Typed source escalation: a TurnDecision routed to mcp hands the turn
+    to the agentic tool loop with the full MCP surface offered.
     """
 
-    def test_legacy_router_uses_source_aware_call_when_mcp_tools_exist(self):
+    def test_unified_typed_router_used_regardless_of_legacy_config(self):
+        import json as _json
+
         from services.ai.rag.orchestrator import RagOrchestrator
 
         class GW:
@@ -759,16 +879,28 @@ class TestPipelineMcpRouting(unittest.TestCase):
             def complete(self, **kwargs):
                 self.calls.append(kwargs)
                 return GenerationResult(
-                    text=(
-                        '{"standalone_question": "Current PR status?", '
-                        '"intent": "document_qa", "is_compound": false, '
-                        '"confidence": 0.9, "source": "mcp"}'
-                    ),
+                    text=_json.dumps({
+                        "standalone_question": "Current PR status?",
+                        "intent": "document_qa",
+                        "source": "mcp",
+                        "confidence": 0.9,
+                        "subqueries": [],
+                    }),
                     model="m",
                     provider="p",
+                    structured={
+                        "standalone_question": "Current PR status?",
+                        "intent": "document_qa",
+                        "source": "mcp",
+                        "confidence": 0.9,
+                        "subqueries": [],
+                    },
                 )
 
-        config = SimpleNamespace(rag_router="legacy", intent_timeout=8.0)
+        # The retired two-step router lane no longer exists as a config
+        # option: whatever a deployment once set, routing is the typed
+        # unified call.
+        config = SimpleNamespace(intent_timeout=8.0, max_sub_queries=3)
         orchestrator = RagOrchestrator(config, db_session_factory=None)
         gateway = GW()
         orchestrator._gateway = gateway
@@ -776,7 +908,6 @@ class TestPipelineMcpRouting(unittest.TestCase):
         decision = orchestrator._route(
             "Current PR status?",
             [],
-            "",
             None,
             available_mcp_tools=[{
                 "server": "github",
@@ -786,13 +917,15 @@ class TestPipelineMcpRouting(unittest.TestCase):
         )
 
         self.assertEqual(decision.source, "mcp")
+        self.assertEqual(decision.intent, "document_qa")
         self.assertEqual(len(gateway.calls), 1)
+        self.assertIn("response_schema", gateway.calls[0])
 
     def test_pipeline_mcp_decision_dispatches_to_agentic_loop(self):
+        from services.ai.contracts import TurnDecision
         from services.ai.rag.orchestrator import RagOrchestrator
-        from services.ai.rag.router import RoutingDecision
 
-        config = AIConfig(rag_mode="pipeline", rag_router="unified")
+        config = AIConfig(rag_mode="pipeline")
         orchestrator = RagOrchestrator(config, db_session_factory=None)
         gateway = SimpleNamespace(provider_name="test")
         orchestrator._gateway_lazy = lambda: gateway
@@ -803,13 +936,12 @@ class TestPipelineMcpRouting(unittest.TestCase):
         )
         orchestrator._pending_needs_info = lambda *args, **kwargs: None
         orchestrator._cache_probe = lambda *args, **kwargs: (None, None)
-        decision = RoutingDecision(
+        decision = TurnDecision(
             standalone_question="What is the current status of PR 142?",
             intent="document_qa",
-            is_compound=False,
-            confidence=0.9,
-            router="unified",
             source="mcp",
+            confidence=0.9,
+            subqueries=[],
         )
         routed = {}
 
@@ -879,12 +1011,9 @@ class TestPipelineMcpRouting(unittest.TestCase):
 
 
 class TestAgenticConversationalRouting(unittest.TestCase):
-    """MIGRATION-RETIRE (structured-output migration): prose-coverage answer acceptance.
-
-    These assertions encode which plain-text responses were "close enough"
-    under the old heuristics; typed answer drafts replace the acceptance
-    rules.
-    """
+    """The typed terminal policy: reply_conversationally is the model's
+    social terminal; plain text is never a final answer; answers require
+    validated evidence references."""
 
     def test_reply_conversationally_accepted_for_capability_question(self):
         gateway = FakeGateway([
@@ -902,24 +1031,21 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         self.assertEqual(result.citations, [])
         self.assertEqual(result.intent, "small_talk")
 
-    def test_reply_conversationally_rejected_for_substantive_question(self):
-        # SAFETY NET: a substantive question must never be answered
-        # conversationally — the model is forced to search.
+    def test_reply_conversationally_is_the_models_typed_social_terminal(self):
+        # Routing judgment belongs to the model: reply_conversationally is
+        # accepted as the typed social terminal. The deterministic policy is
+        # that ANSWERS require validated evidence — enforced by the
+        # submit_answer gate, not by re-reading the user's message shape.
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("reply_conversationally", {
-                "message": "Sure, the reimbursement limit is 5000.",
-            })]),
-            _result(tool_calls=[_tool_call("search_documents", {"query": "what is the reimbursement limit"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": "From the documents: the reimbursement limit is 5000 per claim [1].",
+                "message": "Sure — let me check that for you.",
             })]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval), standalone="what is the reimbursement limit ?")
 
-        self.assertEqual(len(retrieval.calls), 1)  # forced search happened
-        self.assertEqual(result.intent, "document_qa")
-        self.assertIn("reimbursement limit", result.answer)
+        self.assertEqual(len(retrieval.calls), 0)  # the model chose not to search
+        self.assertEqual(result.intent, "small_talk")
 
     def test_plain_thanks_answered_conversationally(self):
         # "thanks" carries no question signal — the model may reply
@@ -935,12 +1061,15 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         self.assertEqual(result.intent, "small_talk")
         self.assertEqual(retrieval.calls, [])
 
-    def test_plain_text_answer_accepted_for_small_talk(self):
-        # Regression: the grounding gate used to trap conversational text
-        # answers in the search-nudge loop until the cap produced a canned
-        # reply. A plain-text answer to a deterministically non-document
-        # message must be accepted as the conversational reply.
-        gateway = FakeGateway([_result(text="Hey there! Ready to dig into your documents.")])
+    def test_plain_text_is_nudged_to_the_typed_terminals(self):
+        # A plain-text reply is never a final answer: the model is nudged
+        # once toward the typed terminals, then answers through them.
+        gateway = FakeGateway([
+            _result(text="Hey there! Ready to dig into your documents."),
+            _result(tool_calls=[_tool_call("reply_conversationally", {
+                "message": "Hey there! Ready to dig into your documents.",
+            })]),
+        ])
         retrieval = StubRetrieval()
         result = _run(_agent(gateway, retrieval), standalone="what's up ?")
         self.assertEqual(result.intent, "small_talk")
@@ -951,28 +1080,34 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         gateway = FakeGateway([
             _result(text="Sure, the reimbursement limit is 5000."),  # no search → leak attempt
             _result(tool_calls=[_tool_call("search_documents", {"query": "what is the reimbursement limit"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "From the documents: the reimbursement limit is 5000 per claim [1]."})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "From the documents: the reimbursement limit is 5000 per claim.",
+                chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval), standalone="what is the reimbursement limit ?")
-        self.assertEqual(len(retrieval.calls), 1)  # forced search happened
+        self.assertEqual(len(retrieval.calls), 1)  # the nudge led to a search
         self.assertEqual(result.intent, "document_qa")
         self.assertNotIn("retirement plan", result.answer)
 
     def test_submit_answer_without_evidence_is_rejected(self):
+        # A "standing workflow" acknowledgment dressed as an answer: no
+        # block carries evidence, so the gate rejects it and the turn ends
+        # honestly (search, then the declared not-found outcome).
         generic_response = (
             "Understood — that's how I'll handle every question you send. "
             "I'm ready when you are."
         )
         gateway = FakeGateway([
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": generic_response,
-            })]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                generic_response,
+            ))]),
             _result(tool_calls=[_tool_call("search_documents", {
                 "query": "what about tools?",
             })]),
             _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
+                "status": "not_found", "blocks": [],
             })]),
         ])
         retrieval = StubRetrieval()
@@ -994,7 +1129,10 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
             _result(text="The reimbursement limit is a policy figure defined by the company."),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "From the documents: the reimbursement limit is 5000 per claim [1]."})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "From the documents: the reimbursement limit is 5000 per claim.",
+                chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         result = _run(_agent(gateway, retrieval), standalone="what is the reimbursement limit ?")
@@ -1003,17 +1141,6 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         self.assertNotIn("retirement savings plan", result.answer)
         self.assertIn("reimbursement limit is 5000", result.answer)
         self.assertEqual(len(result.citations), 1)
-
-    def test_plain_text_not_found_still_terminates(self):
-        gateway = FakeGateway([
-            _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
-            _result(text=NOT_FOUND_ANSWER),  # nudge fires (sources exist)
-            _result(text=NOT_FOUND_ANSWER),  # repeated → accepted
-        ])
-        retrieval = StubRetrieval(results=[[_chunk(1)]])
-        result = _run(_agent(gateway, retrieval), standalone="what is the reimbursement limit ?")
-        self.assertEqual(result.answer, NOT_FOUND_ANSWER)
-        self.assertEqual(result.citations, [])
 
     def test_list_documents_returns_concise_pages(self):
         docs = [
@@ -1025,13 +1152,11 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("list_documents", {})]),
             _result(tool_calls=[_tool_call("list_documents", {"offset": 25})]),
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": "The workspace has 30 documents [1].",
-                "source_nos": [1],
-            })]),
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": "Done listing.",
-            })]),
+            # The model's inventory answer cites no ids — the executed
+            # list_documents evidence is attributed on its behalf.
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The workspace has 30 documents.",
+            ))]),
         ])
         retrieval = StubRetrieval(documents=docs)
         result = _run(_agent(gateway, retrieval), standalone="what documents do you have?")
@@ -1049,12 +1174,15 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("list_documents", {})]),
             _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
+                "status": "not_found", "blocks": [],
             })]),
         ])
         retrieval = StubRetrieval(documents=[])
         result = _run(_agent(gateway, retrieval), standalone="what documents do you have?")
+        # Presentation contract: a pure-inventory turn never ends in the
+        # not-found reply — the zero-document list renders in code.
         self.assertEqual(result.citations, [])
+        self.assertIn("no documents", result.answer.lower())
 
     def test_not_found_without_any_evidence_tool_is_rejected(self):
         # Regression: "What do you know about me?" came back as the canned
@@ -1063,32 +1191,19 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         # now force an evidence tool (search) before it is accepted.
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
+                "status": "not_found", "blocks": [],
             })]),
             # forced evidence pass: search returns nothing relevant, then the
-            # not-found wording becomes acceptable
+            # declared not-found outcome becomes acceptable
             _result(tool_calls=[_tool_call("search_documents", {"query": "q"})]),
             _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
+                "status": "not_found", "blocks": [],
             })]),
         ])
         retrieval = StubRetrieval(results=[[]])  # search finds nothing
         result = _run(_agent(gateway, retrieval))
         self.assertEqual(result.answer, NOT_FOUND_ANSWER)
         # exactly one search was forced before acceptance
-        self.assertEqual(len(retrieval.calls), 1)
-
-    def test_plain_text_not_found_without_search_is_rejected(self):
-        gateway = FakeGateway([
-            _result(text=NOT_FOUND_ANSWER),           # no tool call at all
-            _result(tool_calls=[_tool_call("search_documents", {"query": "q"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": NOT_FOUND_ANSWER,
-            })]),
-        ])
-        retrieval = StubRetrieval(results=[[]])
-        result = _run(_agent(gateway, retrieval))
-        self.assertEqual(result.answer, NOT_FOUND_ANSWER)
         self.assertEqual(len(retrieval.calls), 1)
 
     def test_gateway_error_mid_loop_degrades_to_sources(self):
@@ -1124,7 +1239,9 @@ class TestAgenticConversationalRouting(unittest.TestCase):
     def test_followup_hint_reaches_the_model(self):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "Done [1]"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "Done", chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = StubRetrieval(results=[[_chunk(1)]])
         agent = _agent(gateway, retrieval)

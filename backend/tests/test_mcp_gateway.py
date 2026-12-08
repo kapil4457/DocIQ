@@ -26,6 +26,7 @@ try:
         _chunk,
         _result,
         _run,
+        _submit_args,
         _tool_call,
     )
 except ImportError:  # top-level discovery (no tests package on sys.path)
@@ -35,6 +36,7 @@ except ImportError:  # top-level discovery (no tests package on sys.path)
         _chunk,
         _result,
         _run,
+        _submit_args,
         _tool_call,
     )
 
@@ -536,12 +538,12 @@ class TestBuildBridge(unittest.TestCase):
 
 
 class TestToolSchemaFiltering(unittest.TestCase):
-    """MIGRATION-RETIRE (structured-output migration): regex/prose-based MCP
-    tool selection.
+    """MCP tool surface: deterministic authorization caps the catalogue, a
+    lexical/embedding rank narrows which authorized schemas are offered, and
+    the model then selects natively by stable tool name.
 
-    These freeze the source-name/keyword matching that typed planning
-    replaces. Keep green during migration, then delete/replace — not a
-    permanent routing contract.
+    These pin the offering behavior (strong-match filtering, the semantic
+    fallback and the offered-tool cap). Keep them in sync with the bridge.
     """
 
     def _bridge(self):
@@ -767,7 +769,9 @@ class TestAgentMcpIntegration(unittest.TestCase):
         bridge.openai_tools = capture_tool_query
         gateway = _FakeRecordingGateway([
             _result(tool_calls=[_tool_call("mcp_github_list_prs", {})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "PR #12 is open [1]"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "PR #12 is open", evidence_call_ids=["tc_1"],
+            ))]),
         ])
         retrieval = _RecordingRetrieval()
         config = AIConfig()
@@ -802,13 +806,13 @@ class TestAgentMcpIntegration(unittest.TestCase):
 
     def test_ungrounded_submit_is_rejected_before_mcp_evidence(self):
         gateway = _FakeRecordingGateway([
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": "Understood — I'm ready when you are.",
-            })]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "Understood — I'm ready when you are.",
+            ))]),
             _result(tool_calls=[_tool_call("mcp_github_list_prs", {})]),
-            _result(tool_calls=[_tool_call("submit_answer", {
-                "answer": "PR #12 is open.",
-            })]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "PR #12 is open.", evidence_call_ids=["tc_1"],
+            ))]),
         ])
         config = AIConfig()
         result = AgenticRagService(
@@ -858,7 +862,7 @@ class TestAgentMcpIntegration(unittest.TestCase):
 
         gateway = _FakeRecordingGateway([
             _result(tool_calls=[_tool_call("mcp_github_x", {})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "fell back"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args("fell back"))]),
         ])
         retrieval = _RecordingRetrieval()
         config = AIConfig()
@@ -901,7 +905,9 @@ class TestAgentMcpIntegration(unittest.TestCase):
     def test_no_bridge_runs_as_before(self):
         gateway = _FakeRecordingGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q"})]),
-            _result(tool_calls=[_tool_call("submit_answer", {"answer": "from docs [1]"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "from docs", chunk_ids=["c1"],
+            ))]),
         ])
         retrieval = _RecordingRetrieval()
         config = AIConfig()

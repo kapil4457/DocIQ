@@ -97,6 +97,18 @@ def _tc(name: str, args, call_id: str | None = None) -> dict:
     }
 
 
+def _answer(text, chunk_ids=None, evidence_call_ids=None) -> dict:
+    """One typed submit_answer payload: status plus an evidence-bound block."""
+    return {
+        "status": "answered",
+        "blocks": [{
+            "markdown": text,
+            "document_chunk_ids": list(chunk_ids or []),
+            "evidence_call_ids": list(evidence_call_ids or []),
+        }],
+    }
+
+
 def _result(tool_calls=None, text: str = "", finish_reason: str | None = None):
     return GenerationResult(
         text=text,
@@ -272,7 +284,7 @@ class TestStrictArgumentBoundary(unittest.TestCase):
             _tc("ask_user", {"question": "Which one?"}),               # missing reason
             _tc("ask_user", {"question": "q", "reason": "bogus"}),      # bad enum
             _tc("reply_conversationally", {"message": ""}),             # empty message
-            _tc("submit_answer", {"answer": "x", "source_nos": ["a"]}),  # non-int items
+            _tc("submit_answer", {"status": "bogus", "blocks": []}),  # bad enum
             _tc("get_runtime_context", {"anything": 1}),                # extra key
             _tc("search_documents", {"query": long_query}),             # oversized args
             _tc("mcp_store_read_record", {"data": huge_remote}),       # oversized remote args
@@ -394,7 +406,7 @@ class TestExecutionQuotas(unittest.TestCase):
         retrieval = StubRetrieval(results=[[_chunk(1)]] * 100)
         gateway = FakeGateway([
             _result(tool_calls=hundred_calls),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done [1]"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer("Done", chunk_ids=["c1"]))]),
         ])
 
         result = _run(_agent(gateway, retrieval, config=config))
@@ -425,7 +437,7 @@ class TestExecutionQuotas(unittest.TestCase):
                 _tc("search_documents", {"query": "c"}),
                 _tc("search_documents", {"query": "d"}),
             ]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done [1]"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer("Done", chunk_ids=["c1"]))]),
         ])
 
         result = _run(_agent(gateway, retrieval, config=config))
@@ -454,7 +466,9 @@ class TestExecutionQuotas(unittest.TestCase):
                 _tc("mcp_store_read_record", {"x": 1}, call_id="m2"),
                 _tc("mcp_store_read_record", {"x": 2}, call_id="m3"),
             ]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "Done", evidence_call_ids=["m1", "m2"],
+            ))]),
         ])
 
         result = _run(
@@ -484,7 +498,7 @@ class TestExecutionQuotas(unittest.TestCase):
                 _tc("search_documents", {"query": "other"}, call_id="s3"),
                 _tc("search_documents", {"query": "third"}, call_id="s4"),
             ]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done [1]"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer("Done", chunk_ids=["c1"]))]),
         ])
 
         result = _run(_agent(gateway, retrieval, config=config))
@@ -519,9 +533,9 @@ class TestBoundedConcurrency(unittest.TestCase):
                 _tc("search_documents", {"query": "first"}, call_id="s1"),
                 _tc("search_documents", {"query": "second"}, call_id="s2"),
             ]),
-            _result(tool_calls=[_tc("submit_answer", {
-                "answer": "A [1] and B [2]",
-            })]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "A and B", chunk_ids=["c1", "c2"],
+            ))]),
         ])
 
         result = _run(_agent(gateway, retrieval))
@@ -545,7 +559,9 @@ class TestBoundedConcurrency(unittest.TestCase):
                 _tc("mcp_store_read_record", {"x": 1}, call_id="m1"),
                 _tc("mcp_store_read_record", {"x": 2}, call_id="m2"),
             ]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "Done", evidence_call_ids=["m1", "m2"],
+            ))]),
         ])
 
         _run(_agent(gateway, StubRetrieval()), query="read the store record", bridge=bridge)
@@ -570,7 +586,9 @@ class TestBoundedConcurrency(unittest.TestCase):
                 _tc("mcp_a_read", {}, call_id="m1"),
                 _tc("mcp_b_read", {}, call_id="m2"),
             ]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "Done", evidence_call_ids=["m1", "m2"],
+            ))]),
         ])
 
         result = _run(
@@ -590,7 +608,7 @@ class TestBoundedConcurrency(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tc("search_documents", {"query": "q1"})]),
             _result(tool_calls=[
-                _tc("submit_answer", {"answer": "Final [1]"}),
+                _tc("submit_answer", _answer("Final", chunk_ids=["c1"])),
                 _tc("search_documents", {"query": "never executed"}),
             ]),
         ])
@@ -612,7 +630,7 @@ class TestReadMemoization(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tc("search_documents", {"query": "same"})]),
             _result(tool_calls=[_tc("search_documents", {"query": "same"})]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done [1]"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer("Done", chunk_ids=["c1"]))]),
         ])
 
         result = _run(_agent(gateway, retrieval))
@@ -647,7 +665,7 @@ class TestReadMemoization(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tc("search_documents", {"query": "same"})]),
             _result(tool_calls=[_tc("search_documents", {"query": "same"})]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "Done [1]"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer("Done", chunk_ids=["c1"]))]),
         ])
 
         result = _run(_agent(gateway, flaky))
@@ -666,8 +684,7 @@ class TestReadMemoization(unittest.TestCase):
             _result(tool_calls=[_tc("search_documents", {"query": "same"})]),
             _result(tool_calls=[_tc("search_documents", {"query": "same"})]),
             _result(tool_calls=[_tc("submit_answer", {
-                "answer": "I won't be able to help with this one, as it isn't "
-                          "covered by the knowledge base in this workspace.",
+                "status": "not_found", "blocks": [],
             })]),
         ])
 
@@ -733,10 +750,9 @@ class TestSideEffectIdempotency(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tc("mcp_store_write_record", same_args, call_id="w1")]),
             _result(tool_calls=[_tc("mcp_store_write_record", same_args, call_id="w2")]),
-            _result(tool_calls=[_tc("submit_answer", {
-                "answer": "Wrote the record.",
-                "evidence_call_ids": ["w1"],
-            })]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "Wrote the record.", evidence_call_ids=["w1"],
+            ))]),
         ])
 
         conversation_id = f"conv-{uuid.uuid4()}"
@@ -769,7 +785,9 @@ class TestSideEffectIdempotency(unittest.TestCase):
         first = _run(
             _agent(FakeGateway([
                 _result(tool_calls=[_tc("mcp_store_write_record", same_args, call_id="w1")]),
-                _result(tool_calls=[_tc("submit_answer", {"answer": "first"})]),
+                _result(tool_calls=[_tc("submit_answer", _answer(
+                    "first", evidence_call_ids=["w1"],
+                ))]),
             ]), StubRetrieval()),
             query=self._WRITE_QUERY,
             bridge=bridge,
@@ -778,7 +796,9 @@ class TestSideEffectIdempotency(unittest.TestCase):
         second = _run(
             _agent(FakeGateway([
                 _result(tool_calls=[_tc("mcp_store_write_record", same_args, call_id="w1")]),
-                _result(tool_calls=[_tc("submit_answer", {"answer": "second"})]),
+                _result(tool_calls=[_tc("submit_answer", _answer(
+                    "second", evidence_call_ids=["w1"],
+                ))]),
             ]), StubRetrieval()),
             query=self._WRITE_QUERY,
             bridge=bridge,
@@ -798,7 +818,9 @@ class TestSideEffectIdempotency(unittest.TestCase):
             _result(tool_calls=[_tc("mcp_store_write_record", {
                 "payload": "x", "idempotency_key": "key-t",
             }, call_id="w1")]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "uncertain"})]),
+            _result(tool_calls=[_tc("reply_conversationally", {
+                "message": "uncertain",
+            })]),
         ])
 
         result = _run(
@@ -823,7 +845,9 @@ class TestSideEffectIdempotency(unittest.TestCase):
         bridge = _bridge(_mcp_entry(client=client), policy="read_only")
         gateway = FakeGateway([
             _result(tool_calls=[_tc("mcp_store_read_record", {"id": 7})]),
-            _result(tool_calls=[_tc("submit_answer", {"answer": "read it"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "read it", evidence_call_ids=["call_mcp_store_read_record"],
+            ))]),
         ])
 
         result = _run(
@@ -851,10 +875,10 @@ class TestTypedEvidenceStatus(unittest.TestCase):
             _result(tool_calls=[_tc("query_data", {
                 "sql": "SELECT payload FROM scoped_documents LIMIT 1",
             }, call_id="q1")]),
-            _result(tool_calls=[_tc("submit_answer", {
-                "answer": "The record mentions an error code path.",
-                "evidence_call_ids": ["q1"],
-            })]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "The record mentions an error code path.",
+                evidence_call_ids=["q1"],
+            ))]),
         ])
 
         with patch(
@@ -869,6 +893,30 @@ class TestTypedEvidenceStatus(unittest.TestCase):
 
         self.assertIn("error code path", result.answer)
         self.assertEqual(result.status, "complete")
+
+    def test_uncited_answer_after_search_is_rejected_and_must_cite_chunks(self):
+        # GROUNDING: a block with no valid chunk/evidence reference is never
+        # rendered. After a document search there is no auto-attribution
+        # escape hatch — the model must cite the retrieved chunk ids.
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        gateway = FakeGateway([
+            _result(tool_calls=[_tc("search_documents", {"query": "q"})]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "The notice period is 90 days.",
+            ))]),
+            _result(tool_calls=[_tc("submit_answer", _answer(
+                "The notice period is 30 days.", chunk_ids=["c1"],
+            ))]),
+        ])
+
+        result = _run(_agent(gateway, retrieval))
+
+        self.assertNotIn("90 days", result.answer)
+        self.assertIn("30 days", result.answer)
+        self.assertEqual(result.citations[0]["chunk_ids"], ["c1"])
+        nudge = gateway.complete_calls[2]["messages"][-1]
+        self.assertEqual(nudge["role"], "tool")
+        self.assertIn("valid evidence", nudge["content"])
 
     def test_search_failure_records_failed_evidence(self):
         class FailingRetrieval(StubRetrieval):
@@ -944,9 +992,17 @@ class TestSchemaValidation(unittest.TestCase):
         with self.assertRaises(ToolContractError):
             self._validate("ask_user", {"question": "q", "reason": "whatever"})
 
-    def test_submit_answer_non_int_source_nos_rejected(self):
+    def test_submit_answer_typed_contract_rejects_legacy_and_empty_payloads(self):
         with self.assertRaises(ToolContractError):
-            self._validate("submit_answer", {"answer": "a", "source_nos": ["x"]})
+            self._validate("submit_answer", {"answer": "a"})
+        with self.assertRaises(ToolContractError):
+            self._validate("submit_answer", {
+                "status": "answered",
+                "blocks": [{"markdown": "", "document_chunk_ids": []}],
+            })
+        ok = self._validate("submit_answer", _answer("grounded text", chunk_ids=["c1"]))
+        self.assertEqual(ok["status"], "answered")
+        self.assertEqual(ok["blocks"][0]["document_chunk_ids"], ["c1"])
 
     def test_compare_versions_scope_bounded(self):
         with self.assertRaises(ToolContractError):

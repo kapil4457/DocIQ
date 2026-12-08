@@ -133,7 +133,10 @@ class PolicyGateway(BaseGateway):
                  model: str | None, tools: list[dict[str, Any]] | None = None,
                  tool_choice: Any = None, task: str = "generation",
                  on_delta: Callable[[dict[str, Any]], None] | None = None,
-                 cancel_event=None) -> GenerationResult:
+                 cancel_event=None,
+                 response_schema: dict[str, Any] | None = None,
+                 schema_name: str | None = None,
+                 schema_strict: bool = False) -> GenerationResult:
         ctx = ai_context.get_ai_request_context()
         if cancel_event is None and ctx is not None:
             cancel_event = ctx.cancel_event
@@ -225,6 +228,10 @@ class PolicyGateway(BaseGateway):
                     call_kwargs["on_delta"] = on_delta
                 if cancel_event is not None:
                     call_kwargs["cancel_event"] = cancel_event
+                if response_schema is not None:
+                    call_kwargs["response_schema"] = response_schema
+                    call_kwargs["schema_name"] = schema_name
+                    call_kwargs["schema_strict"] = schema_strict
                 result = gateway.complete(**call_kwargs)
             except GatewayError as exc:
                 if on_delta is not None:

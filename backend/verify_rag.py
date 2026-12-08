@@ -2,7 +2,6 @@
 
 Prerequisites:
   - An active default AI gateway with URL and API key configured in Platform Admin
-  - JEV_AI_API_KEY set (Jev intent classification) — or INTENT_CLASSIFIER=llm
   - Database reachable, with at least one ingested document (chunks in
     document_chunks whose version status = 'available')
 
@@ -75,8 +74,6 @@ def main() -> None:
             "Configure an active default gateway with a URL and API key in "
             f"Platform Admin > AI Gateways: {exc}"
         ) from exc
-    if config.intent_classifier == "jev" and not config.typesafe_api_key:
-        log.warning("JEV_AI_API_KEY missing — Jev will fail over to the LLM classifier")
 
     org_id, doc_name, workspace_id = find_seed_context()
     user_id = find_user(org_id)

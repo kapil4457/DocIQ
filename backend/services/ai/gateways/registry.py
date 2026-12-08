@@ -50,7 +50,10 @@ class DatabaseDefaultGateway(BaseGateway):
                  tool_choice: Any = None,
                  task: str = "generation",
                  on_delta: Callable[[dict[str, Any]], None] | None = None,
-                 cancel_event=None) -> GenerationResult:
+                 cancel_event=None,
+                 response_schema: dict[str, Any] | None = None,
+                 schema_name: str | None = None,
+                 schema_strict: bool = False) -> GenerationResult:
         if not model:
             raise GatewayError("A model must be selected before calling the provider")
         call_kwargs = {
@@ -67,6 +70,10 @@ class DatabaseDefaultGateway(BaseGateway):
             call_kwargs["on_delta"] = on_delta
         if cancel_event is not None:
             call_kwargs["cancel_event"] = cancel_event
+        if response_schema is not None:
+            call_kwargs["response_schema"] = response_schema
+            call_kwargs["schema_name"] = schema_name
+            call_kwargs["schema_strict"] = schema_strict
         return _resolve_default_gateway().complete(**call_kwargs)
 
     def embed_query(self, text: str, model: str | None, timeout: float,

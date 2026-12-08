@@ -30,6 +30,11 @@ class GenerationResult:
     # with finish_reason="length" was truncated mid-call and must never be
     # dispatched — the typed tool boundary rejects it.
     finish_reason: str | None = None
+    # Parsed payload when the caller requested a JSON-Schema response
+    # (`response_schema`). The model's JSON is parsed exactly once and
+    # validated by the caller's strict contract model; None for ordinary
+    # text completions.
+    structured: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -75,6 +80,9 @@ class BaseGateway(ABC):
         task: str = "generation",
         on_delta: Callable[[dict[str, Any]], None] | None = None,
         cancel_event=None,
+        response_schema: dict[str, Any] | None = None,
+        schema_name: str | None = None,
+        schema_strict: bool = False,
     ) -> GenerationResult:
         """Generate one assistant response.
 
@@ -85,6 +93,17 @@ class BaseGateway(ABC):
         "function", "function": {"name": ...}}) — used by the agentic loop to
         force the final submit_answer call when the iteration cap is reached.
         `task` lets policy gateways select the configured model chain.
+
+        `response_schema` requests a native structured output: the provider
+        must answer with a JSON object validating against the schema. The
+        adapter picks the best channel it supports (native response_format /
+        a forced schema-returning function call) and puts the parsed payload
+        on `GenerationResult.structured`. There is NO text-repair path: a
+        response that is not valid JSON, or was truncated by the output cap
+        (finish_reason="length"), is a GatewayError — callers fail open on
+        their own terms. `schema_name` labels the wire schema;
+        `schema_strict` requests provider-side strict decoding where
+        supported (server-side strict validation happens regardless).
         """
         raise NotImplementedError
 

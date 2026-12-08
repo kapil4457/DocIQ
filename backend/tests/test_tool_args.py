@@ -21,8 +21,8 @@ def _tc(arguments, name="submit_answer") -> dict:
 
 class TestParseToolArguments(unittest.TestCase):
     def test_valid_json(self):
-        args = parse_tool_arguments(_tc('{"answer": "42%", "source_nos": [1]}'))
-        self.assertEqual(args, {"answer": "42%", "source_nos": [1]})
+        args = parse_tool_arguments(_tc('{"query": "42%", "limit": 1}'))
+        self.assertEqual(args, {"query": "42%", "limit": 1})
 
     def test_empty_string_is_well_formed_empty(self):
         args = parse_tool_arguments(_tc(""))
@@ -59,17 +59,17 @@ class TestParseToolArguments(unittest.TestCase):
         # finish_reason=length mid-string: the common truncation shape.
         # The partial payload must never be closed into an executable dict.
         with self.assertRaises(ToolContractError) as raised:
-            parse_tool_arguments(_tc('{"answer": "The penalties under clause'))
+            parse_tool_arguments(_tc('{"query": "The penalties under clause'))
         self.assertIs(raised.exception.error.type, ErrorType.INVALID_JSON)
 
     def test_truncated_with_open_bracket_rejected_not_repaired(self):
         with self.assertRaises(ToolContractError) as raised:
-            parse_tool_arguments(_tc('{"answer": "x", "source_nos": [1, 2'))
+            parse_tool_arguments(_tc('{"query": "x", "ids": [1, 2'))
         self.assertIs(raised.exception.error.type, ErrorType.INVALID_JSON)
 
     def test_truncated_mid_value_rejected(self):
         with self.assertRaises(ToolContractError):
-            parse_tool_arguments(_tc('{"answer":'))
+            parse_tool_arguments(_tc('{"query":'))
 
     def test_error_names_the_tool(self):
         try:

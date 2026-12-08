@@ -16,7 +16,7 @@ missing stages:
   pipeline redacts PII inside chunks; a chunk that survived redaction can
   still surface raw PII into an answer — this is the last line of defense.
 
-The invariant from guards.py holds here too: deterministic screens never
+The same invariant holds here: deterministic screens never
 make routing judgments. An input screen may only REFUSE (canned response)
 or ALLOW — it can never steer a substantive question toward a
 conversational answer, and an output screen may only MASK/FLAG, never

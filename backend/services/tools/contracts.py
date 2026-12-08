@@ -463,13 +463,12 @@ class AskUserArgs(_StrictModel):
     question: str = Field(min_length=1, max_length=2000)
     reason: Literal["missing_target", "ambiguous_reference", "user_specific_information"]
     partial_answer: str = Field(default="", max_length=8000)
-    source_nos: list[int] | None = Field(default=None, max_length=100)
 
 
-class SubmitAnswerArgs(_StrictModel):
-    answer: str = Field(max_length=100_000)
-    source_nos: list[int] | None = Field(default=None, max_length=100)
-    evidence_call_ids: list[str] | None = Field(default=None, max_length=100)
+# The final-answer tool shares the single answer contract: an explicit
+# status plus evidence-bound blocks. Importing (not redefining) it keeps
+# the agent's submit and the pipeline's generation on one schema.
+from services.ai.contracts import AnswerDraft as SubmitAnswerArgs  # noqa: E402
 
 
 class ReplyConversationallyArgs(_StrictModel):

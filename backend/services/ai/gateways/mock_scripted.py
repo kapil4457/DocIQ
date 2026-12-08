@@ -73,7 +73,10 @@ class MockScriptedGateway(BaseGateway):
                  tools=None, tool_choice=None,
                  task="generation",
                  on_delta: Callable[[dict[str, Any]], None] | None = None,
-                 cancel_event=None):
+                 cancel_event=None,
+                 response_schema: dict[str, Any] | None = None,
+                 schema_name: str | None = None,
+                 schema_strict: bool = False):
         if cancel_event is not None and cancel_event.is_set():
             raise GatewayCancelled("Generation cancelled by the caller")
         entry = self._pop()
@@ -86,6 +89,28 @@ class MockScriptedGateway(BaseGateway):
             for i, tc in enumerate(entry.get("tool_calls") or [])
         ]
         text = entry.get("text") or ""
+        # Structured scripts stay honest to the real adapter contract: the
+        # scripted payload is parsed exactly once as JSON and surfaced via
+        # GenerationResult.structured — a scripted non-JSON response fails
+        # the same way a live one would.
+        structured = None
+        if response_schema is not None:
+            payload = entry.get("structured")
+            if payload is None:
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    raise GatewayError(
+                        "mock gateway: scripted structured response is not "
+                        "valid JSON — the real adapter would reject it too"
+                    ) from None
+            if not isinstance(payload, dict):
+                raise GatewayError(
+                    "mock gateway: scripted structured response is not an object"
+                )
+            structured = payload
+            if not text:
+                text = json.dumps(payload)
         if on_delta is not None:
             if cancel_event is not None and cancel_event.is_set():
                 raise GatewayCancelled("Generation cancelled by the caller")
@@ -109,6 +134,7 @@ class MockScriptedGateway(BaseGateway):
             total_tokens=0,
             provider=self.provider_name,
             tool_calls=tool_calls or None,
+            structured=structured,
             raw={"finish_reason": "stop", "latency_ms": 0},
         )
 

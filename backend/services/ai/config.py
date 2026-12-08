@@ -85,12 +85,12 @@ class AIConfig:
     # providers included). 0 disables the turn-level bound.
     turn_deadline_seconds: float = _env_float("RAG_TURN_DEADLINE_SECONDS", 150.0)
 
-    # --- Pipeline router (RAG_MODE=pipeline only) ---
-    # "unified" → ONE structured LLM call per turn producing the standalone
-    #             question AND the intent/compound decision (default).
-    # "legacy"  → the original two-step flow when MCP tools are unavailable;
-    #             source-aware MCP requests use the unified router.
-    rag_router: str = os.getenv("RAG_ROUTER", "unified")
+    # --- Pipeline router ---
+    # The unified router produces the typed TurnDecision (standalone
+    # question, intent, source, subquestions) through the gateway's
+    # native structured-output channel; the turn is dispatched on the
+    # typed intent. Routing failure fails open to document_qa.
+    intent_timeout: float = _env_float("RAG_INTENT_TIMEOUT", 8.0)
 
     # --- Query embedding (fixed in code; dimension is a schema invariant) ---
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
@@ -152,24 +152,10 @@ class AIConfig:
     prompt_overhead_tokens: int = _env_int("RAG_PROMPT_OVERHEAD_TOKENS", 400)
     history_recent_turns: int = _env_int("RAG_HISTORY_RECENT_TURNS", 6)
 
-    # --- Intent classification ---
-    # "jev" → TypeSafe Jev System-One classifier; "llm" → generation gateway;
-    # anything else → skip classification (default intent document_qa).
-    intent_classifier: str = os.getenv("INTENT_CLASSIFIER", "jev")
-    intent_confidence_floor: float = _env_float("RAG_INTENT_CONFIDENCE_FLOOR", 0.6)
-    intent_timeout: float = _env_float("RAG_INTENT_TIMEOUT", 8.0)
-    # Official docs name the key JEV_AI_API_KEY; TYPESAFE_* kept as fallback.
-    typesafe_api_key: str = os.getenv("JEV_AI_API_KEY", "") or os.getenv(
-        "TYPESAFE_API_KEY", ""
-    )
-    typesafe_base_url: str = os.getenv("JEV_BASE_URL", "") or os.getenv(
-        "TYPESAFE_BASE_URL", "https://jev-ai.pro/api"
-    )
-    typesafe_model: str = os.getenv("TYPESAFE_MODEL", "jev-latest")
-
-    # --- Multi-intent decomposition (compound queries) ---
-    # When Jev flags a query as compound, an LLM splits it into up to N
-    # self-contained sub-queries, each executed through its own flow.
+    # --- Multi-intent routing ---
+    # The typed routing decision carries up to N self-contained
+    # subquestions for compound requests, each executed through its own
+    # retrieval flow and merged by one synthesis call.
     max_sub_queries: int = _env_int("RAG_MAX_SUB_QUERIES", 3)
 
     # --- Input guardrails ---

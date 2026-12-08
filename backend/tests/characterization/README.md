@@ -10,7 +10,7 @@ pytest as a *dev* dependency so the suite runs from `backend/`.
 
 | File | What it is |
 |---|---|
-| `test_routing_and_citation_regexes.py` | Real unit tests of the deterministic routing/citation regexes in production modules (`guards`, `classifiers/base`, `agent`, `answer`, `mcp_gateway`) — frozen behavior, including labeled frozen defects. |
+| `test_routing_and_citation_regexes.py` | Real unit tests for the deterministic routing/presentation surfaces that remain (`mcp_gateway` lexical ranking, markdown whitespace cleanup, bounded ingestion metadata) — frozen behavior. |
 | `test_validation_regex_bounds.py` | Real bounds/false-positive tests for the deterministic validation/PII/security regexes and the Pydantic validators. |
 | `test_known_defect_regressions.py` | Real regression tests against production code (`_validate_scope`, `McpServerClient._post`, `semantic_cache.lookup`, `global_exception_handler`, ...) asserting the DESIRED behavior for confirmed defects; `xfail(strict=True)` while the defect exists. The chat-scope membership, MCP redirect, per-user cache keying and safe-error fixes have landed and their markers are gone. |
 | `telemetry.py`, `scenarios.py`, `test_telemetry_harness.py`, `test_baseline_scenarios.py` | Reference/characterization tooling: a turn telemetry recorder and scripted replays of the representative call shapes. Their tests mostly verify the instrumentation itself — except `provider_failure`, which drives the real `complete_with_resilience` retry engine. They exist so later migration work can prove call-count improvements against a reproducible baseline. |
@@ -20,13 +20,11 @@ pytest as a *dev* dependency so the suite runs from `backend/`.
 The pre-existing files under `backend/tests/` are kept — they are real
 application tests and are not superseded by the fixtures here.
 
-Scenario tests that freeze heuristics slated for replacement are marked
-`MIGRATION-RETIRE (structured-output migration)` in place: in
-`test_mcp_gateway.py::TestToolSchemaFiltering`, and in `test_rag_guardrails.py`
-the substantive/greeting gate, capability gate, unified router, pipeline MCP
-routing and agentic conversational-routing classes. They must be deleted or
-rewritten when typed planning lands — never treated as permanent routing
-requirements.
+The heuristic scenario tests that used to freeze keyword gates were rewritten
+with the typed model I/O migration: routing is a strict `TurnDecision`, final
+answers are evidence-bound `AnswerDraft` blocks, and the capability/inventory
+presentation contracts render in code. They pin the typed behavior now, not
+the retired keyword matchers.
 
 ## Contents
 
@@ -36,7 +34,7 @@ requirements.
 | `scenarios.py` | The nine representative turn shapes (document-only, follow-up, compound, MCP, hybrid, version diff, cache hit, cancellation, provider failure) as reproducible scripted traces. |
 | `test_telemetry_harness.py` | Harness self-tests (counts, statuses, thread safety, baseline round-trip). |
 | `test_baseline_scenarios.py` | Reproducibility gate: every scenario runs twice and must be identical modulo latency; pins the current call shapes (compound N+3 completions, per-item diff embeddings, exact-hit probe embedding, 9/3 provider attempts). |
-| `test_routing_and_citation_regexes.py` | Frozen fixtures for the regex operations slated for structured-output migration — the shadow-comparison corpus for that migration. Frozen defects are labeled in place. |
+| `test_routing_and_citation_regexes.py` | Frozen fixtures for the deterministic surfaces that remain after the typed-I/O migration: lexical MCP ranking, markdown whitespace cleanup and bounded ingestion metadata. |
 | `test_validation_regex_bounds.py` | Bounds/false-positive fixtures for the kept deterministic patterns and validators. |
 | `test_known_defect_regressions.py` | Intentionally failing regression tests for confirmed, DB-free-provable defects; each reason cites the defect. |
 
