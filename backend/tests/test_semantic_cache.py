@@ -2,11 +2,12 @@
 
 Unit part (DB-free): normalization, threshold math, payload gating.
 Integration part (RUN_DB_TESTS=1): real pgvector store → exact hit,
-semantic hit, org/workspace isolation, watermark staleness, eviction.
+semantic hit, org/workspace isolation, USER isolation, watermark staleness,
+eviction.
 
-Scope note: these pin ORG/WORKSPACE isolation only. The cache key's missing
-user/history/tool context (F5) is a known defect; the desired key behavior is
-asserted by the xfail in tests/characterization/test_known_defect_regressions.py.
+Scope note: these pin ORG/WORKSPACE isolation plus the per-user keying.
+The remaining context omissions (conversation history, tool configuration
+fingerprints, sharing classes) belong to a future cache-key redesign.
 """
 
 from __future__ import annotations
@@ -50,8 +51,8 @@ class TestCacheGating(unittest.TestCase):
             cfg.return_value.semantic_cache_bypass = True
             # No DB session needed: the flag check short-circuits first.
             hit, _ = sc.lookup(None, organization_id=_uuid.uuid4(),
-                               workspace_id=_uuid.uuid4(), query="q",
-                               query_embedding=[0.1] * 8)
+                               workspace_id=_uuid.uuid4(), user_id=_uuid.uuid4(),
+                               query="q", query_embedding=[0.1] * 8)
             self.assertIsNone(hit)
 
     def test_lookup_skipped_when_disabled(self):
@@ -60,8 +61,8 @@ class TestCacheGating(unittest.TestCase):
             cfg.return_value.semantic_cache_enabled = False
             cfg.return_value.semantic_cache_bypass = False
             hit, _ = sc.lookup(None, organization_id=_uuid.uuid4(),
-                               workspace_id=_uuid.uuid4(), query="q",
-                               query_embedding=[0.1] * 8)
+                               workspace_id=_uuid.uuid4(), user_id=_uuid.uuid4(),
+                               query="q", query_embedding=[0.1] * 8)
             self.assertIsNone(hit)
 
 
@@ -218,6 +219,102 @@ class TestResponseCacheEligibility(unittest.TestCase):
                 started=0.0, retrieval_metadata={})
 
 
+class TestAgenticCacheEligibility(unittest.TestCase):
+    """Only document-only agentic turns are cacheable — MCP, scoped
+    SQL/profile and runtime-context tools make the turn non-cacheable."""
+
+    def setUp(self):
+        from services.ai.rag.orchestrator import _is_document_only_turn
+
+        self.is_document_only = _is_document_only_turn
+
+    def _step(self, category, metadata):
+        return {"category": category, "content": "x", "metadata": metadata}
+
+    def test_pure_document_tools_are_cacheable(self):
+        steps = [
+            self._step("tool_call", {"tool": "search_documents"}),
+            self._step("tool_result", {"tool": "search_documents"}),
+            self._step("tool_call", {"tool": "list_documents"}),
+            self._step("tool_result", {"tool": "compare_document_versions"}),
+        ]
+        self.assertTrue(self.is_document_only(steps))
+
+    def test_mcp_tool_result_disables_caching(self):
+        steps = [
+            self._step("tool_call", {"tool": "search_documents"}),
+            self._step("tool_result", {"tool": "mcp", "mcp_server": "deepwiki"}),
+        ]
+        self.assertFalse(self.is_document_only(steps))
+
+    def test_mcp_tool_call_shape_disables_caching(self):
+        """The MCP TOOL_CALL row carries server identity instead of a tool
+        name — both emitted shapes must be detected."""
+        steps = [
+            self._step(
+                "tool_call",
+                {"mcp_server": "deepwiki", "mcp_tool": "ask_wiki_question",
+                 "tool_call_id": "tc1"},
+            ),
+        ]
+        self.assertFalse(self.is_document_only(steps))
+
+    def test_query_data_disables_caching(self):
+        steps = [self._step("tool_result", {"tool": "query_data"})]
+        self.assertFalse(self.is_document_only(steps))
+
+    def test_runtime_context_disables_caching(self):
+        steps = [self._step("tool_result", {"tool": "get_runtime_context"})]
+        self.assertFalse(self.is_document_only(steps))
+
+    def test_conversational_terminals_disable_caching(self):
+        for terminal in ("ask_user", "reply_conversationally"):
+            steps = [self._step("tool_result", {"tool": terminal})]
+            self.assertFalse(self.is_document_only(steps))
+
+    def test_empty_step_list_is_cacheable(self):
+        self.assertTrue(self.is_document_only([]))
+        self.assertTrue(self.is_document_only(None))
+
+    def test_unknown_tool_names_fail_closed(self):
+        steps = [self._step("tool_result", {"tool": "future_side_effect"})]
+        self.assertFalse(self.is_document_only(steps))
+
+    def test_document_only_flag_gates_the_store_call(self):
+        from services.ai.rag.orchestrator import RagOrchestrator
+
+        config = SimpleNamespace(
+            semantic_cache_enabled=True, semantic_cache_bypass=False,
+            embedding_timeout=1.0, embedding_dimensions=3,
+        )
+        orchestrator = RagOrchestrator(config, db_session_factory=None)
+        conversation = SimpleNamespace(
+            organization_id="org", workspace_id="workspace", user_id="user")
+        sources = [{"chunk_id": "chunk-1"}]
+        citations = {"sources": [{"chunk_ids": ["chunk-1"]}]}
+        assistant = SimpleNamespace(
+            status="complete", content="Grounded.", intent="document_qa",
+            metadata_json={}, citations=citations,
+            model="m", provider="p",
+        )
+        with patch("services.ai.rag.orchestrator.semantic_cache.store") as store:
+            orchestrator._cache_maybe_store(
+                None, conversation=conversation, user_id="user",
+                query="question", assistant=assistant, sources=sources,
+                query_embedding=[0.1], output_guardrail_passed=True,
+                document_only=False,  # MCP/hybrid turn
+            )
+            store.assert_not_called()
+            # ...and a document-only turn still stores.
+            orchestrator._cache_maybe_store(
+                None, conversation=conversation, user_id="user",
+                query="question", assistant=assistant, sources=sources,
+                query_embedding=[0.1], output_guardrail_passed=True,
+                document_only=True,
+            )
+        store.assert_called_once()
+
+
 # --- integration (real Postgres) -------------------------------------------------
 
 if os.getenv("RUN_DB_TESTS") == "1":
@@ -312,6 +409,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
             hit, sim = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                user_id=self.uid,
                 query="What is the notice period?", query_embedding=_vector([0.2]))
             self.assertIsNotNone(hit)
             self.assertEqual(hit.response_payload["content"], "answer for What is the notice period?")
@@ -328,6 +426,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
             hit, sim = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                user_id=self.uid,
                 query="what is the notice period?", query_embedding=similar)
             self.assertIsNotNone(hit)
             self.assertGreater(sim, 0.9)
@@ -338,6 +437,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
             distant = _vector([0.0, 1.0])
             hit, _ = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                user_id=self.uid,
                 query="How many vacation days?", query_embedding=distant)
             self.assertIsNone(hit)
 
@@ -352,6 +452,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
                 self.db,
                 organization_id=self.org.id,
                 workspace_id=self.ws.id,
+                user_id=self.uid,
                 query="What is the notice period?",
                 query_embedding=_vector([1.0, 0.0]),
                 document_scope="scope-b",
@@ -364,8 +465,31 @@ if os.getenv("RUN_DB_TESTS") == "1":
             other_org, other_ws, _ = _tenant(self.db)
             hit, _ = sc.lookup(
                 self.db, organization_id=other_org.id, workspace_id=other_ws.id,
+                user_id=self.uid,
                 query="What is the notice period?", query_embedding=_vector([0.1]))
             self.assertIsNone(hit)
+
+        def test_other_user_in_same_workspace_cannot_read_cache(self):
+            """Cache rows replay only to the
+            user whose turn produced them — a second member of the SAME
+            workspace with the SAME question never sees the first member's
+            answer (user-specific/hybrid content cannot cross users)."""
+            self._seed_document(self.ws)
+            self._store("What is the notice period?", _vector([0.1]))
+
+            other_user = _uuid.uuid4()
+            hit, _ = sc.lookup(
+                self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                user_id=other_user,
+                query="What is the notice period?", query_embedding=_vector([0.1]))
+            self.assertIsNone(hit)
+
+            # ...while the author still hits their own row.
+            hit, _ = sc.lookup(
+                self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                user_id=self.uid,
+                query="What is the notice period?", query_embedding=_vector([0.1]))
+            self.assertIsNotNone(hit)
 
         def test_watermark_stales_cache_on_new_version(self):
             self._seed_document(self.ws)
@@ -373,6 +497,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
 
             hit, _ = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                user_id=self.uid,
                 query="What is the notice period?", query_embedding=_vector([0.2]))
             self.assertIsNotNone(hit)
 
@@ -380,6 +505,7 @@ if os.getenv("RUN_DB_TESTS") == "1":
             self._seed_document(self.ws)
             hit2, _ = sc.lookup(
                 self.db, organization_id=self.org.id, workspace_id=self.ws.id,
+                user_id=self.uid,
                 query="What is the notice period?", query_embedding=_vector([0.2]))
             self.assertIsNone(hit2)
 

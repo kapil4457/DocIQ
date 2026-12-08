@@ -66,6 +66,12 @@ class AiCreditUsage(Base, AuditMixin):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    # Identity snapshots at call time: users are HARD-deleted, and
+    # inner-joining live user rows made deleted members' historical spend
+    # vanish from billing aggregates. The ledger is the billing history, so
+    # it carries its own identity evidence.
+    user_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    user_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     # 'YYYY-MM' period (UTC) at the time of the call — the ledger is the
     # billing history; a period never changes once written.
     period: Mapped[str] = mapped_column(String(7), nullable=False)

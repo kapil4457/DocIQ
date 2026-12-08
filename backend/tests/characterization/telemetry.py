@@ -14,7 +14,7 @@ Design notes:
 
   * ``TurnTelemetry`` is a thread-safe recorder (the RAG stack runs daemon
     threads per stream), with a ``stage()`` context manager that mirrors the
-    audited stage taxonomy (router, agent.iteration.N, embed.cache_probe,
+    recorded stage taxonomy (router, agent.iteration.N, embed.cache_probe,
     mcp.discovery, answer.synthesis, ...).
   * ``RecordingGateway`` wraps ANY BaseGateway-compatible object (the real
     PolicyGateway in live mode, a ``ScriptedGateway`` in DB-free baselines)
@@ -48,7 +48,7 @@ NON_DETERMINISTIC_FIELDS = frozenset({"latency_ms", "wall_time_ms", "generated_a
 @dataclass(frozen=True)
 class ProviderAttempt:
     """One provider round-trip (completion or embedding), recorded as it
-    happens — the unit the audit counts provider-attempt amplification in."""
+    happens — the unit provider-attempt amplification is counted in."""
 
     stage: str
     kind: str  # "completion" | "embedding"

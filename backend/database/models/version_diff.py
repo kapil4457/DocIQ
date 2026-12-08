@@ -1,7 +1,7 @@
 """Cache of on-demand document-version diffs.
 
 Rows are written ONLY when the agent invokes the comparison tool — never
-during ingestion (review spec §4). The unique index makes repeated and
+during ingestion. The unique index makes repeated and
 concurrent identical comparisons collapse to one stored result.
 """
 

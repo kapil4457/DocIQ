@@ -137,6 +137,32 @@ def _document_scope_key(document_ids: list[uuid.UUID] | None) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+# Tools whose evidence is purely document-grounded. The semantic cache stores
+# standalone document-only answers only; any other tool — MCP, scoped
+# SQL/profile queries (query_data), runtime-context lookups, conversational
+# terminals — makes the turn non-cacheable (MCP/SQL/hybrid answers must never
+# be replayed from the cache).
+_DOCUMENT_ONLY_TOOLS = frozenset(
+    {"search_documents", "list_documents", "compare_document_versions"}
+)
+
+
+def _is_document_only_turn(steps) -> bool:
+    """True when every tool step in an agentic turn is document-grounded.
+
+    MCP steps are detected by both shapes the agent emits: the TOOL_CALL
+    row carries mcp_server/mcp_tool identity; the TOOL_RESULT row carries
+    tool="mcp"."""
+    for step in steps or []:
+        metadata = step.get("metadata") or {}
+        if metadata.get("mcp_server"):
+            return False
+        tool = metadata.get("tool")
+        if tool is not None and tool not in _DOCUMENT_ONLY_TOOLS:
+            return False
+    return True
+
+
 class RagOrchestrator:
     def __init__(self, config: AIConfig, db_session_factory) -> None:
         self.config = config
@@ -1038,10 +1064,13 @@ class RagOrchestrator:
         entry_count = None
         if db is not None:
             try:
+                # Per-user count: cache rows are user-scoped, so the
+                # embed-skip short-circuit must count THIS user's rows.
                 entry_count = db.execute(
                     _select(_func.count(_SC.id)).where(
                         _SC.organization_id == conversation.organization_id,
                         _SC.workspace_id == conversation.workspace_id,
+                        _SC.createdBy == conversation.user_id,
                     )
                 ).scalar()
             except Exception:  # noqa: BLE001 — probe must never break a turn
@@ -1062,6 +1091,7 @@ class RagOrchestrator:
                 db,
                 organization_id=conversation.organization_id,
                 workspace_id=conversation.workspace_id,
+                user_id=conversation.user_id,
                 query=query,
                 query_embedding=embedding,
                 document_scope=_document_scope_key(document_ids),
@@ -1144,11 +1174,19 @@ class RagOrchestrator:
         query_embedding: list[float] | None,
         output_guardrail_passed: bool,
         document_ids: list[uuid.UUID] | None = None,
+        document_only: bool = True,
     ) -> None:
         """Cache a grounded answer for future lookups. Best-effort; a failure
-        here must never surface to the user."""
+        here must never surface to the user.
+
+        `document_only=False` (the turn used MCP tools, scoped SQL/profile
+        queries or runtime-context lookups) disables the write entirely —
+        the cache holds standalone document-only answers only, and never
+        hybrid/external or otherwise user-specific tool output."""
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
+            return
+        if not document_only:
             return
         if (assistant.status != "complete"
                 or assistant.intent == INTENT_CHIT_CHAT
@@ -1385,6 +1423,7 @@ class RagOrchestrator:
             query_embedding=cache_embedding,
             output_guardrail_passed=not output_screen.violations,
             document_ids=document_ids,
+            document_only=_is_document_only_turn(result.steps),
         )
         return assistant
 

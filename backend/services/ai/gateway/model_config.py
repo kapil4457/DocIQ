@@ -65,6 +65,25 @@ def _gateway_dict(r: AiGatewayRegistry) -> dict:
     }
 
 
+def _demote_other_defaults(db: Session, keep_name: str, actor_id: uuid.UUID) -> None:
+    """Demote every default gateway other than `keep_name` with an IMMEDIATE
+    UPDATE. This must hit the database before a promoted/created default
+    row is flushed — SQLAlchemy does not guarantee UPDATE-before-INSERT
+    ordering within one mapper flush, and the partial unique index
+    (uq_ai_gateway_registry_single_default) rejects the transaction if the
+    old default is still TRUE at that moment."""
+    from sqlalchemy import update as sql_update
+
+    db.execute(
+        sql_update(AiGatewayRegistry)
+        .where(
+            AiGatewayRegistry.is_default == True,  # noqa: E712
+            AiGatewayRegistry.name != keep_name,
+        )
+        .values(is_default=False, modifiedBy=actor_id)
+    )
+
+
 def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name: str,
                    base_url: str | None = None, api_key_plain: str | None = None,
                    is_default: bool = False, active: bool | None = None) -> AiGatewayRegistry:
@@ -78,6 +97,13 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
     if row is None:
         if active is False and is_default:
             raise BadRequestError("An inactive gateway cannot be the default")
+        # Single-default invariant: creating a default gateway demotes every
+        # other default in the SAME transaction — the previous create path
+        # left multiple defaults behind and runtime resolution ("the"
+        # default) then depended on row order. A partial unique index
+        # (db_engine) backstops this at the database level.
+        if is_default:
+            _demote_other_defaults(db, name, actor_id)
         row = AiGatewayRegistry(name=name, display_name=display_name, base_url=base_url,
                                 is_default=is_default,
                                 active=active if active is not None else True,
@@ -89,12 +115,10 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
         if base_url is not None:
             row.base_url = base_url
         if is_default:
-            # only one default gateway
-            for other in db.execute(select(AiGatewayRegistry).where(
-                    AiGatewayRegistry.is_default == True)).scalars():  # noqa: E712
-                if other.id != row.id:
-                    other.is_default = False
-        row.is_default = is_default or row.is_default
+            # only one default gateway — demote FIRST (immediate SQL), then
+            # promote this row, so the unique index never sees two defaults.
+            _demote_other_defaults(db, name, actor_id)
+            row.is_default = True
         if active is not None:
             row.active = active
             if not active:

@@ -55,6 +55,11 @@ class FakeSession:
         return FakeResult([])
 
 
+def _squash(sql: str) -> str:
+    """Collapse all whitespace so predicate assertions are layout-proof."""
+    return " ".join(sql.split())
+
+
 class TestHybridFusion(unittest.TestCase):
     def _service(self, vector_rows, keyword_rows):
         script = [
@@ -155,13 +160,54 @@ class TestHybridFusion(unittest.TestCase):
         )
 
         query = session.statements[0]
-        # Workspace conversations see that workspace plus org-global rows.
+        # Workspace conversations see that workspace plus org-global rows —
+        # and a NULL workspace can never widen the predicate.
+        squashed = _squash(query)
         self.assertIn(
-            ':ws_id::uuid IS NULL OR c.workspace_id = :ws_id OR c.workspace_id IS NULL',
-            query,
+            "c.workspace_id IS NULL OR (CAST(:ws_id AS uuid) IS NOT NULL AND c.workspace_id = :ws_id)",
+            squashed,
         )
+        self.assertNotIn(":ws_id::uuid IS NULL OR", squashed)
         self.assertEqual(session.params[0]["org_id"], "o")
         self.assertEqual(session.params[0]["ws_id"], "ws-1")
+
+    def test_global_scope_searches_org_global_documents_only(self):
+        """A NULL workspace is an EXPLICIT org-global scope, not "disable
+        workspace filtering". The old `(:ws_id::uuid IS NULL OR …)` shortcut
+        let global conversations retrieve every workspace's documents; now
+        NULL restricts to org-global rows — the same policy sql_tool,
+        version-diff and the cache watermark already implemented."""
+        svc, session = self._service(vector_rows=[], keyword_rows=[])
+
+        svc.search(
+            query_embedding=[0.1, 0.2], organization_id="o", workspace_id=None,
+            top_k=5, max_per_doc=2, max_distance=1.0,
+            keyword_query="anything",
+        )
+
+        # Both the vector query and the keyword query implement the policy.
+        for query in (session.statements[0], session.statements[1]):
+            squashed = _squash(query)
+            self.assertIn(
+                "c.workspace_id IS NULL OR (CAST(:ws_id AS uuid) IS NOT NULL AND c.workspace_id = :ws_id)",
+                squashed,
+            )
+            # The old disable-filter shortcut must be gone from every shape.
+            self.assertNotIn(":ws_id::uuid IS NULL OR", squashed)
+
+    def test_latest_versions_cte_applies_global_policy_to_documents(self):
+        svc, session = self._service(vector_rows=[], keyword_rows=[])
+
+        svc.search(
+            query_embedding=[0.1, 0.2], organization_id="o", workspace_id=None,
+            top_k=5, max_per_doc=2, max_distance=1.0,
+        )
+
+        squashed = _squash(session.statements[0])
+        self.assertIn(
+            'd."workspaceId" IS NULL OR (CAST(:ws_id AS uuid) IS NOT NULL AND d."workspaceId" = :ws_id)',
+            squashed,
+        )
 
 
 if __name__ == "__main__":

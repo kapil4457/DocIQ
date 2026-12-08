@@ -60,7 +60,7 @@ def _bridge(entries=None, failures=None):
 class TestOpenaiToolName(unittest.TestCase):
     """Sanitization/length mechanics.
 
-    Short-name collisions (§5C) are a known defect tracked by an xfail in
+    Short-name collisions are a known defect tracked by an xfail in
     tests/characterization; the collision test here covers only long names.
     """
 
@@ -518,7 +518,8 @@ class TestBuildBridge(unittest.TestCase):
 
 
 class TestToolSchemaFiltering(unittest.TestCase):
-    """MIGRATION-RETIRE (AUDIT S1): regex/prose-based MCP tool selection.
+    """MIGRATION-RETIRE (structured-output migration): regex/prose-based MCP
+    tool selection.
 
     These freeze the source-name/keyword matching that typed planning
     replaces. Keep green during migration, then delete/replace — not a

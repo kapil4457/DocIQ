@@ -13,9 +13,13 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from database.models.chat import ChatConversation, ChatMessage, MessageCategory, MessageRole
-from database.models.document import Document
 from services.ai.config import get_ai_config
 from services.ai.rag.orchestrator import RagOrchestrator
+from services.conversation_scope import (
+    ConversationScope,
+    resolve_conversation_scope,
+    turn_scope_from_conversation,
+)
 from services.shared import log_event
 from core.exception_handler import NotFoundError, ForbiddenError, BadRequestError
 
@@ -24,26 +28,32 @@ logger = logging.getLogger("app.services.chat")
 _config = get_ai_config()
 
 
-def _validate_scope(db: Session, *, organization_id, workspace_id) -> None:
-    """Guardrail: workspace must exist, belong to the caller's organization,
-    and not be soft-deleted (conversations cannot be created inside a
-    deleted workspace)."""
-    if workspace_id is None:
-        return
-    from database.models.workspace import Workspace
+def _validate_scope(
+    db: Session,
+    *,
+    user,
+    workspace_id,
+    document_ids: list[uuid.UUID] | None = None,
+    organization_id=None,
+) -> ConversationScope:
+    """Resolve and authorize the conversation scope.
 
-    ws = db.query(Workspace).filter(
-        Workspace.id == workspace_id,
-        Workspace.is_deleted == False,  # noqa: E712
-    ).first()
-    if ws is None or str(ws.organizationId) != str(organization_id):
-        raise NotFoundError("Workspace not found in your organization")
+    One server-resolved contract for every tenancy decision: organization
+    membership, workspace existence/soft-delete, workspace membership
+    (creator or explicit member) and document visibility. Raises
+    NotFoundError/ForbiddenError on any violation and returns the immutable
+    scope the turn runs under."""
+    return resolve_conversation_scope(
+        db,
+        user=user,
+        workspace_id=workspace_id,
+        document_ids=document_ids,
+        organization_id=organization_id,
+    )
 
 
 def create_conversation_handler(db: Session, user, payload) -> ChatConversation:
-    _validate_scope(
-        db, organization_id=user.organizationId, workspace_id=payload.workspaceId
-    )
+    _validate_scope(db, user=user, workspace_id=payload.workspaceId)
     conversation = ChatConversation(
         organization_id=user.organizationId,
         workspace_id=payload.workspaceId,
@@ -116,7 +126,12 @@ def send_message_handler(
     on_token=None,
     cancel_event=None,
 ) -> dict:
-    """One RAG turn. Guardrails: query length, ownership, document scope.
+    """One RAG turn. Guardrails: query length, ownership, scope, documents.
+
+    The conversation scope is RE-RESOLVED on every turn: a removed workspace
+    member, an org-moved user or a soft-deleted workspace loses access on
+    their next message — cached answers cannot restore access because scope
+    revalidation precedes every cache probe.
 
     `on_event(label, detail)` receives realtime agentic-progress events for
     the SSE stream; None = non-streaming (default)."""
@@ -130,14 +145,13 @@ def send_message_handler(
             f"Query too long (max {_config.max_query_chars} characters)"
         )
 
-    # Optional document restriction must reference documents in this org.
-    if document_ids:
-        found = db.query(Document.id).filter(
-            Document.id.in_(document_ids),
-            Document.organizationId == user.organizationId,
-        ).count()
-        if found != len(set(document_ids)):
-            raise ForbiddenError("One or more documents are outside your organization")
+    # Per-turn scope revalidation (organization membership, workspace
+    # membership and soft-delete state) + document visibility against the
+    # exact same scope — the OLD check validated organization only and let a
+    # workspace conversation target any org document.
+    turn_scope_from_conversation(
+        db, conversation=conversation, user=user, document_ids=document_ids,
+    )
 
     orchestrator = RagOrchestrator(_config, db_session_factory=lambda: SessionLocal())
     assistant = orchestrator.answer_query(

@@ -1,10 +1,10 @@
 """Baseline scenarios: the reproducible characterization corpus.
 
-Every audited turn shape (document-only, follow-up, compound, MCP, hybrid,
+Every recorded turn shape (document-only, follow-up, compound, MCP, hybrid,
 version diff, cache hit, cancellation, provider failure) is replayed twice
 through the telemetry harness (scripted, DB-free) and the two traces must be
 identical modulo latency fields. The per-scenario call-shape assertions pin
-the CURRENT audited amplification — they are characterization, not
+the CURRENT recorded amplification — they are characterization, not
 endorsement; the optimization plan intends to change several of these shapes,
 and the targets are encoded as xfail tests in
 test_known_defect_regressions.py:
@@ -17,7 +17,7 @@ test_known_defect_regressions.py:
     (the optimization target is 0).
   - provider_failure:   the REAL resilience engine produces 9 provider
     attempts for a non-light completion (3 candidates x (1+2 retries)) and
-    3 for a light one (audited provider-attempt amplification).
+    3 for a light one (recorded provider-attempt amplification).
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ def test_scenario_is_reproducible(name):
     )
 
 
-def test_scenario_catalog_matches_audited_turn_list():
+def test_scenario_catalog_matches_recorded_turn_list():
     assert sorted(scenarios.SCENARIOS) == sorted(ALL_SCENARIO_NAMES)
 
 
@@ -90,7 +90,7 @@ def test_mcp_shape():
     trace = scenarios.mcp()
     totals = trace.totals
     assert totals["mcp_clients_opened"] == 1
-    assert totals["mcp_clients_closed"] == 1   # audited F4: real path leaks; scripted shape closes
+    assert totals["mcp_clients_closed"] == 1   # the real path leaks clients; the scripted shape closes
     assert totals["completions"] == 2
     assert totals["tool_calls"] == 1
 
@@ -104,7 +104,7 @@ def test_hybrid_shape():
 
 def test_version_diff_per_item_embedding_loop():
     totals = scenarios.version_diff().totals
-    # 8 unique texts → 8 sequential embedding provider calls (the audited
+    # 8 unique texts → 8 sequential embedding provider calls (the recorded
     # per-item loop; engine caps allow 400+400 = 800).
     assert totals["embedding_calls"] == 8
     assert totals["embedding_texts"] == 8

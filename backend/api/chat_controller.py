@@ -53,14 +53,12 @@ def create_conversation(
 ):
     try:
         conversation = chat_service.create_conversation_handler(db, user, payload)
-        return CreateConversationResponse(
-            conversation=_conversation_dto(conversation),
-            message="Conversation created successfully",
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:  # noqa: BLE001 - mapped by exception_handler if AppError
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception as exc:
+        _raise_mapped(exc)
+    return CreateConversationResponse(
+        conversation=_conversation_dto(conversation),
+        message="Conversation created successfully",
+    )
 
 
 @router.get("/conversations", response_model=ListConversationsResponse)
@@ -280,14 +278,37 @@ def _message_dto(message: ChatMessage) -> dict:
 
 
 def _raise_mapped(exc: Exception):
-    """Map service-layer AppError subclasses to HTTP errors."""
+    """Map service-layer errors to HTTP — aligned with the SSE contract.
+
+    The non-stream endpoints return the SAME safe payload family as
+    `_stream_error_payload`. AppError subclasses keep their actionable
+    detail; provider/gateway failures become a generic 503; unexpected
+    exceptions become a generic 500 — never `str(exc)`, which carries
+    provider bodies, keys and request internals."""
     from core.exception_handler import NotFoundError, ForbiddenError, AppError
 
+    if isinstance(exc, HTTPException):
+        raise exc
     if isinstance(exc, NotFoundError):
         raise HTTPException(status_code=404, detail=exc.detail)
     if isinstance(exc, ForbiddenError):
         raise HTTPException(status_code=403, detail=exc.detail)
     if isinstance(exc, AppError):
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        if exc.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        logger.exception("Unhandled chat error")
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail="We couldn't complete your request. Please try again.",
+        )
+    if isinstance(exc, GatewayError):
+        logger.exception("Chat generation failed")
+        raise HTTPException(
+            status_code=503,
+            detail="We couldn't generate a response right now. Please try again shortly.",
+        )
     logger.exception("Unhandled chat error")
-    raise HTTPException(status_code=500, detail=str(exc))
+    raise HTTPException(
+        status_code=500,
+        detail="We couldn't complete your request. Please try again.",
+    )

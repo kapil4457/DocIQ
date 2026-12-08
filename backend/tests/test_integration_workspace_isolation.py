@@ -5,8 +5,9 @@ Postgres query plan: seeds organizations/workspaces/documents, then proves
 that a global conversation cannot resolve (or list versions of) a
 workspace-scoped document, while the owning workspace can.
 
-Chat conversation scope membership (F1) is a separate known defect covered
-by the DB-free xfail in tests/characterization.
+Chat conversation scope membership is covered by the DB-free tests in
+tests/test_conversation_scope.py and the real-Postgres revocation matrix in
+tests/test_workspace_scope_matrix.py.
 
 Runs only when RUN_DB_TESTS=1 (CI sets it against a pgvector Postgres
 service; local unit runs stay DB-free)."""

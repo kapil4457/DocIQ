@@ -28,6 +28,26 @@ logger = logging.getLogger("app.services.mcp_client")
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
+# Redirect policy:
+#   * NEVER downgrade protocol — an HTTPS endpoint may not redirect to HTTP
+#     (an explicitly opted-in HTTP config may only stay on HTTP or upgrade).
+#   * Credentials (configured auth headers + the MCP session id) are NEVER
+#     forwarded across an origin change: once any hop leaves the configured
+#     endpoint's (scheme, host, port), they are stripped for the REST of the
+#     chain — a redirect chain cannot bounce them back either.
+#   * Every hop is re-validated by the SSRF guard (public hosts only).
+#
+# DESIGN (peer-pinned egress — implementation deferred to the transport
+# hardening work): `_assert_public_host` resolves the hostname and checks
+# the addresses, but the socket layer re-resolves at connect time, so a
+# DNS-rebinding attacker can still pass the check and connect elsewhere.
+# The fix is to pin the validated addresses for the lifetime of the client
+# (resolve once at connect, open sockets to the validated IP with the
+# original Host header / TLS SNI) plus per-connection absolute deadlines and
+# active-response cancellation on the turn's cancel event. The redirect loop
+# below re-validates each hop so the pinned-egress design extends naturally
+# per redirect target.
+
 
 class McpError(Exception):
     """Raised for transport/protocol failures against one MCP server."""
@@ -35,6 +55,16 @@ class McpError(Exception):
 
 class McpToolError(McpError):
     """The tool executed and the SERVER reported a failure (isError)."""
+
+
+def _origin_of(url: str) -> tuple[str, str, int]:
+    """(scheme, hostname, effective port) of a URL — None elements when
+    unparseable. Port defaults per scheme (443/80)."""
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
+    port = parts.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+    return scheme, host, port
 
 
 def _assert_public_host(url: str) -> None:
@@ -124,17 +154,28 @@ class McpServerClient:
 
         Redirects are followed MANUALLY with SSRF re-validation per hop —
         requests' auto-follow would happily redirect a public URL to an
-        internal address after the initial check has passed."""
-        headers = {
+        internal address after the initial check has passed. Redirect
+        policy (see module docstring): no protocol downgrades, credentials
+        are never forwarded across an origin change, and the origin change is
+        sticky (once a chain leaves the configured origin, credentials stay
+        stripped even if a later hop returns to it)."""
+        base_headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
-            **self.headers,
         }
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
+        configured_scheme = _origin_of(self.url)[0]
 
         url = self.url
+        credentials_forwarded = True  # still on the configured origin
         for _ in range(4):  # bounded redirect chain
+            headers = dict(base_headers)
+            if credentials_forwarded:
+                # Configured credentials (e.g. Authorization) + the session
+                # id travel ONLY while every hop so far stayed on the
+                # configured origin.
+                headers.update(self.headers)
+                if self.session_id:
+                    headers["Mcp-Session-Id"] = self.session_id
             try:
                 resp = self._http.post(
                     url,
@@ -153,12 +194,31 @@ class McpServerClient:
                 if not location:
                     raise McpError("MCP server redirect without a Location header")
                 from urllib.parse import urljoin
-                url = urljoin(url, location)
-                if not url.lower().startswith(("http://", "https://")):
-                    raise McpError(f"MCP redirect to non-HTTP scheme: {url[:60]!r}")
+                next_url = urljoin(url, location)
+                if not next_url.lower().startswith(("http://", "https://")):
+                    raise McpError(f"MCP redirect to non-HTTP scheme: {next_url[:60]!r}")
+                # No protocol downgrades: HTTPS may never redirect to HTTP.
+                # Plain HTTP remains reachable only when the CONFIGURED
+                # endpoint was explicitly opted-in HTTP.
+                next_scheme = _origin_of(next_url)[0]
+                if next_scheme != "https" and configured_scheme != "http":
+                    raise McpError(
+                        "MCP server redirect refused: refuses to downgrade from HTTPS "
+                        f"(target {next_url[:60]!r})"
+                    )
                 # Re-validate the redirect target — a public host must never
                 # bounce the request to an internal address.
-                _assert_public_host(url)
+                _assert_public_host(next_url)
+                if _origin_of(next_url) != _origin_of(self.url):
+                    if credentials_forwarded:
+                        logger.warning(
+                            "MCP redirect to a different origin — credentials stripped "
+                            "(configured=%s target=%s)",
+                            self.url[:60], next_url[:60],
+                        )
+                    # Sticky: credentials never come back within this chain.
+                    credentials_forwarded = False
+                url = next_url
                 continue
             if resp.status_code in (200, 202):
                 if not self.session_id:

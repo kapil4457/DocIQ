@@ -3,6 +3,21 @@
 from pydantic import BaseModel, Field
 
 
+class CreateGatewayRequest(BaseModel):
+    """CREATE-specific contract: a new gateway must be fully identified.
+
+    The shared upsert DTO leaves every field optional, so a create could
+    land without a name/display name and surface as a 500. Runtime expects
+    exactly one well-formed default gateway; creation is now explicit while
+    updates stay partial."""
+    name: str = Field(min_length=1, max_length=32, pattern="^[a-zA-Z0-9_-]+$")
+    displayName: str = Field(min_length=1, max_length=64)
+    baseUrl: str | None = Field(None, max_length=255)
+    apiKey: str | None = None     # stored Fernet-encrypted; omit to keep existing
+    isDefault: bool = False
+    active: bool | None = None
+
+
 class UpsertGatewayRequest(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=32, pattern="^[a-zA-Z0-9_-]+$")
     displayName: str | None = Field(None, min_length=1, max_length=64)

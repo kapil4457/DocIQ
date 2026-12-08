@@ -1,7 +1,10 @@
 from fastapi.responses import JSONResponse
 from fastapi import Request, status
 from fastapi.exceptions import RequestValidationError
-import json
+import logging
+import uuid
+
+logger = logging.getLogger("app.errors")
 
 
 class AppError(Exception):
@@ -43,6 +46,12 @@ class ObjectStorageError(AppError):
     default_detail = "Failed to initialize file upload"
 
 
+# Detail shown for ANY 5xx: never the exception string. Provider bodies,
+# tokens, MCP headers and API keys routinely live there, and the handler
+# cannot tell which — so none of them egress.
+_INTERNAL_ERROR_DETAIL = "We couldn't complete your request. Please try again."
+
+
 async def global_exception_handler(request: Request, exc: Exception):
     if isinstance(exc, RequestValidationError):
         return JSONResponse(
@@ -54,21 +63,36 @@ async def global_exception_handler(request: Request, exc: Exception):
         )
 
     status_code = getattr(exc, "status_code", 500)
-    detail = getattr(exc, "detail", str(exc) or "An unexpected error occurred.")
+    # AppError details are our own safe, actionable messages (404/403/409/…).
+    # Everything else — provider bodies, DB errors, third-party exceptions —
+    # is replaced by a generic detail and logged server-side with the stack.
+    safe_detail = (
+        getattr(exc, "detail", None)
+        if isinstance(exc, AppError) and status_code < 500
+        else _INTERNAL_ERROR_DETAIL
+    )
+    request_id = uuid.uuid4().hex
 
-    try:
-        body = await request.json()
-    except json.JSONDecodeError:
-        raw_body = await request.body()
-        body = raw_body.decode("utf-8", errors="replace") if raw_body else None
-    except Exception:
-        body = None
+    # Server-side evidence: the full stack (logs stay internal) correlated
+    # with the request id returned to the client. Handled business errors
+    # (4xx AppError) are a warning; anything else carries the stack.
+    if isinstance(exc, AppError) and status_code < 500:
+        logger.warning(
+            "Request error on %s %s (request_id=%s): %s",
+            request.method, request.url.path, request_id, exc.detail,
+        )
+    else:
+        logger.error(
+            "Unhandled error on %s %s (request_id=%s)",
+            request.method, request.url.path, request_id,
+            exc_info=exc,
+        )
 
     return JSONResponse(
         status_code=status_code,
         content={
             "error": type(exc).__name__,
-            "detail": detail,
-            "request_body": body,
+            "detail": safe_detail,
+            "request_id": request_id,
         }
     )

@@ -1,7 +1,7 @@
 """Per-user MCP (Model Context Protocol) configuration.
 
-Phase 1: storage + validation. Each user owns exactly one MCP config —
-the industry-standard Claude-style shape:
+Step 1 (this module): storage + validation. Each user owns exactly one MCP
+config — the industry-standard Claude-style shape:
 
     {
       "mcpServers": {
@@ -13,8 +13,8 @@ Only HTTP/SSE (remote) servers are accepted. stdio servers ({"command": ...})
 spawn user-specified executables on the backend host — arbitrary code
 execution in a multi-tenant service — and are rejected with a clear error.
 
-Phase 2 (separate step): a gateway that connects to enabled servers, lists
-their tools, and surfaces them to the agentic loop.
+Step 2 (separate module, services/mcp_gateway.py): a gateway that connects
+to enabled servers, lists their tools, and surfaces them to the agentic loop.
 """
 
 from __future__ import annotations

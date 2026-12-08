@@ -1,15 +1,15 @@
 """Frozen behavior fixtures for the deterministic routing/citation regexes.
 
-backend/AUDIT_AND_PLAN.md §3A lists 26 runtime regex operations (25 sites,
-the nested pair at guards.py:271 counting twice) whose routing/citation duty
-is slated to move to typed structured outputs (S1-S5). These fixtures freeze
-their CURRENT behavior exactly, so a future structured-output migration has
-a golden corpus to shadow-compare against and cannot silently change a
+The codebase carries 26 runtime regex operations (25 sites, the nested
+pair at guards.py:271 counting twice) whose routing/citation duty is
+slated to move to typed structured outputs. These fixtures freeze their
+CURRENT behavior exactly, so a future structured-output migration has a
+golden corpus to shadow-compare against and cannot silently change a
 route.
 
 Every value below was verified against the live code (not inferred). Fixtures
-marked ``FROZEN DEFECT`` document behavior the audit classifies as a defect;
-they are intentionally frozen as-is here — the desired behavior lives in
+marked ``FROZEN DEFECT`` document behavior classified as a defect; they are
+intentionally frozen as-is here — the desired behavior lives in
 test_known_defect_regressions.py as xfail targets that turn green when the
 fix lands.
 
@@ -48,7 +48,7 @@ def _tc(arguments) -> dict:
 
 
 class TestGuardsIntentFixtures(unittest.TestCase):
-    """guards.py — 16 operations (AUDIT §3A rows 1-15)."""
+    """guards.py — 16 operations — frozen operations."""
 
     # guards.py:22-30 — interrogative/content-request markers.
     def test_interrogative_re(self):
@@ -93,7 +93,7 @@ class TestGuardsIntentFixtures(unittest.TestCase):
     # guards.py:136-143 — domain/document vocabulary.
     def test_doc_vocab_re(self):
         self.assertTrue(bool(g._DOC_VOCAB_RE.search("what is the notice period")))
-        # FROZEN DEFECT (F17 evidence): corpus vocabulary misses "401k", so
+        # FROZEN DEFECT: corpus vocabulary misses "401k", so
         # the fuzzy meta guard can treat it as capability-shaped.
         self.assertFalse(bool(g._DOC_VOCAB_RE.search("what is the 401k match")))
 
@@ -117,7 +117,7 @@ class TestGuardsIntentFixtures(unittest.TestCase):
         self.assertTrue(g.is_short_nonquestion("Yo gnnng!"))
         self.assertFalse(g.is_short_nonquestion("what is the notice period?"))
         self.assertFalse(g.is_short_nonquestion("explain the clause four two"))  # >5 tokens
-        # FROZEN DEFECT (F17): two-token noun searches and pending
+        # FROZEN DEFECT: two-token noun searches and pending
         # clarification answers are diverted to chit-chat.
         self.assertTrue(g.is_short_nonquestion("notice period"))
         self.assertTrue(g.is_short_nonquestion("401k"))
@@ -154,7 +154,7 @@ class TestGuardsIntentFixtures(unittest.TestCase):
 
 
 class TestClassifierGreetingFixtures(unittest.TestCase):
-    """classifiers/base.py — 2 operations (AUDIT §3A rows 16-17)."""
+    """classifiers/base.py — 2 operations — frozen operations."""
 
     # classifiers/base.py:52-58 — pure greeting matcher.
     def test_greeting_matches(self):
@@ -185,7 +185,7 @@ class TestClassifierGreetingFixtures(unittest.TestCase):
 
 
 class TestMcpLexicalSelectionFixture(unittest.TestCase):
-    """mcp_gateway.py:80 — lexical query/tool token matching (AUDIT §3A row 18)."""
+    """mcp_gateway.py:80 — lexical query/tool token matching — frozen operation."""
 
     def test_query_tokens_with_aliases_and_stopwords(self):
         # "pr" expands to its alias set; stopwords are dropped.
@@ -199,9 +199,9 @@ class TestMcpLexicalSelectionFixture(unittest.TestCase):
 
 
 class TestAgentRegexFixtures(unittest.TestCase):
-    """agent.py — 3 operations (AUDIT §3A rows 19-21) plus the rendered-string
-    evidence-state sniffing the audit lists under "non-regex brittle parsing"
-    (§3, agent.py:174-199)."""
+    """agent.py — 3 operations — frozen operations plus the rendered-string
+    evidence-state sniffing under "non-regex brittle parsing"
+    (agent.py:174-199)."""
 
     # agent.py:81 — model [n] citation parsing (via _strip_and_validate).
     def test_agent_citation_parse(self):
@@ -232,7 +232,7 @@ class TestAgentRegexFixtures(unittest.TestCase):
     # agent.py:201-328 — partial JSON decoding/repair, frozen as-is. The
     # desired rejection behavior is an xfail in the defect regression suite.
     def test_truncated_json_repair_current_behavior(self):
-        # FROZEN DEFECT (F7): truncated (finish_reason=length) arguments are
+        # FROZEN DEFECT: truncated (finish_reason=length) arguments are
         # closed into executable dicts and reported well_formed=True.
         self.assertEqual(
             _parse_tool_args(_tc('{"query": "notice perio')),
@@ -270,14 +270,14 @@ class TestAgentRegexFixtures(unittest.TestCase):
 
 
 class TestAnswerRegexFixtures(unittest.TestCase):
-    """answer.py — 4 operations (AUDIT §3A rows 22-25)."""
+    """answer.py — 4 operations — frozen operations."""
 
     # answer.py:229 — pipeline [n] citation parsing.
     def test_extract_citations(self):
         text, cited, complete = ans._extract_citations("A [1] and [2, 3], also [99].", 4)
         self.assertEqual(cited, {1, 2, 3})   # [99] beyond source_count silently dropped
         self.assertTrue(complete)
-        # FROZEN DEFECT (grounding gate, AUDIT §5B): no markers → ALL sources
+        # FROZEN DEFECT (grounding gate): no markers → ALL sources
         # auto-attributed with citations_complete=False.
         text, cited, complete = ans._extract_citations("no markers here", 4)
         self.assertEqual(cited, {1, 2, 3, 4})

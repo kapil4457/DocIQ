@@ -1,11 +1,11 @@
-"""Scripted baseline scenarios reproducing the audited turn shapes
-(backend/AUDIT_AND_PLAN.md §2 flow map / §4 call-count findings).
+"""Scripted baseline scenarios reproducing the recorded turn shapes
+(the end-to-end flow map and call-count findings).
 
-Each function reproduces ONE audited turn shape DB-free, using the telemetry
+Each function reproduces ONE recorded turn shape DB-free, using the telemetry
 harness with scripted gateways, so the provider-attempt / token / resource
-amplification documented in the audit is captured as a REPRODUCIBLE trace:
+amplification documented for each shape is captured as a REPRODUCIBLE trace:
 
-  scenario          | audited shape reproduced
+  scenario          | shape reproduced
   ------------------+-----------------------------------------------------------
   document_only     | router completion + cache-probe embed + answer generation
   follow_up         | router + answer generation (history context)
@@ -17,7 +17,7 @@ amplification documented in the audit is captured as a REPRODUCIBLE trace:
   cancellation      | mid-turn GatewayCancelled, recorded and propagated
   provider_failure  | the REAL complete_with_resilience retry/fallback chain
 
-Stage names follow the audited end-to-end flow map (§2). Call-count
+Stage names follow the recorded end-to-end flow map. Call-count
 assertions live in ``test_baseline_scenarios.py``; see
 ``tests/characterization/README.md`` for attaching the same recorder to the
 live PolicyGateway / McpServerClient under ``RUN_DB_TESTS=1``.
@@ -93,7 +93,7 @@ def document_only() -> TurnTrace:
 
 def follow_up() -> TurnTrace:
     """Follow-up question with history context: same 2 completions; the
-    audit's optional older-history summary call is NOT part of this shape."""
+    optional older-history summary call is NOT part of this shape."""
     tel = TurnTelemetry("follow_up")
     gw = RecordingGateway(
         ScriptedGateway([_result("route: follow-up", prompt=360, completion=60),
@@ -110,7 +110,7 @@ def follow_up() -> TurnTrace:
 
 
 def compound() -> TurnTrace:
-    """Compound pipeline turn (audit §4): 1 router + 1 decomposer + N=3
+    """Compound pipeline turn: 1 router + 1 decomposer + N=3
     sequential subquery (embed → draft) pairs + 1 synthesis = N+3 = 6
     logical completions and 4 embedding calls (probe + one per subquery)."""
     tel = TurnTelemetry("compound")
@@ -197,7 +197,7 @@ def hybrid() -> TurnTrace:
 
 
 def version_diff() -> TurnTrace:
-    """Version comparison turn: audit §4 — the agent passes a LIST to the
+    """Version comparison turn: the agent passes a LIST to the
     embedding path but each item is embedded by its own provider call (up to
     800 sequential calls at the engine's 400+400 cap). Scripted with 8 unique
     texts to keep the baseline cheap: 8 embedding calls, 1 completion."""
@@ -218,8 +218,8 @@ def version_diff() -> TurnTrace:
 
 def cache_hit() -> TurnTrace:
     """Exact semantic-cache hit: zero completions, but the probe embedding is
-    still paid BEFORE the exact lookup (audit §5D — 'Exact cache match still
-    pays embedding first', orchestrator.py:1051-1068)."""
+    still paid BEFORE the exact lookup ('exact cache match still pays
+    embedding first', orchestrator.py:1051-1068)."""
     tel = TurnTelemetry("cache_hit")
     with tel.stage("embed.cache_probe"):
         EmbeddingRecorder(_embed_fn, tel)("what is the notice period")
@@ -250,8 +250,7 @@ def cancellation() -> TurnTrace:
 def provider_failure(task: str = "generation") -> TurnTrace:
     """Drives the REAL ``complete_with_resilience`` (services/ai/gateway/
     resilience.py) with a 3-candidate chain where every attempt fails with a
-    retryable GatewayError, recording the audited provider-attempt
-    amplification (§4):
+    retryable GatewayError, recording the provider-attempt amplification:
 
       generation → 3 candidates x (1 + RAG_GATEWAY_MAX_RETRIES=2) = 9 attempts
       light       → retries_override=0 → 3 attempts (1 per candidate)
@@ -291,7 +290,7 @@ def provider_failure(task: str = "generation") -> TurnTrace:
                 on_fallback=None,
             )
         except GatewayError:
-            pass  # all candidates exhausted — the audited terminal state
+            pass  # all candidates exhausted — the terminal state
     return tel.snapshot()
 
 

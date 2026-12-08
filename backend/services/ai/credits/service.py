@@ -11,16 +11,32 @@ Policy:
 - No allocation row = unlimited (the default until an admin configures a
   member) — existing deployments keep working.
 - Enforcement reserves an estimate before each provider call. The allocation
-  row lock serializes concurrent reservations; successful ledger writes
-  replace the reservation with actual usage in the same transaction.
+  row lock serializes concurrent reservations AND settlements; successful
+  ledger writes replace the reservation with actual usage in the same
+  transaction.
 - Lowering an allocation below already-spent usage clamps remaining to 0
   (new spend refused) while the ledger preserves the overage for billing —
   the summary reports overage explicitly (used - budget < 0 displayed).
 
+DEFINED POLICY — provider responses that omit usage (implementation belongs
+to the gateway resilience work in services/ai/gateway/*):
+  A successful provider response with NO usage payload must NEVER settle as
+  zero tokens (today policy.py does, giving limited-budget users free
+  calls). The defined behavior: (a) the ledger row keeps the SELECTED
+  catalog model identity for pricing — never the string 'unknown', which
+  silently re-prices at fallback rates; and (b) when usage is missing, the
+  row is settled from a clearly-marked estimated-usage policy (estimate from
+  request/response sizes) with metadata {usage_estimated: true}, or — when
+  no estimate basis exists — the attempt is failed-closed for accounting
+  (ledger row written, answer still delivered, discrepancy flagged for
+  reconciliation). Zero-token settlement is prohibited in every branch.
+
 Billing model for orgs: at month end, an org is charged by
 (number of allocated/active members) × (their usage). The ledger supports
 both shapes: group by user for per-member usage, count allocations for
-seat costs. See monthly_org_summary().
+seat costs. See monthly_org_summary(). Aggregates read the LEDGER with
+outer joins + identity snapshots so hard-deleted members never disappear
+from historical totals.
 """
 
 from __future__ import annotations
@@ -223,12 +239,32 @@ def record_usage(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
     The caller retries failed writes with the same usage_id. Re-query after a
     commit error to handle an ambiguous connection failure without double
     billing.
+
+    Settlement integrity: the allocation row is locked FOR UPDATE for the
+    whole settlement, so a concurrent reserve_budget() — which holds the
+    same lock while it reads the reserved/used split — can no longer
+    observe a settled reservation twice (once as a hold, once as usage) and
+    double-subtract from the budget.
+
+    Identity snapshots (user_name/user_email) are captured at call time:
+    users are hard-deleted, and the ledger is the billing history.
     """
     try:
+        # Serialize settlement against reservations (same lock, same row).
+        # No allocation row = unlimited usage = nothing to serialize.
+        db.execute(
+            select(AiCreditAllocation).where(
+                AiCreditAllocation.organization_id == organization_id,
+                AiCreditAllocation.user_id == user_id,
+            ).with_for_update()
+        )
+        owner = db.get(User, user_id)
         db.add(AiCreditUsage(
             id=usage_id or uuid.uuid4(),
             organization_id=organization_id,
             user_id=user_id,
+            user_name=(owner.name if owner is not None else None),
+            user_email=(owner.email if owner is not None else None),
             period=current_period(),
             task=task,
             provider=provider,
@@ -302,7 +338,10 @@ def set_allocation(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUI
 
 def allocation_history(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
                        limit: int = 100) -> list[dict]:
-    """The audit trail for one member's allocation changes, newest first."""
+    """The audit trail for one member's allocation changes, newest first.
+
+    The actor is outer-joined: a deleted admin's changes stay visible
+    (displayed as 'deleted admin') — the trail is append-only history."""
     actor = aliased(User)
     rows = db.execute(
         select(
@@ -310,9 +349,9 @@ def allocation_history(db: Session, *, organization_id: uuid.UUID, user_id: uuid
             AiCreditAllocationHistory.previous_cents,
             AiCreditAllocationHistory.note,
             AiCreditAllocationHistory.created_at,
-            actor.name.label("actor_name"),
+            func.coalesce(actor.name, "deleted admin").label("actor_name"),
         )
-        .join(actor, actor.id == AiCreditAllocationHistory.changed_by)
+        .outerjoin(actor, actor.id == AiCreditAllocationHistory.changed_by)
         .where(AiCreditAllocationHistory.organization_id == organization_id,
                AiCreditAllocationHistory.user_id == user_id)
         .order_by(AiCreditAllocationHistory.created_at.desc())
@@ -342,23 +381,33 @@ def category_of(task: str) -> str:
 def usage_history(db: Session, *, organization_id: uuid.UUID, period: str | None = None,
                   limit: int = 500) -> list[dict]:
     """Per-user usage breakdown for the org's billing period (costs in cents,
-    split into the two spend categories)."""
+    split into the two spend categories).
+
+    Aggregates from the LEDGER with outer joins + identity snapshots — a
+    hard-deleted member's historical spend stays in the org's totals
+    (inner-joining live user rows made it vanish)."""
     period = period or current_period()
+    name_expr = func.coalesce(User.name, AiCreditUsage.user_name, "deleted user")
+    email_expr = func.coalesce(User.email, AiCreditUsage.user_email, "(deleted)")
     rows = db.execute(
         select(
             AiCreditUsage.user_id,
-            User.name.label("user_name"),
-            User.email.label("user_email"),
+            name_expr.label("user_name"),
+            email_expr.label("user_email"),
             func.sum(AiCreditUsage.prompt_tokens).label("prompt_tokens"),
             func.sum(AiCreditUsage.completion_tokens).label("completion_tokens"),
             func.sum(AiCreditUsage.cost_micros).label("cost_micros"),
             func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_micros), else_=0)).label("ingestion_micros"),
             func.count(AiCreditUsage.id).label("calls"),
         )
-        .join(User, User.id == AiCreditUsage.user_id)
+        .outerjoin(User, User.id == AiCreditUsage.user_id)
         .where(AiCreditUsage.organization_id == organization_id,
                AiCreditUsage.period == period)
-        .group_by(AiCreditUsage.user_id, User.name, User.email)
+        # Group by the underlying columns (not the coalesce): every column the
+        # select-list coalesce references is grouped, which Postgres accepts
+        # regardless of bind-parameter rendering.
+        .group_by(AiCreditUsage.user_id, User.name, User.email,
+                  AiCreditUsage.user_name, AiCreditUsage.user_email)
         .order_by(func.sum(AiCreditUsage.cost_micros).desc())
         .limit(limit)
     ).all()
@@ -418,18 +467,20 @@ def monthly_spend_timeseries(db: Session, *, organization_id: uuid.UUID,
     per month — the data behind the org spend chart (stacked by member) and the
     per-user trend lines."""
     cutoff = _period_months_ago(months)
+    name_expr = func.coalesce(User.name, AiCreditUsage.user_name, "deleted user")
     rows = db.execute(
         select(
             AiCreditUsage.period,
             AiCreditUsage.user_id,
-            User.name.label("user_name"),
+            name_expr.label("user_name"),
             func.sum(AiCreditUsage.cost_micros).label("cost_micros"),
             func.sum(case((AiCreditUsage.task == INGESTION_TASK, AiCreditUsage.cost_micros), else_=0)).label("ingestion_micros"),
         )
-        .join(User, User.id == AiCreditUsage.user_id)
+        .outerjoin(User, User.id == AiCreditUsage.user_id)
         .where(AiCreditUsage.organization_id == organization_id,
                AiCreditUsage.period >= cutoff)
-        .group_by(AiCreditUsage.period, AiCreditUsage.user_id, User.name)
+        .group_by(AiCreditUsage.period, AiCreditUsage.user_id,
+                  User.name, AiCreditUsage.user_name)
         .order_by(AiCreditUsage.period.asc())
     ).all()
     by_period: dict[str, dict] = {}

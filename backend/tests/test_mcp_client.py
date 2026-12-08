@@ -1,7 +1,7 @@
 """Tests for remote MCP transport failure and response lifecycle handling.
 
-Redirect policy (F3: credential forwarding / HTTPS downgrade) is a known
-defect; the desired same-origin-HTTPS behavior is asserted by the xfail in
+Redirect policy (credential forwarding / HTTPS downgrade / origin changes)
+is covered by tests/test_mcp_redirects.py and the fixed-behavior tests in
 tests/characterization/test_known_defect_regressions.py.
 """
 

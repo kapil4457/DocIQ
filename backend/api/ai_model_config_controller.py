@@ -19,6 +19,7 @@ from core.auth_dependencies import SuperAdmin
 from database.db_engine import get_db
 from database.models.user import User
 from dto.request.ai_model_config import (
+    CreateGatewayRequest,
     SetModelAllowedRequest,
     SetOrgTaskConfigRequest,
     UpsertGatewayRequest,
@@ -46,8 +47,11 @@ def list_gateways(admin: SuperAdmin, db: Annotated[Session, Depends(get_db)]):
 
 
 @router.put("")
-def upsert_gateway(request: UpsertGatewayRequest, admin: SuperAdmin,
+def upsert_gateway(request: CreateGatewayRequest, admin: SuperAdmin,
                    db: Annotated[Session, Depends(get_db)]):
+    # Create-specific DTO: name/displayName are required so a new gateway
+    # is fully identified; the single-default invariant is enforced
+    # transactionally in svc.upsert_gateway plus a partial unique index.
     row = svc.upsert_gateway(db, actor_id=admin.id, name=request.name,
                              display_name=request.displayName,
                              base_url=request.baseUrl,

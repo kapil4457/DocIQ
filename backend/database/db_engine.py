@@ -54,11 +54,19 @@ def _apply_column_migrations(conn) -> None:
          'CREATE INDEX IF NOT EXISTS ix_chunks_search_tsv ON document_chunks USING GIN (search_tsv)'),
         # AI credits: micro-dollar cost column (replaces the earlier cent-
         # grained cost_cents). The one-time migration below converts legacy
-        # cent rows (×10 000) and the old column is then dropped.
+        # cent rows (×10 000) and drops the old column ONLY after the
+        # conversion is verified — the drop deliberately does NOT live here:
+        # an earlier version dropped the column at boot time BEFORE the
+        # one-time conversion ran, which made the conversion vacuous and
+        # lost legacy costs.
         ("ai_credit_usage", "cost_micros",
          'ALTER TABLE ai_credit_usage ADD COLUMN IF NOT EXISTS cost_micros BIGINT NOT NULL DEFAULT 0'),
-        ("ai_credit_usage", None,
-         'ALTER TABLE ai_credit_usage DROP COLUMN IF EXISTS cost_cents'),
+        # Ledger identity snapshots: users are hard-deleted, so billing
+        # aggregates must not depend on live user rows.
+        ("ai_credit_usage", "user_name",
+         'ALTER TABLE ai_credit_usage ADD COLUMN IF NOT EXISTS user_name VARCHAR(255)'),
+        ("ai_credit_usage", "user_email",
+         'ALTER TABLE ai_credit_usage ADD COLUMN IF NOT EXISTS user_email VARCHAR(255)'),
         # Older deployments created `failed` as INTEGER even though callers
         # wrote booleans. Convert stored 0/1 values and preserve the default.
         ("ai_credit_usage", None,
@@ -96,6 +104,11 @@ ONE_TIME_MIGRATIONS: list[tuple[str, str]] = [
         # One-time conversion: legacy cent-grained ledger rows become
         # micro-dollar rows (×10 000). Runs once per database.
         # The legacy cost_cents column may not exist (fresh DBs) — guard.
+        # NOTE: the conversion used to be vacuous on every upgraded
+        # database — an earlier boot-time column migration dropped
+        # cost_cents BEFORE this entry ran. The drop now lives only in the
+        # verified companion entry below, so the legacy source is preserved
+        # until conversion succeeds.
         "DO $$ BEGIN "
         "IF EXISTS (SELECT 1 FROM information_schema.columns "
         "WHERE table_name='ai_credit_usage' AND column_name='cost_cents') THEN "
@@ -103,11 +116,46 @@ ONE_TIME_MIGRATIONS: list[tuple[str, str]] = [
         "WHERE cost_cents IS NOT NULL AND cost_cents > 0; END IF; END $$;",
     ),
     (
+        "ai_credit_usage_cents_to_micros_verified_drop",
+        # Companion to the entry above: convert any remaining eligible rows
+        # and drop the legacy column IN THE SAME STATEMENT. Atomic — if the
+        # UPDATE fails, the DROP never runs, the migration is not recorded
+        # as applied, and the next boot retries against the intact source.
+        "DO $$ BEGIN "
+        "IF EXISTS (SELECT 1 FROM information_schema.columns "
+        "WHERE table_name='ai_credit_usage' AND column_name='cost_cents') THEN "
+        "UPDATE ai_credit_usage SET cost_micros = cost_cents * 10000 "
+        "WHERE cost_cents IS NOT NULL AND cost_micros = 0; "
+        "ALTER TABLE ai_credit_usage DROP COLUMN cost_cents; END IF; END $$;",
+    ),
+    (
         "clear_pre_scope_aware_diff_cache",
         # Version-diff rows written before the scope-aware cache fix stored
         # scoped diffs under full-diff keys. The table is a pure cache; this
         # one-time cleanup removes the ambiguous legacy rows.
         "DELETE FROM document_version_diffs",
+    ),
+    (
+        "clear_user_ambiguous_semantic_cache",
+        # Every pre-existing row predates per-user cache keying and may
+        # carry MCP/hybrid/user-specific tool answers — the stored payload
+        # cannot prove otherwise, so the ambiguous rows are invalidated once.
+        # New rows are written per user and for document-only turns only
+        # (see services/ai/rag/semantic_cache.py).
+        "DELETE FROM semantic_cache",
+    ),
+    (
+        "ai_gateway_registry_single_default",
+        # Runtime model resolution expects EXACTLY ONE default gateway.
+        # Demote any extras (keeping the oldest), then a partial unique
+        # index makes multiple defaults impossible at the database level —
+        # the transactional demote in upsert_gateway is backstopped here.
+        "UPDATE ai_gateway_registry SET is_default = FALSE "
+        "WHERE is_default = TRUE AND id NOT IN ("
+        "  SELECT id FROM ai_gateway_registry WHERE is_default = TRUE "
+        "  ORDER BY \"createdAt\" ASC, id ASC LIMIT 1); "
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_gateway_registry_single_default "
+        "ON ai_gateway_registry (is_default) WHERE is_default = TRUE;",
     ),
 ]
 

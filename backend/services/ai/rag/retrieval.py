@@ -77,6 +77,15 @@ class RetrievalService:
     @staticmethod
     def _latest_versions_cte(document_ids: list[uuid.UUID] | None) -> str:
         document_filter = "AND d.id = ANY(:document_ids)" if document_ids is not None else ""
+        # Explicit NULL-workspace policy (one choice, implemented everywhere):
+        # a GLOBAL conversation (ws_id NULL) sees ORG-GLOBAL documents only;
+        # a workspace conversation sees that workspace PLUS org-global. The
+        # old `(:ws_id::uuid IS NULL OR ...)` shortcut disabled workspace
+        # filtering entirely for global conversations.
+        #
+        # NOTE: the NULL test must use CAST(:ws_id AS uuid) — SQLAlchemy's
+        # text() leaves a bind immediately followed by a `::` cast UNBOUND
+        # (raw SQL), which Postgres rejects with a syntax error.
         return f"""
             latest_versions AS (
                 SELECT DISTINCT ON (d.id)
@@ -89,7 +98,10 @@ class RetrievalService:
                 FROM documents d
                 JOIN document_versions dv ON dv."documentId" = d.id
                 WHERE d."organizationId" = :org_id
-                  AND (:ws_id::uuid IS NULL OR d."workspaceId" = :ws_id OR d."workspaceId" IS NULL)
+                  AND (
+                      d."workspaceId" IS NULL
+                      OR (CAST(:ws_id AS uuid) IS NOT NULL AND d."workspaceId" = :ws_id)
+                  )
                   AND dv.status = 'available'
                   {document_filter}
                 ORDER BY d.id, dv."createdAt" DESC, dv."versionId" DESC
@@ -231,7 +243,10 @@ class RetrievalService:
                     JOIN documents d ON d.id = c.document_id
                     JOIN latest_versions lv ON lv.version_id = c.version_id
                     WHERE c.organization_id = :org_id
-                      AND (:ws_id::uuid IS NULL OR c.workspace_id = :ws_id OR c.workspace_id IS NULL)
+                      AND (
+                          c.workspace_id IS NULL
+                          OR (CAST(:ws_id AS uuid) IS NOT NULL AND c.workspace_id = :ws_id)
+                      )
                       -- Filter BEFORE ranking: short chunks must not consume
                       -- per-document rank slots that relevant longer chunks
                       -- below them in the ordering would otherwise lose.
@@ -266,7 +281,10 @@ class RetrievalService:
                             JOIN documents d ON d.id = c.document_id
                             JOIN latest_versions lv ON lv.version_id = c.version_id
                             WHERE c.organization_id = :org_id
-                              AND (:ws_id::uuid IS NULL OR c.workspace_id = :ws_id OR c.workspace_id IS NULL)
+                              AND (
+                                  c.workspace_id IS NULL
+                                  OR (CAST(:ws_id AS uuid) IS NOT NULL AND c.workspace_id = :ws_id)
+                              )
                               AND c.search_tsv @@ websearch_to_tsquery('english', :kw)
                               AND length(c.content) >= :min_chars
                         )

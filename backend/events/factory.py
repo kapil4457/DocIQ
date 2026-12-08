@@ -1,4 +1,16 @@
-"""Factory for creating event publishers based on environment configuration."""
+"""Factory for creating event publishers based on environment configuration.
+
+DESIGN NOTE (document-ready publication): this factory's silent
+degradation to the noop publisher is what makes document-ready publication
+at-most-once — a misconfigured production transport quietly swallows
+ingestion triggers. The outbox design (see
+services/document_service.complete_upload_handler) changes the contract:
+the event is persisted transactionally with the upload completion and a
+relay delivers it with retries, and `create_event_publisher` will fail
+closed on EXPLICITLY invalid production configuration
+(EVENT_PUBLISHER_TYPE=http without its required env) instead of falling
+back to noop. The fallback stays for local/dev only.
+"""
 
 import json
 import logging

@@ -1,7 +1,7 @@
 """Unit tests for tool-call argument parsing.
 
 Well-formed payloads are the execution contract. The repair helper tested at
-the bottom is legacy: AUDIT F7 requires truncated/mid-value arguments to be
+the bottom is legacy: truncated/mid-value arguments are required to be
 rejected before any handler runs. Its mechanics are characterized here only
 for as long as the helper exists; the DESIRED rejection behavior is an xfail
 in ``tests/characterization/test_known_defect_regressions.py``.
@@ -51,10 +51,10 @@ class TestParseToolArgs(unittest.TestCase):
 class TestLegacyRepairHelper(unittest.TestCase):
     """Characterizes the repair helper that must leave the execution path.
 
-    AUDIT F7: closing truncated arguments turns an output-cap truncation into
+    Closing truncated arguments turns an output-cap truncation into
     an executable tool call. These are mechanics tests for as long as the
     helper exists — not an endorsement of accepting truncated calls. The
-    desired contract (rejection) is asserted by the F7 xfails in
+    desired contract (rejection) is asserted by the known-defect xfails in
     ``tests/characterization``. Delete this class together with the helper.
     """
 

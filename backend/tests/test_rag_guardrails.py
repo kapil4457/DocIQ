@@ -404,7 +404,7 @@ class TestAnswerService(unittest.TestCase):
 
     def test_uncited_answer_is_flagged_incomplete(self):
         result = self._generate("The notice period is 30 days.")
-        # §5B: attributing this answer to every source is a KNOWN DEFECT —
+        # Attributing this answer to every source is a KNOWN DEFECT —
         # the desired behavior (no fabricated citations) is an xfail in
         # tests/characterization/test_known_defect_regressions.py. Only the
         # degradation signal is a contract here; do not assert the
@@ -439,7 +439,7 @@ class TestAnswerService(unittest.TestCase):
 
 
 class TestSubstantiveRequestGuards(unittest.TestCase):
-    """MIGRATION-RETIRE (AUDIT S1): heuristic greeting/substantive gate.
+    """MIGRATION-RETIRE (structured-output migration): heuristic greeting/substantive gate.
 
     Typed planning replaces this short-circuit. Keep green during the
     migration, then delete/replace — do not preserve as a routing contract.
@@ -491,7 +491,7 @@ class TestAcknowledgmentGate(unittest.TestCase):
 
 
 class TestGreetingAcknowledgment(unittest.TestCase):
-    """MIGRATION-RETIRE (AUDIT S1/S4): greeting-prefix heuristic.
+    """MIGRATION-RETIRE (structured-output migration): greeting-prefix heuristic.
 
     Deterministic greeting decoration may survive, but the routing decision
     that triggers it moves to typed planning.
@@ -535,7 +535,7 @@ class TestGreetingAcknowledgment(unittest.TestCase):
 
 
 class TestCapabilityGate(unittest.TestCase):
-    """MIGRATION-RETIRE (AUDIT S1): regex capability-question gate.
+    """MIGRATION-RETIRE (structured-output migration): regex capability-question gate.
 
     Replaced by typed planning; keep only as a current-behavior net until
     then.
@@ -647,7 +647,7 @@ class TestCapabilityGate(unittest.TestCase):
 
 
 class TestUnifiedRouter(unittest.TestCase):
-    """MIGRATION-RETIRE (AUDIT S1/S4): parser for the legacy router's
+    """MIGRATION-RETIRE (structured-output migration): parser for the legacy router's
     free-text JSON decision. Typed output makes these fail-open parsing
     cases obsolete.
     """
@@ -749,7 +749,7 @@ class TestUnifiedRouter(unittest.TestCase):
 
 
 class TestPipelineMcpRouting(unittest.TestCase):
-    """MIGRATION-RETIRE (AUDIT S1): legacy source-aware router dispatch.
+    """MIGRATION-RETIRE (structured-output migration): legacy source-aware router dispatch.
 
     Replaced by the typed TurnDecision source; do not preserve these
     keyword-trigger expectations as requirements.
@@ -885,7 +885,7 @@ class TestPipelineMcpRouting(unittest.TestCase):
 
 
 class TestAgenticConversationalRouting(unittest.TestCase):
-    """MIGRATION-RETIRE (AUDIT S1/S4): prose-coverage answer acceptance.
+    """MIGRATION-RETIRE (structured-output migration): prose-coverage answer acceptance.
 
     These assertions encode which plain-text responses were "close enough"
     under the old heuristics; typed answer drafts replace the acceptance

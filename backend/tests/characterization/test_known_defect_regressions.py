@@ -1,25 +1,22 @@
 """Known-defect regression tests: intentionally failing today.
 
-backend/AUDIT_AND_PLAN.md's baseline verification requirement: "current
-defects have failing regression tests that subsequently turn green." Each
-test below asserts the DESIRED post-fix behavior for a confirmed defect from
-the audit's issue register (§2 failure map / §5 register), verified
-statically against the current code while writing this file. Today every
-test fails; when the fix lands, the test turns green and ``strict=True``
-XPASS forces removal of the marker in that same commit.
+Each test below asserts the DESIRED post-fix behavior for a confirmed
+defect, verified statically against the current code while writing this
+file. When a fix lands, the test turns green and ``strict=True`` XPASS
+forces removal of the marker in that same commit — the chat-scope
+membership, MCP redirect, per-user cache keying and safe-error fixes have
+done exactly that and their markers are gone.
 
 Usage contract:
 
   * ``xfail(strict=True)`` keeps the suite green while the defect exists
     (a known-defect suite must not break the build) and screams the moment
     a fix lands without this file being updated (XPASS = failure).
-  * Each reason cites the audit failure ID and where the fix is planned
-    (see tests/characterization/README.md for the phase mapping).
+  * Each reason cites the defect and where the fix is planned (see
+    tests/characterization/README.md for the ownership mapping).
   * Only defects provable DB-free are encoded here. The DB- or
-    orchestration-bound defects (F2, F4, F8, F9, F10, F11, F14, F16, F18,
-    F19, F20 and the cross-workspace half of F1) are enumerated in the
-    README and gated on the RUN_DB_TESTS=1 suites of the phases that fix
-    them.
+    orchestration-bound defects are enumerated in the README and gated on
+    the RUN_DB_TESTS=1 suites of the work that fixes them.
 
 DB-free, provider-free.
 """
@@ -52,8 +49,9 @@ from starlette.requests import Request  # noqa: E402
 
 
 # =====================================================================
-# F1 (Critical) — workspace membership never gates conversation scope
-# services/chat_service.py:27-40 — fix planned in the authorization phase.
+# Workspace membership never gates conversation scope (CRITICAL)
+# services/chat_service.py — FIXED; the DB-backed revocation matrix lives
+# in tests/test_workspace_scope_matrix.py.
 # =====================================================================
 
 
@@ -83,24 +81,26 @@ def _scope_db(workspace, membership):
     return SimpleNamespace(query=query)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT F1 (Critical): _validate_scope checks existence/org only, never "
-           "workspace membership — any org member can target any workspace UUID "
-           "(chat_service.py:27-40). Remove this marker when membership "
-           "enforcement lands.",
-)
 def test_conversation_scope_requires_workspace_membership():
+    """FIXED: `_validate_scope` reuses
+    assert_workspace_access semantics — an org member who is neither the
+    workspace creator nor an explicit member is refused."""
     org_id, ws_id = uuid.uuid4(), uuid.uuid4()
-    workspace = SimpleNamespace(id=ws_id, organizationId=org_id, is_deleted=False)
+    workspace = SimpleNamespace(
+        id=ws_id, organizationId=org_id, is_deleted=False,
+        userId=uuid.uuid4(),  # someone ELSE created this workspace
+    )
+    caller = SimpleNamespace(
+        id=uuid.uuid4(), organizationId=org_id, role="participant",
+    )
     db = _scope_db(workspace, membership=None)  # NOT a member of this workspace
     with pytest.raises(ForbiddenError):
-        _validate_scope(db, organization_id=org_id, workspace_id=ws_id)
+        _validate_scope(db, user=caller, workspace_id=ws_id)
 
 
 # =====================================================================
-# F3 (Critical) — MCP redirects forward credentials and allow downgrades
-# services/mcp_client.py:128-174 — fix planned in the authorization phase.
+# MCP redirects forward credentials and allow downgrades (CRITICAL)
+# services/mcp_client.py — FIXED.
 # =====================================================================
 
 
@@ -145,14 +145,9 @@ def _client_with_redirect(location):
     return client, stub
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT F3 (Critical): redirects reuse configured headers and permit "
-           "HTTPS→HTTP downgrades (mcp_client.py:128-174). Remove this marker "
-           "when redirects are restricted to same-origin HTTPS with "
-           "credentials stripped on any origin change.",
-)
 def test_mcp_redirect_downgrade_is_refused():
+    """FIXED: an HTTPS MCP endpoint may never
+    redirect to plain HTTP."""
     client, _ = _client_with_redirect("http://api.example.com/other")
     with patch("services.mcp_client._assert_public_host", lambda url: None):
         # The SSRF guard is neutralized here on purpose: this test isolates
@@ -161,14 +156,11 @@ def test_mcp_redirect_downgrade_is_refused():
             client._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, timeout=5)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT F3 (Critical): cross-origin redirect hops forward the "
-           "configured Authorization header verbatim (mcp_client.py:128-174). "
-           "Remove this marker when credentials are stripped on any approved "
-           "origin change.",
-)
 def test_mcp_redirect_cross_origin_does_not_forward_credentials():
+    """FIXED: credentials are stripped the moment a
+    redirect chain leaves the configured origin. The hop itself may
+    proceed — it re-validated as a public host — but never with the
+    caller's Authorization header."""
     client, stub = _client_with_redirect("https://evil.example.net/mcp")
     with patch("services.mcp_client._assert_public_host", lambda url: None):
         client._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, timeout=5)
@@ -177,9 +169,10 @@ def test_mcp_redirect_cross_origin_does_not_forward_credentials():
 
 
 # =====================================================================
-# F5 (Critical) — cache/turn identity omits user, history and tool context
-# services/ai/rag/semantic_cache.py:76-134 — fix planned in the
-# authorization phase (immediate containment) and the cache redesign.
+# Cache/turn identity omits user, history and tool context (CRITICAL)
+# services/ai/rag/semantic_cache.py — per-user keying FIXED; the full
+# cache-key redesign (history/tool fingerprints, sharing classes) is
+# future work.
 # =====================================================================
 
 
@@ -217,22 +210,17 @@ class _StubCacheDb:
         return _ExecResult(None)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT F5 (Critical): the semantic-cache key is only org/workspace/"
-           "watermark — no user, conversation-history or tool-configuration "
-           "context, so answers can replay across users (semantic_cache.py:76-134). "
-           "Remove this marker when the lookup key discriminates by "
-           "user/context.",
-)
 def test_semantic_cache_lookup_filters_by_user_context():
+    """FIXED: lookups filter by the calling user —
+    rows replay only to the user whose turn produced them (full sharing
+    classes arrive with the cache-key redesign)."""
     db = _StubCacheDb()
     cfg = SimpleNamespace(semantic_cache_enabled=True, semantic_cache_bypass=False,
                           semantic_cache_threshold=0.08,
                           semantic_cache_max_entries=500)
     with patch("services.ai.rag.semantic_cache.get_ai_config", lambda: cfg):
         sc.lookup(db, organization_id=uuid.uuid4(), workspace_id=uuid.uuid4(),
-                  query="q", query_embedding=[0.1, 0.2])
+                  user_id=uuid.uuid4(), query="q", query_embedding=[0.1, 0.2])
     # Per statement: only predicates AFTER that statement's WHERE count —
     # the SELECT list legitimately carries audit columns (createdBy), which
     # are not lookup context.
@@ -249,15 +237,15 @@ def test_semantic_cache_lookup_filters_by_user_context():
 
 
 # =====================================================================
-# F6 (High) — no turn identity; response correlates "latest" rows
+# No turn identity; response correlates "latest" rows (HIGH)
 # database/models/chat.py:94-131, services/chat_service.py:159-187 —
-# fix planned in the turn-lifecycle phase.
+# fix planned with the turn-lifecycle work.
 # =====================================================================
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT F6 (High): QUERY/RETRIEVAL/TOOL/ANSWER rows carry no turn_id, "
+    reason="KNOWN DEFECT: QUERY/RETRIEVAL/TOOL/ANSWER rows carry no turn_id, "
            "so response assembly rediscovers latest-timestamp rows that can "
            "belong to a concurrent turn (chat.py:94-131). Remove this marker "
            "when turn identity lands on chat rows.",
@@ -267,15 +255,15 @@ def test_chat_rows_carry_turn_identity():
 
 
 # =====================================================================
-# F7 (High) — truncated/repaired JSON tool arguments can execute
-# services/ai/rag/agent.py:201-328,1483-1545 — fix planned in the typed
-# tool-execution phase.
+# Truncated/repaired JSON tool arguments can execute (HIGH)
+# services/ai/rag/agent.py:201-328,1483-1545 — fix planned with the typed
+# tool-execution work.
 # =====================================================================
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT F7 (High): JSON repair closes truncated (finish_reason=length) "
+    reason="KNOWN DEFECT: JSON repair closes truncated (finish_reason=length) "
            "arguments into executable dicts (agent.py:201-328). Remove this "
            "marker when malformed/truncated calls are rejected before any "
            "handler runs.",
@@ -292,7 +280,7 @@ def test_truncated_tool_arguments_are_rejected_not_repaired():
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT F7 (High): repair also closes dangling brackets, turning "
+    reason="KNOWN DEFECT: repair also closes dangling brackets, turning "
            "truncated tool arguments into executable calls (agent.py:201-328). "
            "Remove this marker when JSON repair is removed from the execution "
            "path.",
@@ -305,14 +293,14 @@ def test_truncated_tool_arguments_with_open_bracket_are_rejected():
 
 
 # =====================================================================
-# Evidence status sniffing (§3 non-regex brittle logic, agent.py:174-199) —
+# Evidence status sniffing (non-regex brittle logic, agent.py:174-199) —
 # fix planned with typed ToolResult.
 # =====================================================================
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT §3/§5B: tool success is inferred from rendered strings — a "
+    reason="KNOWN DEFECT: tool success is inferred from rendered strings — a "
            "successful query_data result whose JSON merely contains the quoted "
            "token \"error\" is classified as failed (agent.py:174-199). Remove "
            "this marker when evidence status comes from a typed "
@@ -327,15 +315,15 @@ def test_evidence_status_is_not_inferred_from_result_text():
 
 
 # =====================================================================
-# F17 (High) — short-nonquestion guard diverts valid searches
+# Short-nonquestion guard diverts valid searches (HIGH)
 # services/ai/rag/guards.py:197-211, orchestrator.py:314-340 —
-# fix planned in the structured-output (typed planning) migration.
+# fix planned with the structured-output (typed planning) migration.
 # =====================================================================
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT F17 (High): 'notice period' — a two-token document search — is "
+    reason="KNOWN DEFECT: 'notice period' — a two-token document search — is "
            "routed to chit-chat by the short-nonquestion guard "
            "(guards.py:197-211, orchestrator.py:314-340). Remove this marker "
            "when typed planning replaces the heuristic.",
@@ -346,7 +334,7 @@ def test_short_noun_searches_are_not_diverted_to_small_talk():
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT F17 (High): '401k' is a one-token document search diverted to "
+    reason="KNOWN DEFECT: '401k' is a one-token document search diverted to "
            "chit-chat by the short-nonquestion guard. Remove this marker when "
            "the token-count heuristic is replaced by typed planning.",
 )
@@ -356,7 +344,7 @@ def test_domain_noun_queries_are_not_diverted_to_small_talk():
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT F17 (High): answering a pending clarification with 'Q1 2024' is "
+    reason="KNOWN DEFECT: answering a pending clarification with 'Q1 2024' is "
            "diverted to chit-chat before pending needs_info state is read "
            "(orchestrator.py:314-340 checks guards before :478-485). Remove "
            "this marker when pending clarification state is resolved before "
@@ -367,14 +355,14 @@ def test_pending_clarification_answers_are_not_diverted_to_small_talk():
 
 
 # =====================================================================
-# §5B (Critical) — all-sources fallback licenses ungrounded text
+# All-sources fallback licenses ungrounded text (CRITICAL)
 # services/ai/rag/answer.py:328-342 — fix planned with typed answer blocks.
 # =====================================================================
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT §5B (Critical): a pipeline answer with no [n] markers "
+    reason="KNOWN DEFECT: a pipeline answer with no [n] markers "
            "auto-cites EVERY source (answer.py:328-342), so ungrounded text "
            "carries fabricated citations. Remove this marker when citations "
            "are bound to validated answer blocks.",
@@ -385,8 +373,8 @@ def test_uncited_answer_never_auto_attributes_all_sources():
 
 
 # =====================================================================
-# F13 (High) — global error response echoes raw detail and request body
-# core/exception_handler.py:46-74 — fix planned in the authorization phase.
+# Global error response echoes raw detail and request body (HIGH)
+# core/exception_handler.py — FIXED.
 # =====================================================================
 
 
@@ -404,14 +392,9 @@ async def _handler_response(exc):
     return response.status_code, _json.loads(response.body.decode())
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT F13 (High): the global exception handler returns raw "
-           "exception detail AND the parsed request body, echoing secrets "
-           "into responses (exception_handler.py:46-74). Remove this marker "
-           "when responses carry safe error codes with a request ID.",
-)
 def test_error_response_never_echoes_request_body_or_provider_detail():
+    """FIXED: the global handler returns safe detail + a request id, never
+    the request body or raw exception strings."""
     import asyncio
 
     status, payload = asyncio.run(
@@ -421,17 +404,18 @@ def test_error_response_never_echoes_request_body_or_provider_detail():
     assert "request_body" not in payload
     assert "super-secret-token" not in body_text
     assert "sk-live-abc123" not in body_text
+    assert payload.get("request_id"), "correlation id must be present"
 
 
 # =====================================================================
-# §5C (Medium) — sanitized MCP tool names can collide
-# services/mcp_gateway.py:547-554 — fix planned in the typed tool phase.
+# Sanitized MCP tool names can collide (MEDIUM)
+# services/mcp_gateway.py:547-554 — fix planned with the typed tool work.
 # =====================================================================
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT §5C: two different (server, tool) pairs sanitize to the same "
+    reason="KNOWN DEFECT: two different (server, tool) pairs sanitize to the same "
            "OpenAI name and _by_name silently keeps the last "
            "(mcp_gateway.py:547-554). Remove this marker when names are made "
            "collision-proof with a raw-identity digest and duplicates fail "
@@ -444,15 +428,15 @@ def test_sanitized_tool_names_do_not_collide():
 
 
 # =====================================================================
-# §4/F12 (High) — chars/4 token accounting underestimates non-English text
-# services/ai/tokens.py:16-20 — fix planned in the batching/accounting
-# optimization phase.
+# chars/4 token accounting underestimates non-English text (HIGH)
+# services/ai/tokens.py:16-20 — fix planned with the batching/accounting
+# optimization work.
 # =====================================================================
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="AUDIT §4 item 5 / F12: chars/4 token estimation systematically "
+    reason="KNOWN DEFECT: chars/4 token estimation systematically "
            "underestimates CJK content by ~4x, so prompt budgets and credit "
            "estimates are wrong for non-English corpora (tokens.py:16-20). "
            "Remove this marker when model-specific token accounting replaces "

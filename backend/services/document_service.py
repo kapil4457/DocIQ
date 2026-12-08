@@ -13,7 +13,7 @@ from dto.request.create_document import RegisterDocumentRequest, MAX_FILE_SIZE
 from dto.request.complete_upload import CompleteUploadRequest
 from dto.response.create_document import RegisterDocumentResponse
 from dto.response.complete_upload import CompleteUploadResponse
-from utils.object_storage import start_upload, finish_upload, abort_upload, delete_object, download_url, resume_part_urls, head_object_etag, move_object, build_object_key
+from utils.object_storage import start_upload, finish_upload, abort_upload, delete_object, download_url, resume_part_urls, head_object_etag, move_object, build_object_key, build_object_url
 from events import create_event_publisher, DocumentReadyEvent
 from core.exception_handler import ObjectStorageError, ForbiddenError, NotFoundError
 from services.shared import (
@@ -415,7 +415,11 @@ def complete_upload_handler(db: Session, version_id: uuid.UUID, request: Complet
     document_version.status = DocumentVersionStatus.UPLOADED
     document_version.objectKey = new_key
     document_version.storage_path = new_key
-    document_version.source_url = result["finalUrl"]
+    # Final URL from the POST-MOVE key: the multipart result's finalUrl
+    # names the pre-move pending key — the object no longer lives there
+    # after the move, so storing it left every version with a dead source
+    # URL.
+    document_version.source_url = build_object_url(new_key)
     stored_hash = request.hash if request.hash else result["etag"]
     document_version.hash = stored_hash
     db.commit()
@@ -431,6 +435,33 @@ def complete_upload_handler(db: Session, version_id: uuid.UUID, request: Complet
         hash=stored_hash,
     )
 
+    # ------------------------------------------------------------------
+    # DESIGN — compensation & transactional outbox for this handler
+    # (design only; the implementation belongs to the events/infra
+    # hardening work).
+    #
+    # Today this path is best-effort: a multipart failure before the size
+    # check aborts the remote upload, but a failure of `move_object` after
+    # `finish_upload` leaves the completed object at the pending key with a
+    # still-PENDING row (retryable — the row is untouched), and the
+    # document-ready publish is AT-MOST-ONCE (a publish failure is logged
+    # and swallowed, so the version is never ingested).
+    #
+    # The designed end state:
+    #   1. REMOTE MULTIPART COMPENSATION — every failure exit after
+    #      finish_upload aborts the remote upload and deletes the pending
+    #      object before marking the row ABORTED (the pre-size-check exits
+    #      already do this; the post-completion exits need the same
+    #      guarantee).
+    #   2. TRANSACTIONAL OUTBOX — the DocumentReadyEvent is written to an
+    #      outbox table INSIDE the same transaction as the UPLOADED status
+    #      commit above; a relay (external scheduler/worker) delivers with
+    #      retries + acknowledgment, so publication becomes at-least-once
+    #      with idempotent consumers (document_version_id keys the effect).
+    #   3. PUBLISHER HEALTH — production startup fails when
+    #      EVENT_PUBLISHER_TYPE names a transport that is not configured
+    #      (see events/factory.py) instead of silently degrading to noop.
+    # ------------------------------------------------------------------
     try:
         publisher = create_event_publisher()
         publisher.publish_document_ready(
@@ -462,19 +493,21 @@ def transition_to_available(db: Session, document_version: DocumentVersion) -> N
     if document_version.status == DocumentVersionStatus.AVAILABLE:
         return  # Already in safe
 
+    organization_id = _organization_id_for_version(db, document_version)
     old_key = document_version.objectKey
     new_key = build_object_key(
-        str(document_version.document.organizationId),
+        str(organization_id),
         str(document_version.documentId),
         str(document_version.versionId),
         DocumentVersionStatus.AVAILABLE.value,
     )
-    move_object(old_key, new_key)
 
-    document_version.status = DocumentVersionStatus.AVAILABLE
-    document_version.objectKey = new_key
-    document_version.storage_path = new_key
-    db.commit()
+    def _apply() -> None:
+        document_version.status = DocumentVersionStatus.AVAILABLE
+        document_version.objectKey = new_key
+        document_version.storage_path = new_key
+
+    _move_storage_with_compensation(db, old_key, new_key, _apply)
     log_event(
         logger,
         "Document version moved to safe storage",
@@ -488,20 +521,22 @@ def transition_to_quarantined(db: Session, document_version: DocumentVersion, re
     if document_version.status == DocumentVersionStatus.QUARANTINED:
         return  # Already quarantined
 
+    organization_id = _organization_id_for_version(db, document_version)
     old_key = document_version.objectKey
     new_key = build_object_key(
-        str(document_version.document.organizationId),
+        str(organization_id),
         str(document_version.documentId),
         str(document_version.versionId),
         DocumentVersionStatus.QUARANTINED.value,
     )
-    move_object(old_key, new_key)
 
-    document_version.status = DocumentVersionStatus.QUARANTINED
-    document_version.objectKey = new_key
-    document_version.storage_path = new_key
-    document_version.quarantine_reason = reason
-    db.commit()
+    def _apply() -> None:
+        document_version.status = DocumentVersionStatus.QUARANTINED
+        document_version.objectKey = new_key
+        document_version.storage_path = new_key
+        document_version.quarantine_reason = reason
+
+    _move_storage_with_compensation(db, old_key, new_key, _apply)
     log_event(
         logger,
         "Document version quarantined",
@@ -509,6 +544,58 @@ def transition_to_quarantined(db: Session, document_version: DocumentVersion, re
         documentId=document_version.documentId,
         reason=reason,
     )
+
+
+def _organization_id_for_version(db: Session, document_version: DocumentVersion) -> uuid.UUID:
+    """Organization of a version's PARENT document, via explicit row lookup.
+
+    DocumentVersion has no ORM relationship to Document (the models are
+    deliberately relationship-free), so the previous
+    `document_version.document.organizationId` attribute access raised
+    AttributeError and 500'd every mark-safe/quarantine. The explicit load
+    keeps the tenancy chain intact and fails honestly when the parent row
+    is gone."""
+    document = db.get(Document, document_version.documentId)
+    if document is None:
+        raise NotFoundError("Parent document not found")
+    return document.organizationId
+
+
+def _move_storage_with_compensation(db: Session, old_key, new_key, apply_status) -> None:
+    """Storage move + DB commit with a compensating move-back on failure.
+
+    Compensation ordering: the object moves FIRST, then the row commits. A
+    crash or commit failure between the two would otherwise strand the
+    object at the new key while the row still names the old one (and a
+    retry would fail: the old key no longer exists). On commit failure the
+    move is REVERSED so database and storage agree again; the row is rolled
+    back with it and the next attempt converges (server-side copy is
+    idempotent). If even the compensation fails, the object is orphaned at
+    the new key — logged critical, row unchanged, retry-safe — never a
+    silent split state.
+
+    Full design (multipart aborts + document-ready publication): see the
+    outbox/compensation notes on complete_upload_handler."""
+    if old_key == new_key:
+        apply_status()
+        db.commit()
+        return
+    move_object(old_key, new_key)
+    try:
+        apply_status()
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            move_object(new_key, old_key)
+        except Exception:  # noqa: BLE001 — compensation is best-effort
+            logger.critical(
+                "Storage move could not be compensated; object ORPHANED at %r "
+                "(row unchanged, retry-safe)",
+                new_key,
+                exc_info=True,
+            )
+        raise
 
 
 def move_document_version_storage(db: Session, document_version: DocumentVersion, new_status: DocumentVersionStatus, reason: str | None = None) -> None:

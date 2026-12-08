@@ -4,7 +4,7 @@ Source of truth is STRUCTURAL comparison over canonical document snapshots
 (R2: derived/<version_id>/canonical_document.json). The LLM only interprets
 the structured result — it never decides whether content changed.
 
-Matching pipeline (review spec §2):
+Matching pipeline:
 1. EXACT pass — normalized-text hash on (element_type, text) for text
    elements; content-hash match for tables.
 2. SEMANTIC pass — remaining unmatched elements are paired by embedding

@@ -4,13 +4,18 @@ Contract:
 - Tenant scoping is unconditional: every lookup is filtered by
   organization_id + workspace_id in the same SQL as the similarity search.
   There is no code path that can return another tenant's cached answer.
+- USER scoping: lookups match rows the SAME USER produced. The sharing
+  policy is explicitly per-user — a workspace member's answer never replays
+  to another member, so user-specific phrasing, tool results or hybrid turns
+  cannot cross users.
 - Staleness is watermark-based: rows carry the workspace's available-version
   fingerprint at write time; a changed fingerprint makes the row a miss.
   New/updated documents therefore invalidate naturally at read time — no
   out-of-band invalidation, and no cache entry can outlive its evidence.
 - Only grounded answers are cached (citations validated upstream), and the
   stored citations carry chunk_ids so the downstream citation contract stays
-  intact on replay.
+  intact on replay. Orchestrator-side gating additionally refuses to cache
+  MCP / SQL-profile / hybrid turns (document-only answers only).
 
 The lookup returns (hit_row, similarity) or (None, None).
 """
@@ -78,6 +83,7 @@ def lookup(
     *,
     organization_id: uuid.UUID,
     workspace_id: uuid.UUID | None,
+    user_id: uuid.UUID,
     query: str,
     query_embedding: list[float],
     document_scope: str = "all",
@@ -85,7 +91,9 @@ def lookup(
     """Find a cacheable answer for this query within the tenant scope.
 
     Exact normalized-text match first (hottest path, no vector math), then
-    cosine similarity over the embedding — both scoped by watermark."""
+    cosine similarity over the embedding — both scoped by watermark AND by
+    the calling user (rows replay only to the user whose turn produced
+    them)."""
     config = get_ai_config()
     if not config.semantic_cache_enabled or config.semantic_cache_bypass:
         return None, None
@@ -99,6 +107,7 @@ def lookup(
         .where(
             SemanticCache.organization_id == organization_id,
             SemanticCache.workspace_id == workspace_id,
+            SemanticCache.createdBy == user_id,
             SemanticCache.query_text == normalized,
             SemanticCache.watermark == watermark,
             SemanticCache.response_payload["document_scope"].as_string() == document_scope,
@@ -120,6 +129,7 @@ def lookup(
         .where(
             SemanticCache.organization_id == organization_id,
             SemanticCache.workspace_id == workspace_id,
+            SemanticCache.createdBy == user_id,
             SemanticCache.watermark == watermark,
             SemanticCache.response_payload["document_scope"].as_string() == document_scope,
         )
@@ -163,7 +173,7 @@ def store(
             modifiedBy=user_id,
         )
         db.add(entry)
-        _prune(db, organization_id, workspace_id, config.semantic_cache_max_entries)
+        _prune(db, organization_id, workspace_id, user_id, config.semantic_cache_max_entries)
         db.commit()
         return entry
     except Exception as exc:  # noqa: BLE001 — cache writes are best-effort
@@ -180,15 +190,16 @@ def record_hit(db: Session, entry: SemanticCache) -> None:
         db.rollback()
 
 
-def _prune(db: Session, organization_id, workspace_id, max_entries: int) -> None:
-    """Keep the newest N entries per tenant scope. Best-effort; failures are
-    swallowed (the caller wraps the whole store in a try/except)."""
+def _prune(db: Session, organization_id, workspace_id, user_id, max_entries: int) -> None:
+    """Keep the newest N entries per tenant+user scope. Best-effort; failures
+    are swallowed (the caller wraps the whole store in a try/except)."""
     try:
         subq = (
             select(SemanticCache.id)
             .where(
                 SemanticCache.organization_id == organization_id,
                 SemanticCache.workspace_id == workspace_id,
+                SemanticCache.createdBy == user_id,
             )
             .order_by(SemanticCache.created_at.desc())
             .offset(max_entries)

@@ -1,10 +1,10 @@
 """Bounds and false-positive fixtures for the deterministic validation,
 PII/security regexes and Pydantic validators.
 
-backend/AUDIT_AND_PLAN.md §3C/§3D keeps these 21 runtime regexes and 3
-Pydantic validators as deliberate deterministic screens — they are not
-candidates for structured-output migration. But "keep" does not mean
-"untested": the audit requires bounds, false-positive fixtures and
+These 21 runtime regexes and 3
+Pydantic validators are kept as deliberate deterministic screens — they are
+not candidates for structured-output migration. But "keep" does not mean
+"untested": bounds, false-positive fixtures and
 fuzz-ish inputs for every one of them. This file freezes their current
 behavior with exactly those fixtures so any future change proves it stayed
 intact.
@@ -44,7 +44,7 @@ import services.mcp_gateway as mcp_gateway  # noqa: E402
 from services.mcp_service import _SERVER_NAME_RE  # noqa: E402
 
 
-# --- §3C row 1: mcp_gateway.py:26 — OpenAI tool-name sanitization --------------
+# --- row 1: mcp_gateway.py:26 — OpenAI tool-name sanitization --------------
 
 
 class TestOpenAiToolNameSanitize(unittest.TestCase):
@@ -60,7 +60,7 @@ class TestOpenAiToolNameSanitize(unittest.TestCase):
         self.assertIn("_", name)  # hash suffix keeps the name under the cap
 
 
-# --- §3C row 2: mcp_service.py:40 — MCP server-name format ---------------------
+# --- row 2: mcp_service.py:40 — MCP server-name format ---------------------
 
 
 class TestServerNameValidation(unittest.TestCase):
@@ -76,7 +76,7 @@ class TestServerNameValidation(unittest.TestCase):
         self.assertIsNone(_SERVER_NAME_RE.fullmatch(""))
 
 
-# --- §3C rows 3-4: version_diff — version-reference parsing + normalization ----
+# --- rows 3-4: version_diff — version-reference parsing + normalization ----
 
 
 class _VersionRows:
@@ -130,7 +130,7 @@ class TestVersionReferenceParsing(unittest.TestCase):
         self.assertEqual(_norm(None), "")
 
 
-# --- §3C row 5: semantic_cache.py:34 — query normalization ----------------------
+# --- row 5: semantic_cache.py:34 — query normalization ----------------------
 
 
 class TestCacheQueryNormalization(unittest.TestCase):
@@ -147,7 +147,7 @@ class TestCacheQueryNormalization(unittest.TestCase):
         self.assertEqual(sc.normalize_query("Was ist STRASSE?"), "was ist strasse")
 
 
-# --- §3C rows 6-8: answer.py:193,210,460 — horizontal whitespace cleanup --------
+# --- rows 6-8: answer.py:193,210,460 — horizontal whitespace cleanup --------
 
 
 class TestHorizontalWhitespaceCleanup(unittest.TestCase):
@@ -167,7 +167,7 @@ class TestHorizontalWhitespaceCleanup(unittest.TestCase):
         self.assertEqual(self._PATTERN.sub(" ", raw), raw)
 
 
-# --- §3C row 9: guardrails/provisional.py:10 — card-number tail hold ------------
+# --- row 9: guardrails/provisional.py:10 — card-number tail hold ------------
 
 
 class TestProvisionalCardTailHold(unittest.TestCase):
@@ -184,7 +184,7 @@ class TestProvisionalCardTailHold(unittest.TestCase):
         self.assertEqual("".join(emitted), "pay with card [redacted]1 ok now")
 
 
-# --- §3C rows 10-15: pipeline.py:45-55 — injection signal tripwires -------------
+# --- rows 10-15: pipeline.py:45-55 — injection signal tripwires -------------
 
 
 class TestInjectionSignals(unittest.TestCase):
@@ -213,7 +213,7 @@ class TestInjectionSignals(unittest.TestCase):
             self.assertTrue(gr.screen_input(query).allowed, query)
 
 
-# --- §3C rows 16-18: pipeline.py:63-65 — PII egress shapes ----------------------
+# --- rows 16-18: pipeline.py:63-65 — PII egress shapes ----------------------
 
 
 class TestPiiEgressPatterns(unittest.TestCase):
@@ -231,7 +231,7 @@ class TestPiiEgressPatterns(unittest.TestCase):
         self.assertIn("pii:credit_card_16", result.detail)
 
     def test_card_shape_bounds(self):
-        # KNOWN BOUND (audit §3C: "add Luhn/context validation to reduce
+        # KNOWN BOUND ("add Luhn/context validation to reduce
         # false positives"): the shape matches 13-19 digit runs — shorter
         # runs pass through (ScreenResult.text stays None), and 20+ digit
         # runs fall outside entirely.
@@ -247,7 +247,7 @@ class TestPiiEgressPatterns(unittest.TestCase):
         self.assertIsNone(gr.screen_output("mail ján.doe@exämple.com please").text)
 
 
-# --- §3C rows 19-20: pipeline.py:69-70 — system-leak tripwires ------------------
+# --- rows 19-20: pipeline.py:69-70 — system-leak tripwires ------------------
 
 
 class TestSystemLeakSignals(unittest.TestCase):
@@ -264,7 +264,7 @@ class TestSystemLeakSignals(unittest.TestCase):
         self.assertTrue(result.allowed)
 
 
-# --- §3D: Pydantic Field(pattern=...) validators, 3 patterns --------------------
+# --- Pydantic Field(pattern=...) validators, 3 patterns --------------------
 
 
 class TestPydanticValidators(unittest.TestCase):
