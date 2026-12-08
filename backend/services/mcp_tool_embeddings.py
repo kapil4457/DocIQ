@@ -156,12 +156,17 @@ def sync_tool_embeddings(
                     description_sha=sha,
                     model_name=model_name,
                     embedding=list(vector),
+                    # AuditMixin columns are NOT NULL — attribute the rows to
+                    # the owning user (same pattern as seed_super_admin).
+                    createdBy=user_id,
+                    modifiedBy=user_id,
                 ))
                 stats["embedded"] += 1
             else:
                 row.description_sha = sha
                 row.embedding = list(vector)
                 row.model_name = model_name
+                row.modifiedBy = user_id
                 stats["embedded"] += 1
 
         try:
