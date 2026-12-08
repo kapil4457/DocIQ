@@ -40,6 +40,7 @@ def _apply_column_migrations(conn) -> None:
         ("chat_conversations", "deleted_at", 'ALTER TABLE chat_conversations ADD COLUMN deleted_at TIMESTAMP WITH TIME ZONE'),
         ("users", "mcp_config", "ALTER TABLE users ADD COLUMN mcp_config JSONB"),
         ("users", "mcp_enabled", "ALTER TABLE users ADD COLUMN mcp_enabled BOOLEAN DEFAULT FALSE NOT NULL"),
+        ("users", "tool_calling_enabled", "ALTER TABLE users ADD COLUMN tool_calling_enabled BOOLEAN DEFAULT TRUE NOT NULL"),
         # Intent rename chit_chat → small_talk (industry-standard label). The
         # UPDATE is idempotent — on later boots it matches zero rows.
         ("chat_messages", None,

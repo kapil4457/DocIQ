@@ -33,3 +33,8 @@ class User(Base, AuditMixin):
     # is treated as disabled at runtime.
     mcp_config: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     mcp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Tool-calling toggle (settings page): ON = the agentic tool loop
+    # (search_documents, query_data, MCP, versions); OFF = the fast
+    # retrieval→generate pipeline. MCP embeddings are managed independently
+    # of this flag — a toggle flip never re-embeds anything.
+    tool_calling_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)

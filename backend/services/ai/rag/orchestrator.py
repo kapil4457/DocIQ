@@ -46,6 +46,7 @@ from services.ai.rag.history import HistoryService
 from services.ai.rag import answer as answer_module
 from services.ai.rag.answer import AnswerService, synthesize_answers, with_greeting
 from services.ai.rag.history import _FOLLOWUP_REWRITE_NOTE
+from services.mcp_tool_embeddings import load_tool_embeddings
 from services.ai.tokens import PromptBudget
 from services.ai.classifiers.registry import get_intent_classifier_service
 from services.ai.classifiers.base import (
@@ -53,8 +54,11 @@ from services.ai.classifiers.base import (
     INTENT_CHIT_CHAT,
     is_greeting,
 )
+from services.ai.rag.agent import _render_document_list, _clean_about
 from services.ai.rag.guards import (
     SMALL_TALK_QUESTION_RE as _SMALL_TALK_QUESTION_RE,
+    is_inventory_question as _is_inventory_question,
+    is_self_info_question as _is_self_info_question,
     CAPABILITY_RE as _CAPABILITY_RE,
     contains_substantive_question as _contains_substantive_question,
     is_capability_question as _is_capability_question,
@@ -339,6 +343,108 @@ class RagOrchestrator:
                 db.commit()
                 return assistant
 
+            # 3c. Deterministic inventory short-circuit (both modes): a
+            # closed-intent question about the document inventory is answered
+            # provider-free — code-rendered list, zero LLM calls, zero
+            # retrieval. This is where the agentic loop's list_documents
+            # turns land instantly now too.
+            if _is_inventory_question(query):
+                docs = self.retrieval.list_available_documents(
+                    organization_id=conversation.organization_id,
+                    workspace_id=conversation.workspace_id,
+                    document_ids=document_ids,
+                )
+                ui_lines = []
+                for i, d in enumerate(docs, start=1):
+                    about = _clean_about(d.get("about"))
+                    about = f' — "{about}"' if about else ""
+                    ui_lines.append(f"{i}. {d['document_name']}{about}")
+                inventory_state = {
+                    "lines": [],
+                    "ui_lines": ui_lines,
+                    "names": [d["document_name"] for d in docs],
+                    "total": len(docs),
+                }
+                intent_label = INTENT_DOCUMENT_QA
+                retrieval_metadata["intent"] = {
+                    "label": intent_label,
+                    "classifier": "rule",
+                    "short_circuit": "inventory",
+                }
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=_render_document_list(inventory_state),
+                    citations={"sources": []},
+                    intent=intent_label,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=None,
+                    provider=gateway_provider,
+                    status="complete",
+                    metadata_json={**retrieval_metadata},
+                )
+                db.add(assistant)
+                db.commit()
+                return assistant
+
+            # 3d. Deterministic self-info short-circuit (both modes): the
+            # caller's own profile from the security-scoped view — one SQL
+            # round-trip, zero LLM calls. Personal-info questions are
+            # intentionally exposed to the user's own session.
+            if _is_self_info_question(query):
+                from services.ai.rag.sql_tool import run_scoped_query
+                try:
+                    profile = run_scoped_query(
+                        self.retrieval.db_session_factory,
+                        "SELECT id, name, role FROM scoped_users",
+                        organization_id=conversation.organization_id,
+                        workspace_id=conversation.workspace_id,
+                        user_id=conversation.user_id,
+                    )
+                    row = profile.rows[0] if profile.rows else {}
+                    name = str(row.get("name") or "").strip()
+                    role = str(row.get("role") or "").strip()
+                except Exception as exc:  # noqa: BLE001 — degrade, never break the turn
+                    logger.warning("Self-info short-circuit query failed: %s", exc)
+                    name, role = "", ""
+                if name:
+                    content = (
+                        f"You're **{name}**"
+                        + (f", with the {role} role in this organization." if role else ".")
+                        + " I don't hold any other personal information — document "
+                        "search covers your uploaded documents, not personal records. "
+                        "Ask me anything about your documents and I'll search them "
+                        "with cited sources."
+                    )
+                else:
+                    content = (
+                        "I don't have a profile record on file for this session's "
+                        "account yet. Ask me anything about your documents and "
+                        "I'll search them with cited sources."
+                    )
+                retrieval_metadata["intent"] = {
+                    "label": INTENT_DOCUMENT_QA,
+                    "classifier": "rule",
+                    "short_circuit": "self_info",
+                }
+                assistant = ChatMessage(
+                    conversation_id=conversation.id,
+                    role=MessageRole.ASSISTANT,
+                    category=MessageCategory.ANSWER,
+                    content=content,
+                    citations={"sources": []},
+                    intent=INTENT_DOCUMENT_QA,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    model=None,
+                    provider=gateway_provider,
+                    status="complete",
+                    metadata_json={**retrieval_metadata},
+                )
+                db.add(assistant)
+                db.commit()
+                return assistant
+
             # 4. History presentation: verbatim recent turns + older-turn
             # summary (cached). Shared by both modes.
             preflight_started = time.perf_counter()
@@ -364,11 +470,23 @@ class RagOrchestrator:
             # covers non-document turns (validated by the guards safety net);
             # multi-part questions are absorbed by its natural multi-search
             # behavior. RAG_MODE=pipeline keeps the conservative routed flow.
-            logger.warning(
-                "RAG DISPATCH: mode=%r",
-                config.rag_mode,
+            # Effective mode: the user's tool-calling toggle overrides the
+            # env default (RAG_MODE). OFF = the fast retrieval→generate
+            # pipeline regardless of RAG_MODE. Flipping is instant — no
+            # embeddings, no ingestion, nothing re-warmed.
+            from database.models.user import User as _User
+            _owner = db.get(_User, conversation.user_id)
+            _user_tool_calling = getattr(_owner, "tool_calling_enabled", True)
+            effective_mode = (
+                "agentic" if (config.rag_mode == "agentic" and _user_tool_calling)
+                else "pipeline"
             )
-            if config.rag_mode == "agentic":
+            logger.warning(
+                "RAG DISPATCH: mode=%r (user_tool_calling=%r)",
+                effective_mode,
+                _user_tool_calling,
+            )
+            if effective_mode == "agentic":
                 # PARALLEL PREFLIGHT: the MCP bridge build (~2-5s of remote
                 # connects) overlaps the semantic-cache probe (an embedding
                 # round-trip) instead of running after it. The bridge is
@@ -400,22 +518,11 @@ class RagOrchestrator:
                                 config.mcp_read_only_unannotated_tool_allowlist
                             ),
                             catalog_ttl_seconds=config.mcp_catalog_ttl_seconds,
-                            embed_fn=(
-                                lambda text: gateway.embed_query(
-                                    text,
-                                    model=None,
-                                    timeout=config.embedding_timeout,
-                                    dimensions=config.embedding_dimensions,
-                                )
-                            )
-                            if config.mcp_semantic_tools_enabled
-                            else None,
-                            embed_batch_fn=(
-                                lambda texts: gateway.embed_batch(
-                                    texts,
-                                    model=None,
-                                    timeout=config.embedding_timeout,
-                                    dimensions=config.embedding_dimensions,
+                            embedding_loader=(
+                                lambda: load_tool_embeddings(
+                                    db,
+                                    user_id=conversation.user_id,
+                                    model_name=config.embedding_model,
                                 )
                             )
                             if config.mcp_semantic_tools_enabled
@@ -508,12 +615,11 @@ class RagOrchestrator:
                         config.mcp_read_only_unannotated_tool_allowlist
                     ),
                     catalog_ttl_seconds=config.mcp_catalog_ttl_seconds,
-                    embed_fn=(
-                        lambda text: gateway.embed_query(
-                            text,
-                            model=None,
-                            timeout=config.embedding_timeout,
-                            dimensions=config.embedding_dimensions,
+                    embedding_loader=(
+                        lambda: load_tool_embeddings(
+                            db,
+                            user_id=conversation.user_id,
+                            model_name=config.embedding_model,
                         )
                     )
                     if config.mcp_semantic_tools_enabled
@@ -1093,12 +1199,11 @@ class RagOrchestrator:
                             config.mcp_read_only_unannotated_tool_allowlist
                         ),
                         catalog_ttl_seconds=config.mcp_catalog_ttl_seconds,
-                        embed_fn=(
-                            lambda text: gateway.embed_query(
-                                text,
-                                model=None,
-                                timeout=config.embedding_timeout,
-                                dimensions=config.embedding_dimensions,
+                        embedding_loader=(
+                            lambda: load_tool_embeddings(
+                                db,
+                                user_id=conversation.user_id,
+                                model_name=config.embedding_model,
                             )
                         )
                         if config.mcp_semantic_tools_enabled
@@ -1118,6 +1223,7 @@ class RagOrchestrator:
                 followup_hint=followup_hint,
                 mcp_bridge=mcp_bridge,
                 mcp_tool_query=mcp_tool_query,
+                query_embedding_seed=cache_embedding,
                 on_event=on_event,
                 on_token=on_token,
             )

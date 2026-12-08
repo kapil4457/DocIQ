@@ -62,51 +62,6 @@ _GENERIC_REQUEST_TOKENS = frozenset({
     "give", "need", "want", "know", "sure", "okay",
 })
 
-# Tool-description embeddings, cached at module level: descriptions are
-# stable across turns, so each is embedded once per catalog lifetime, not
-# once per request. Bounded LRU keyed by (tool name, description hash).
-_TOOL_EMBEDDING_CACHE: OrderedDict[
-    tuple[str, str], list[float] | None
-] = OrderedDict()
-_TOOL_EMBEDDING_CACHE_LIMIT = 512
-_TOOL_EMBEDDING_LOCK = threading.RLock()
-
-
-def _tool_description_embeddings(
-    entries: list[dict[str, Any]], embed_fn, embed_batch_fn=None
-) -> None:
-    """Populate the memo cache for every uncached entry in ONE batched
-    embedding call. Sequential single-text calls cost a full provider
-    round-trip each (~5-20s when the provider is slow) — 13 descriptions
-    meant minutes on a cold instance. Batch = one round-trip total."""
-    wanted: list[tuple[tuple[str, str], dict[str, Any]]] = []
-    with _TOOL_EMBEDDING_LOCK:
-        for entry in entries:
-            key = (entry["openai_name"], hashlib.sha256(
-                entry["description"].encode("utf-8")).hexdigest())
-            if key not in _TOOL_EMBEDDING_CACHE:
-                wanted.append((key, entry))
-    if not wanted:
-        return
-    texts = [f"{entry['tool']}: {entry['description']}" for _, entry in wanted]
-    try:
-        if embed_batch_fn is not None:
-            vectors = embed_batch_fn(texts)
-        else:
-            # Non-batch embedder: sequential single-text calls (previous
-            # behavior) — correctness preserved, just no batching.
-            vectors = [embed_fn(text) for text in texts]
-    except Exception:  # noqa: BLE001 — semantic fallback is best-effort
-        logger.warning("MCP tool-description batch embed failed", exc_info=True)
-        return
-    with _TOOL_EMBEDDING_LOCK:
-        for (key, _), vector in zip(wanted, vectors):
-            _TOOL_EMBEDDING_CACHE[key] = vector
-            _TOOL_EMBEDDING_CACHE.move_to_end(key)
-        while len(_TOOL_EMBEDDING_CACHE) > _TOOL_EMBEDDING_CACHE_LIMIT:
-            _TOOL_EMBEDDING_CACHE.popitem(last=False)
-
-
 def _cosine_distance(a: list[float], b: list[float]) -> float | None:
     if not a or not b or len(a) != len(b):
         return None
@@ -256,6 +211,8 @@ class McpToolBridge:
         read_only_unannotated_tool_allowlist: frozenset[str] = frozenset(),
         embed_fn=None,
         embed_batch_fn=None,
+        embedding_loader=None,
+        seed_query_embedding: list[float] | None = None,
         semantic_distance: float = 0.72,
     ) -> None:
         # entries: [{"openai_name", "server", "tool", "description", "input_schema"}]
@@ -281,6 +238,11 @@ class McpToolBridge:
         self._offered_tools: set[str] | None = None
         self._embed_fn = embed_fn
         self._embed_batch_fn = embed_batch_fn
+        # Request-path reader for PERSISTENT tool embeddings (DB) — never a
+        # writer. Seed: an already-computed query vector (semantic-cache
+        # probe) to avoid one redundant embed per turn.
+        self._embedding_loader = embedding_loader
+        self._seed_query_embedding = seed_query_embedding
         self._semantic_distance = max(0.0, min(1.0, float(semantic_distance)))
         # Per-request embedding cache for the semantic tool fallback (bridge
         # lifetime = one request/turn).
@@ -434,25 +396,33 @@ class McpToolBridge:
             return []
         # One embed per DISTINCT query, memoized per bridge (the bridge is
         # per-request): the same tool_query is re-filtered on every loop
-        # iteration, and without this cache each iteration paid a fresh
-        # provider round-trip (~5-20s when the provider is slow).
+        # iteration. A caller-provided seed (the semantic-cache probe's
+        # query vector, when tool_query == query) avoids even that one call.
         with self._embed_query_lock:
             if self._query_embedding_cache is None:
-                try:
-                    self._query_embedding_cache = self._embed_fn(query)
-                except Exception:  # noqa: BLE001 — best-effort surface
-                    logger.warning("MCP semantic tool fallback embed failed", exc_info=True)
-                    self._query_embedding_cache = []
+                if self._seed_query_embedding is not None:
+                    self._query_embedding_cache = self._seed_query_embedding
+                else:
+                    try:
+                        self._query_embedding_cache = self._embed_fn(query)
+                    except Exception:  # noqa: BLE001 — best-effort surface
+                        logger.warning("MCP semantic tool fallback embed failed", exc_info=True)
+                        self._query_embedding_cache = []
         query_vector = self._query_embedding_cache
         if not query_vector:
             return []
-        _tool_description_embeddings(entries, self._embed_fn, self._embed_batch_fn)
+        # PERSISTENT DB READ — never embed at request time (see the
+        # McpToolEmbedding model contract): tools without stored embeddings
+        # are simply not semantically ranked; they remain reachable through
+        # lexical matching and direct model choice. The stored vectors are
+        # keyed by (user, model) and cover the user's whole catalogue —
+        # description changes are reconciled only by a save/re-toggle.
+        if self._embedding_loader is None:
+            return []
+        stored = self._embedding_loader() or {}
         scored: list[tuple[float, str, dict[str, Any]]] = []
         for entry in entries:
-            key = (entry["openai_name"], hashlib.sha256(
-                entry["description"].encode("utf-8")).hexdigest())
-            with _TOOL_EMBEDDING_LOCK:
-                vector = _TOOL_EMBEDDING_CACHE.get(key)
+            vector = stored.get(entry["openai_name"])
             distance = (
                 _cosine_distance(query_vector, vector) if vector else None
             )
@@ -676,6 +646,8 @@ def build_mcp_bridge(
     catalog_ttl_seconds: float | None = None,
     embed_fn=None,
     embed_batch_fn=None,
+    embedding_loader=None,
+    seed_query_embedding: list[float] | None = None,
     semantic_distance: float = 0.72,
 ) -> McpToolBridge:
     """Load cached per-server tool catalogues and discover uncached servers.
@@ -894,5 +866,7 @@ def build_mcp_bridge(
     read_only_unannotated_tool_allowlist=normalized_unannotated_allowlist,
     embed_fn=embed_fn,
     embed_batch_fn=embed_batch_fn,
+    embedding_loader=embedding_loader,
+    seed_query_embedding=seed_query_embedding,
     semantic_distance=semantic_distance,
     )

@@ -8,7 +8,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
-from services.mcp_service import get_mcp_settings, save_mcp_config, set_mcp_enabled
+from services.mcp_service import (
+    get_mcp_settings, save_mcp_config, set_mcp_enabled, set_tool_calling,
+)
 from core.auth_dependencies import CurrentUser
 
 router = APIRouter(prefix="/user/mcp", tags=["MCP"])
@@ -26,9 +28,13 @@ class McpEnabledRequest(BaseModel):
     enabled: bool = Field(..., description="Account-wide MCP kill switch")
 
 
+class ToolCallingRequest(BaseModel):
+    enabled: bool = Field(..., description="Tool-calling toggle: ON = agentic tool loop, OFF = fast pipeline RAG")
+
+
 @router.get("/config")
 def read_mcp_config(user: CurrentUser, db: Annotated[Session, Depends(get_db)]):
-    return get_mcp_settings(db, user)
+    return {**get_mcp_settings(db, user), "tool_calling": bool(user.tool_calling_enabled)}
 
 
 @router.put("/config")
@@ -47,3 +53,14 @@ def write_mcp_enabled(
     db: Annotated[Session, Depends(get_db)],
 ):
     return set_mcp_enabled(db, user, request.enabled)
+
+
+@router.put("/tool-calling")
+def write_tool_calling(
+    request: ToolCallingRequest,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Tool-calling toggle: ON = agentic tool loop (slower, smarter); OFF =
+    fast pipeline RAG. Flipping is instant — no embeddings, no ingestion."""
+    return set_tool_calling(db, user, request.enabled)

@@ -149,6 +149,45 @@ def is_short_meta_question(query: str) -> bool:
     return bool(_META_HINT_RE.search(text)) and not _DOC_VOCAB_RE.search(text)
 
 
+# Inventory questions ("list all the documents", "what documents do I have?")
+# — a CLOSED intent answered provider-free by the deterministic inventory
+# short-circuit (code-rendered list), in both RAG modes. Anchored: a
+# document-topic tail ("what documents mention clause 4.2") does NOT match —
+# it falls through to retrieval (safe direction).
+_INVENTORY_RE = re.compile(
+    r"^(?:please\s+|hey\s+|hi\s+|hello\s+|ok(?:ay)?\s+)?"
+    r"(?:can (?:u|you)\s+|could (?:u|you)\s+)?"
+    r"(?:list|show|enumerate|give me|what(?:'s| is| are)|how many)\s+"
+    r"(?:all\s+|the\s+|my\s+)?(?:available\s+|uploaded\s+)?"
+    r"(?:documents?|files?)\b"
+    r"(?:\s+(?:in|across|from)\s+(?:the\s+)?(?:workspace|database|organization|knowledge base))?"
+    r"[\s?.!]*$",
+    re.IGNORECASE,
+)
+
+# Self-info questions ("who am i?", "what do you know about me?", "give me
+# all my info") — answered provider-free from the caller's scoped profile
+# row. Anchored: a content tail ("what is my notice period") never matches.
+_SELF_INFO_RE = re.compile(
+    r"^(?:so\s+|and\s+|hey\s+|hi\s+|ok(?:ay)?\s+|please\s+)?"
+    r"(?:can (?:u|you)\s+|could (?:u|you)\s+|do you\s+)?"
+    r"(?:tell me\s+|give me\s+|show me\s+|list\s+)?"
+    r"(?:what do you know about me|who am i|about me|"
+    r"my (?:profile|info|information|details|role)|all my info|"
+    r"everything about me|what(?:'s| is) my (?:name|role))"
+    r"[\s?.!]*$",
+    re.IGNORECASE,
+)
+
+
+def is_inventory_question(query: str) -> bool:
+    return bool(_INVENTORY_RE.match(_normalize_loose_typing(query or "").strip()))
+
+
+def is_self_info_question(query: str) -> bool:
+    return bool(_SELF_INFO_RE.match(_normalize_loose_typing(query or "").strip()))
+
+
 def is_short_nonquestion(query: str) -> bool:
     """True for a very short message (≤5 tokens) that carries NO question
     mark and NO interrogative/content-request vocabulary ("Yo gnnng!",

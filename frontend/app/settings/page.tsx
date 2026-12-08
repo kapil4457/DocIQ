@@ -3,8 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  Loader2, Plug, ToggleLeft, ToggleRight, Copy, Check,
-} from "lucide-react";
+  Loader2, Plug, ToggleLeft, ToggleRight, Copy, Check, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAuthState } from "@/lib/auth";
 import { apiFetch } from "@/lib/api";
@@ -13,6 +12,8 @@ import { useToastHelpers } from "@/components/ui/toast";
 interface McpSettings {
   config: string | Record<string, unknown> | null;
   enabled: boolean;
+  tool_calling?: boolean;
+  embeddings_synced?: boolean;
 }
 
 const SAMPLE_CONFIG = `{
@@ -73,6 +74,7 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [toggling, setToggling] = useState(false);
+  const [toolCalling, setToolCalling] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -89,6 +91,7 @@ export default function SettingsPage() {
       setText(pretty(res.config));
       setEnabled(res.enabled);
       setHasConfig(res.config !== null);
+      setToolCalling(res.tool_calling ?? true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load MCP settings");
     } finally {
@@ -112,11 +115,41 @@ export default function SettingsPage() {
       setText(pretty(res.config));
       setEnabled(res.enabled);
       setHasConfig(res.config !== null);
-      success("MCP configuration saved", res.config ? "Servers will be available in your conversations." : undefined);
+      setToolCalling(res.tool_calling ?? true);
+      if (res.config && res.embeddings_synced === false) {
+        toastError(
+          "Saved, but tool preparation failed",
+          "Your configuration is stored. Re-toggle Tool Calling to retry preparing the tools.",
+        );
+      } else {
+        success("MCP configuration saved", res.config ? "Servers will be available in your conversations." : undefined);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save MCP config");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const [togglingToolCalling, setTogglingToolCalling] = useState(false);
+  const toggleToolCalling = async (next: boolean) => {
+    setTogglingToolCalling(true);
+    setError(null);
+    try {
+      const res = await apiFetch<McpSettings>("/user/mcp/tool-calling", {
+        method: "PUT",
+        body: JSON.stringify({ enabled: next }),
+      });
+      setToolCalling(res.tool_calling ?? next);
+      success(
+        next
+          ? "Tool calling enabled — enhanced answers with tools."
+          : "Tool calling disabled — fast pipeline answers.",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update tool calling");
+    } finally {
+      setTogglingToolCalling(false);
     }
   };
 
@@ -129,7 +162,14 @@ export default function SettingsPage() {
         body: JSON.stringify({ enabled: next }),
       });
       setEnabled(res.enabled);
-      success(res.enabled ? "MCP usage enabled" : "MCP usage disabled");
+      setToolCalling(res.tool_calling ?? true);
+      success(
+        res.enabled
+          ? (res.embeddings_synced === false
+              ? "Enabled, but tool preparation failed — re-toggle to retry."
+              : "Tool calling enabled — your integrations are ready.")
+          : "Tool calling disabled — answers now use the fast pipeline.",
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update MCP usage");
     } finally {
@@ -153,19 +193,52 @@ export default function SettingsPage() {
         <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
       </div>
       <p className="mt-1 text-sm text-zinc-500">
-        Personal integrations for your account.
+        Tool calling and personal integrations for your account.
       </p>
+
+      <section className="mt-6 rounded-2xl border border-zinc-200/70 bg-white p-5 shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800 dark:border-zinc-700">
+        <h2 className="flex items-center gap-2 text-base font-semibold">
+          <Sparkles className="size-4 text-zinc-400" />
+          Tool calling
+        </h2>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+          {toolCalling
+            ? "Enhanced answers: Dox decides when to search, query workspace records, compare versions, or use your integrations. Slower but smarter."
+            : "Fast answers: direct retrieval and generation. Document search still works; tool-based features (integrations, records, version comparison) are unavailable."}
+        </p>
+        <button
+          onClick={() => toggleToolCalling(!toolCalling)}
+          disabled={togglingToolCalling}
+          aria-pressed={toolCalling}
+          className={`mt-3 flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed ${
+            toolCalling
+              ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-400"
+              : "border-zinc-200 bg-zinc-50 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700/60 dark:hover:bg-zinc-800 dark:bg-zinc-800/50"
+          }`}
+        >
+          {togglingToolCalling ? (
+            <Loader2 className="size-3.5 animate-spin" />
+          ) : toolCalling ? (
+            <ToggleRight className="size-4" />
+          ) : (
+            <ToggleLeft className="size-4" />
+          )}
+          {togglingToolCalling ? "Switching…" : toolCalling ? "Tool calling on" : "Tool calling off"}
+        </button>
+      </section>
 
       <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800 dark:border-zinc-700">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-4 dark:border-zinc-800/70">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Plug className="size-4 text-zinc-400" />
-              MCP servers
+              Integrations (MCP servers)
             </h2>
             <p className="mt-0.5 text-xs text-zinc-500">
               Connect remote MCP (Model Context Protocol) servers. Their tools become
               available to Dox in all your conversations, across every workspace.
+              Saving or toggling prepares the tool catalogue (a brief spinner —
+              stay on this page until it completes).
             </p>
           </div>
           <button
@@ -186,7 +259,11 @@ export default function SettingsPage() {
             ) : (
               <ToggleLeft className="size-4" />
             )}
-            {enabled ? "MCP enabled" : "MCP disabled"}
+            {toggling
+              ? "Preparing tools… stay on this page"
+              : enabled
+                ? "Integrations enabled"
+                : "Integrations disabled"}
           </button>
         </div>
 
@@ -194,7 +271,7 @@ export default function SettingsPage() {
           <div className="flex items-center justify-between">
             <label htmlFor="mcp-config" className="text-sm font-medium">
               Configuration
-              <span className="ml-2 text-xs font-normal text-zinc-4000">
+              <span className="ml-2 text-xs font-normal text-zinc-400">
                 Claude-style · one config per account · HTTP/SSE servers only
               </span>
             </label>
@@ -227,7 +304,7 @@ export default function SettingsPage() {
             </p>
           )}
           <div className="flex items-center justify-between gap-3 pt-1">
-            <p className="text-[11px] text-zinc-4000">
+            <p className="text-[11px] text-zinc-400">
               Saving replaces your previous configuration. Use the toggle to turn MCP
               tool access on or off account-wide without deleting the config.
             </p>

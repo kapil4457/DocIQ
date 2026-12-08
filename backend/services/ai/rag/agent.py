@@ -782,7 +782,7 @@ _AGENT_SYSTEM = (
     "- The message is purely conversational (greeting, small talk, thanks, "
     "or a question about your identity) → reply_conversationally.\n"
     "\n"
-    "Search discipline: before the FIRST search, resolve the message's "
+    "Search discipline: prefer ONE broad, well-worded search over several narrow ones — each additional search costs the user time. Before the FIRST search, resolve the message's "
     "references against the conversation history (recent turns plus the "
     "summary of earlier conversation) — pronouns, 'it/that/they', and "
     "phrases like 'the same' or 'what you mentioned' must become the "
@@ -981,6 +981,7 @@ class AgenticRagService:
         followup_hint: str | None = None,
         mcp_bridge=None,
         mcp_tool_query: str | None = None,
+        query_embedding_seed: list[float] | None = None,
         on_event=None,
         on_token=None,
     ) -> AgentTurnResult:
@@ -1126,6 +1127,15 @@ class AgenticRagService:
                 if followup_hint
                 else (query or standalone)
             )
+        if (
+            mcp_bridge is not None
+            and query_embedding_seed
+            and tool_query.strip() == (query or standalone).strip()
+        ):
+            # Reuse the semantic-cache probe's query vector for MCP tool
+            # selection — identical text, so the vector is valid — saving one
+            # provider round-trip per turn.
+            mcp_bridge._seed_query_embedding = query_embedding_seed
 
         iteration = 0
         _emit("Analyzing your question", (query or standalone)[:100])
@@ -1361,6 +1371,41 @@ class AgenticRagService:
                             # pure-inventory turn must never end in not-found.
                             final_answer = _render_document_list(list_docs_state)
                             final_nos = set()
+                        break
+
+                    # Plain-text answers backed by EXECUTED non-document
+                    # evidence (SQL, inventory, runtime, diff, MCP) are
+                    # accepted directly with auto-attribution — identical
+                    # semantics to what the submit_answer gate already
+                    # accepts, one round earlier. Bouncing them costs a FULL
+                    # re-generation (the 23.5s + 7.7s double-generation
+                    # pattern in the latency logs). Guards: substantial
+                    # length (rejects stray "Understood" acknowledgments),
+                    # not pure not-found (that protocol runs above), no
+                    # document search executed (content questions must
+                    # search), and no citations in the pool (a document
+                    # answer must cite; here there is nothing to cite).
+                    if (
+                        not pool._order
+                        and not document_search_executed
+                        and not _is_pure_not_found(raw)
+                        and len(raw) >= 25
+                        and evidence_by_call_id
+                    ):
+                        attribution = {
+                            call_id
+                            for call_id, record in evidence_by_call_id.items()
+                            if (
+                                record["evidence_type"] != "document_search"
+                                and record["execution_status"] in {"success", "empty"}
+                                and not record.get("duplicate_of")
+                            )
+                        }
+                        requested_evidence_ids = set(attribution)
+                        final_answer, final_nos = self._strip_and_validate(raw, pool)
+                        if not requested_evidence_ids and not final_nos:
+                            degraded = True
+                        _emit("Composing the answer")
                         break
 
                     # Plain-text answers that carry VALID citation markers
@@ -2125,17 +2170,13 @@ class AgenticRagService:
                         )
                     }
                     invalid_evidence_ids = requested_evidence_ids - valid_evidence_ids
-                    if len(requested_evidence_ids) != len(raw_evidence_ids) or invalid_evidence_ids:
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "content": (
-                                "Error: evidence_call_ids may contain only successful or "
-                                "empty non-document evidence tool_call_id values from this turn. "
-                                "Valid IDs: " + json.dumps(sorted(valid_evidence_ids))
-                            ),
-                        })
-                        continue
+                    if invalid_evidence_ids:
+                        # FILTER, not reject: a malformed id costs the model a
+                        # full regeneration round (the double-submit pattern in
+                        # the latency logs). Keep the valid ids — attribution
+                        # stays honest because only valid ids are kept — and
+                        # proceed.
+                        requested_evidence_ids = requested_evidence_ids & valid_evidence_ids
 
                     # not-found check runs on the RAW arg: the "pure" test
                     # requires absence of [n] markers, so it must run before

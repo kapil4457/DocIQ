@@ -273,7 +273,13 @@ def save_mcp_config(db: Session, user: User, raw: str | dict[str, Any]) -> dict[
     # the DB never stores credential plaintext.
     user.mcp_config = _encrypt_config_headers(parsed.sanitized())
     db.commit()
-    return get_mcp_settings(db, user)
+    synced = True
+    if user.mcp_enabled:
+        # Synchronous sync: the UI shows a spinner ("stay on this page")
+        # while this runs. Discovery is internally parallel across servers;
+        # embedding is ONE batched call per sync.
+        synced = sync_user_tool_embeddings(db, user)
+    return {**get_mcp_settings(db, user), "embeddings_synced": synced}
 
 
 def set_mcp_enabled(db: Session, user: User, enabled: bool) -> dict[str, Any]:
@@ -283,7 +289,100 @@ def set_mcp_enabled(db: Session, user: User, enabled: bool) -> dict[str, Any]:
         raise BadRequestError("Save an MCP configuration before enabling it")
     user.mcp_enabled = enabled
     db.commit()
-    return get_mcp_settings(db, user)
+    synced = True
+    if enabled:
+        # Re-toggle is the ONLY refresh mechanism (by design — see the
+        # McpToolEmbedding model contract): reconcile embeddings with the
+        # server's current catalogue via SHA-diff. Synchronous for the
+        # spinner UX; discovery is parallel, embedding is one batch.
+        synced = sync_user_tool_embeddings(db, user)
+    return {**get_mcp_settings(db, user), "embeddings_synced": synced}
+
+
+def sync_user_tool_embeddings(db: Session, user: User) -> bool:
+    """SHA-diff sync of the persistent MCP tool embeddings for one user.
+
+    Stages (each already maximal for its dependency chain):
+      1. Catalogue discovery — build_mcp_bridge connects to all servers in
+         PARALLEL (internal ThreadPoolExecutor); the catalogue cache makes
+         repeat saves near-instant.
+      2. Diff — per-tool description SHA vs stored rows: new/changed tools
+         embed in ONE batch call (embedding depends on discovery's output,
+         so it cannot start before stage 1 completes).
+      3. Persist — upsert deltas, prune removed tools/servers, prune rows
+         under a stale model name.
+
+    Best-effort: failures are logged and leave previous rows intact.
+    Returns True when the sync completed (including 'nothing to do')."""
+    from services.mcp_tool_embeddings import sync_tool_embeddings
+    from services.mcp_gateway import build_mcp_bridge
+    from services.ai.config import get_ai_config
+    from services.ai.gateways.registry import build_generation_gateway
+
+    try:
+        config = get_active_mcp_config(user)
+        if config is None:
+            return True  # nothing configured — vacuously synced
+        ai_config = get_ai_config()
+        gateway = build_generation_gateway()
+        bridge = build_mcp_bridge(
+            config,
+            connect_timeout=ai_config.mcp_connect_timeout,
+            tool_timeout=ai_config.mcp_tool_timeout,
+            max_tools=ai_config.mcp_max_tools,
+            policy=ai_config.mcp_tool_policy,
+            cache_key=str(user.id),
+            read_only_tool_allowlist=ai_config.mcp_read_only_tool_allowlist,
+            read_only_unannotated_tool_allowlist=(
+                ai_config.mcp_read_only_unannotated_tool_allowlist
+            ),
+            catalog_ttl_seconds=ai_config.mcp_catalog_ttl_seconds,
+        )
+        try:
+            # bridge.entries carry FULL descriptions + openai_name —
+            # routing_catalog() truncates descriptions to 160 chars, which
+            # would make stored SHAs mismatch the runtime's full-text hashes.
+            active_servers = {spec.name for spec in config.servers}
+            entries = [e for e in bridge.entries if e.get("server") in active_servers]
+            embed_batch_fn = (
+                lambda texts: gateway.embed_batch(
+                    texts, model=None,
+                    timeout=ai_config.embedding_timeout,
+                    dimensions=ai_config.embedding_dimensions,
+                )
+            )
+            embed_fn = (
+                lambda text: gateway.embed_query(
+                    text, model=None,
+                    timeout=ai_config.embedding_timeout,
+                    dimensions=ai_config.embedding_dimensions,
+                )
+            )
+            sync_tool_embeddings(
+                db,
+                user_id=user.id,
+                entries=entries,
+                embed_fn=embed_fn,
+                embed_batch_fn=embed_batch_fn,
+                model_name=ai_config.embedding_model,
+                active_servers=active_servers,
+            )
+            return True
+        finally:
+            bridge.close()
+    except Exception:  # noqa: BLE001 — best-effort; embeddings stay at previous state
+        logger.warning("MCP tool-embedding sync failed for user %s", user.id, exc_info=True)
+        return False
+
+
+def set_tool_calling(db: Session, user: User, enabled: bool) -> dict[str, Any]:
+    """Tool-calling toggle (settings page): ON = the agentic tool loop; OFF =
+    the fast retrieval→generate pipeline. Flipping this NEVER touches MCP
+    tool embeddings (they belong to the catalogue, not the mode) — by
+    design, toggling is free and instant."""
+    user.tool_calling_enabled = bool(enabled)
+    db.commit()
+    return {**get_mcp_settings(db, user), "tool_calling": bool(user.tool_calling_enabled)}
 
 
 def get_active_mcp_config(user: User) -> McpConfig | None:
