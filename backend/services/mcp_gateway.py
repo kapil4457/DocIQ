@@ -218,10 +218,37 @@ class McpToolBridge:
         cancel_event=None,
     ) -> None:
         # entries: [{"openai_name", "server", "tool", "description", "input_schema"}]
-        self.entries = entries
+        # Collision fail-closed: two distinct raw identities must never
+        # share an OpenAI name (a shared name would silently alias one
+        # tool's dispatch to another). Names carry a raw-identity digest so
+        # this is defensive — but if a duplicate still appears, the
+        # conflicting name is dropped from the surface entirely.
+        by_identity: dict[tuple[str, str], dict[str, Any]] = {}
+        seen_names: dict[str, tuple[str, str]] = {}
+        conflicting: set[str] = set()
+        for entry in entries:
+            identity = (str(entry.get("server") or ""), str(entry.get("tool") or ""))
+            name = entry.get("openai_name")
+            if name in seen_names and seen_names[name] != identity:
+                conflicting.add(name)
+            seen_names[name] = identity
+            by_identity.setdefault(identity, entry)
+        kept: list[dict[str, Any]] = [
+            entry
+            for entry in by_identity.values()
+            if entry.get("openai_name") not in conflicting
+        ]
+        if conflicting:
+            logger.warning(
+                "MCP tool name collision — dropping conflicting entries %s "
+                "(names must be unique per raw server/tool identity)",
+                sorted(conflicting),
+            )
+        self.entries = kept
+        self.catalog_truncated = False
         self._clients = list(clients)
         self._clients_by_server: dict[str, McpServerClient] = {}
-        for entry in entries:
+        for entry in kept:
             client = entry.get("client")
             if client is not None:
                 self._clients_by_server[entry["server"]] = client
@@ -234,7 +261,7 @@ class McpToolBridge:
         # this bridge opens (discovery and lazy per-server reconnects).
         self._deadline = deadline
         self._cancel_event = cancel_event
-        self._by_name = {e["openai_name"]: e for e in entries}
+        self._by_name = {e["openai_name"]: e for e in kept}
         self._validated_tools = set(discovered_tools or ())
         self._validated_tools.update(
             name for name, entry in self._by_name.items() if entry.get("client") is not None
@@ -553,12 +580,19 @@ class McpToolBridge:
 
 
 def _openai_tool_name(server: str, tool: str) -> str:
-    """Sanitized, collision-safe OpenAI function name for an MCP tool.
-    OpenAI requires ^[A-Za-z0-9_-]{1,64}$ — long names get a hash suffix."""
+    """Sanitized, collision-proof OpenAI function name for an MCP tool.
+
+    OpenAI requires ^[A-Za-z0-9_-]{1,64}$. Sanitization alone is NOT
+    uniqueness: ("a", "b_c") and ("a_b", "c") both sanitize to
+    "mcp_a_b_c", and a shared name would silently alias two different
+    tools. Every name therefore carries a short digest of the RAW
+    (server, tool) identity — two different tools can never share an
+    OpenAI name. Long names truncate before the digest, staying within
+    the 64-character cap."""
     base = _OPENAI_NAME_RE.sub("_", f"mcp_{server}_{tool}").strip("_-")
-    if len(base) <= _MAX_OPENAI_NAME:
-        return base
-    digest = hashlib.sha1(base.encode()).hexdigest()[:8]
+    digest = hashlib.sha1(f"{server}\x00{tool}".encode("utf-8")).hexdigest()[:8]
+    if len(base) <= _MAX_OPENAI_NAME - 9:
+        return f"{base}_{digest}"
     return f"{base[: _MAX_OPENAI_NAME - 9]}_{digest}"
 
 
@@ -711,6 +745,10 @@ def build_mcp_bridge(
     failures: list[str] = []
     discovery_targets: list[tuple[McpServerSpec, tuple[str, str] | None]] = []
     ordered_specs = sorted(config.servers, key=lambda item: item.name.casefold())
+    # Set when the catalogue stops early (tool cap reached on either the
+    # cached or the discovered path) — a partial catalogue must never be
+    # treated as a complete basis for pruning stored per-tool embeddings.
+    stop_discovery = False
 
     for spec in ordered_specs:
         key = (
@@ -730,6 +768,9 @@ def build_mcp_bridge(
             entries.extend(cached[:max(0, max_tools - len(entries))])
             logger.debug("MCP tool catalogue cache hit for server %r", spec.name)
             if len(entries) >= max_tools:
+                # The cached path stopped at the tool cap too: remaining
+                # servers' tools were never added — the catalogue is partial.
+                stop_discovery = True
                 break
             continue
         cached_failure = _cached_discovery_failure(key) if key is not None else None
@@ -773,7 +814,6 @@ def build_mcp_bridge(
                 client.close()
 
     worker_count = max(1, min(_MCP_DISCOVERY_WORKERS, len(discovery_targets)))
-    stop_discovery = False
     for offset in range(0, len(discovery_targets), worker_count):
         batch = discovery_targets[offset:offset + worker_count]
         try:
@@ -874,7 +914,7 @@ def build_mcp_bridge(
             "; ".join(failures) if failures else "none",
         )
 
-    return McpToolBridge(
+    bridge = McpToolBridge(
     entries=entries,
     clients=clients,
     failures=failures,
@@ -892,6 +932,11 @@ def build_mcp_bridge(
     deadline=deadline,
     cancel_event=cancel_event,
     )
+    # Flag for downstream reconciliation (tool-embedding sync): a catalogue
+    # that stopped at the tool cap is PARTIAL — pruning stored rows against
+    # it would delete embeddings of tools that were simply never reached.
+    bridge.catalog_truncated = stop_discovery
+    return bridge
 
 
 class McpBridgeLease:

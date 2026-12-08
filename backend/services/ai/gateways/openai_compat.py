@@ -387,5 +387,6 @@ def _parse(body: Any, *, elapsed_ms: int, provider: str,
         total_tokens=usage.get("total_tokens"),
         provider=provider,
         tool_calls=tool_calls,
+        finish_reason=finish_reason if isinstance(finish_reason, str) else None,
         raw={"finish_reason": finish_reason, "latency_ms": elapsed_ms},
     )

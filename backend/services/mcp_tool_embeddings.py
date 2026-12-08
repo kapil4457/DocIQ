@@ -10,15 +10,22 @@ Contract (explicitly NOT a cache — see database/models/mcp_tool_embedding.py):
   fallback is a pure DB read (`load_tool_embeddings`).
 
 The sync is best-effort: failures are logged and leave the previous rows
-intact (stale-but-valid embeddings are strictly better than none).
+intact (stale-but-valid embeddings are strictly better than none). The
+returned ``EmbeddingSyncOutcome`` reports the REAL result — a sync whose
+embedding call failed, whose vectors were malformed, or whose commit
+failed is NOT successful, and a caller holding a partial catalogue must
+pass ``prune_allowed=False`` so rows for tools it simply never saw are
+never deleted.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import threading
 import uuid
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from sqlalchemy import delete, select
@@ -29,6 +36,27 @@ from database.models.mcp_tool_embedding import McpToolEmbedding
 logger = logging.getLogger("app.mcp.tool_embeddings")
 
 _SYNC_LOCK = threading.Lock()  # one sync at a time per process (they are rare)
+
+# A returned batch must carry exactly one vector per text, every vector
+# non-empty, finite and dimensionally consistent — anything else is a
+# failed sync (rows stay at their previous state), never a partial write.
+_MAX_VECTOR_DIMENSION = 16_384
+
+
+@dataclass(frozen=True)
+class EmbeddingSyncOutcome:
+    """Real result of one catalogue sync, for logging and reporting."""
+
+    ok: bool
+    embedded: int = 0
+    unchanged: int = 0
+    pruned: int = 0
+    pruned_allowed: bool = True
+    error: str | None = None
+    counters: dict[str, int] = field(default_factory=dict)
+
+    def as_counters(self) -> dict[str, int]:
+        return dict(self.counters)
 
 
 def _sha_of(entry: dict[str, Any]) -> str:
@@ -55,6 +83,29 @@ def load_tool_embeddings(
     return {name: list(vec) for name, vec in rows}
 
 
+def _vectors_are_valid(vectors: list[list[float]], expected: int) -> str | None:
+    """Return a failure reason when a provider batch is unusable."""
+    if len(vectors) != expected:
+        return f"batch returned {len(vectors)} vectors for {expected} inputs"
+    dimension: int | None = None
+    for vector in vectors:
+        if not isinstance(vector, (list, tuple)) or not vector:
+            return "batch returned an empty vector"
+        if len(vector) > _MAX_VECTOR_DIMENSION:
+            return f"batch returned a {len(vector)}-dimension vector"
+        if dimension is None:
+            dimension = len(vector)
+        elif len(vector) != dimension:
+            return "batch returned vectors of inconsistent dimension"
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            for value in vector
+        ):
+            return "batch returned non-finite or non-numeric components"
+    return None
+
+
 def sync_tool_embeddings(
     db: Session,
     *,
@@ -64,22 +115,19 @@ def sync_tool_embeddings(
     embed_batch_fn: Callable[[list[str]], list[list[float]]] | None,
     model_name: str,
     active_servers: set[str],
-) -> dict[str, int]:
+    prune_allowed: bool = True,
+) -> EmbeddingSyncOutcome:
     """SHA-diff sync for one user's whole MCP catalogue.
 
     entries: the discovered catalogue entries (all servers), each with
       openai_name / server / tool / description.
     active_servers: the servers present in the user's CURRENT config —
       rows belonging to servers absent from this set are pruned.
-    Returns counters for logging.
-
-    Steps:
-      1. Load existing rows (user, model).
-      2. Diff per (server, openai_name) on description SHA:
-         - missing or changed -> embed (one batch for all deltas)
-         - present -> untouched (never expires, never re-embedded)
-      3. Prune: tools removed from the catalog, tools of servers no longer
-         in the config, and all rows under a stale model_name.
+    prune_allowed: pass False when the catalogue may be PARTIAL (a server
+      failed discovery, or the tool cap stopped enumeration). Pruning is
+      then skipped — deleting rows for tools the catalogue never saw would
+      destroy valid embeddings — while embedding deltas stays safe.
+    Returns the real outcome: ok is True only when nothing failed.
     """
     with _SYNC_LOCK:
         stats = {"embedded": 0, "unchanged": 0, "pruned": 0}
@@ -91,7 +139,9 @@ def sync_tool_embeddings(
             ).scalars().all()
         except Exception:  # noqa: BLE001 — best-effort sync
             logger.warning("Tool-embedding sync: failed to read existing rows", exc_info=True)
-            return stats
+            return EmbeddingSyncOutcome(
+                ok=False, error="failed to read existing rows", counters=stats
+            )
 
         by_key = {(r.server, r.openai_name): r for r in existing}
         wanted_keys: set[tuple[str, str]] = set()
@@ -111,23 +161,41 @@ def sync_tool_embeddings(
                     continue
                 deltas.append((row, entry, sha))  # description changed -> re-embed
             else:
-                deltas.append((None, entry, sha))  # new tool
+                deltas.append((None, entry, sha))  # new tool (or stale model row)
 
-        # Prune: rows not present in the current catalogue or model.
-        prunable = []
-        for key, row in by_key.items():
-            if row.model_name != model_name or key not in wanted_keys:
-                prunable.append(row)
-        for row in prunable:
-            db.delete(row)
-            stats["pruned"] += 1
+        # Prune ONLY against a catalogue that is known to be complete: rows
+        # not present in the current catalogue, tools of servers no longer
+        # in the config, and all rows under a stale model_name.
+        if prune_allowed:
+            prunable = []
+            for key, row in by_key.items():
+                if row.model_name != model_name or key not in wanted_keys:
+                    prunable.append(row)
+            for row in prunable:
+                db.delete(row)
+                stats["pruned"] += 1
 
         if not deltas:
             try:
                 db.commit()
             except Exception:  # noqa: BLE001
                 db.rollback()
-            return stats
+                logger.warning("Tool-embedding sync: commit failed", exc_info=True)
+                return EmbeddingSyncOutcome(
+                    ok=False, error="commit failed", counters=stats
+                )
+            logger.info(
+                "MCP tool-embedding sync: embedded=%d unchanged=%d pruned=%d",
+                stats["embedded"], stats["unchanged"], stats["pruned"],
+            )
+            return EmbeddingSyncOutcome(
+                ok=True,
+                embedded=stats["embedded"],
+                unchanged=stats["unchanged"],
+                pruned=stats["pruned"],
+                pruned_allowed=prune_allowed,
+                counters=stats,
+            )
 
         try:
             texts = [f"{e['tool']}: {e['description']}" for _, e, _ in deltas]
@@ -136,9 +204,17 @@ def sync_tool_embeddings(
             else:
                 vectors = [embed_fn(t) for t in texts]
         except Exception as exc:  # noqa: BLE001 — keep previous rows intact
-            logger.warning("Tool-embedding sync: batch embed failed (%s); rows unchanged", exc)
             db.rollback()
-            return stats
+            logger.warning("Tool-embedding sync: batch embed failed (%s); rows unchanged", exc)
+            return EmbeddingSyncOutcome(
+                ok=False, error=f"batch embed failed: {exc}", counters=stats
+            )
+
+        invalid = _vectors_are_valid(vectors, len(deltas))
+        if invalid is not None:
+            db.rollback()
+            logger.warning("Tool-embedding sync: %s; rows unchanged", invalid)
+            return EmbeddingSyncOutcome(ok=False, error=invalid, counters=stats)
 
         for (row, entry, sha), vector in zip(deltas, vectors):
             if row is None:
@@ -172,7 +248,17 @@ def sync_tool_embeddings(
         except Exception:  # noqa: BLE001 — previous rows stay intact
             db.rollback()
             logger.warning("Tool-embedding sync: commit failed; rows unchanged", exc_info=True)
-        return stats
+            return EmbeddingSyncOutcome(
+                ok=False, error="commit failed", counters=stats
+            )
+        return EmbeddingSyncOutcome(
+            ok=True,
+            embedded=stats["embedded"],
+            unchanged=stats["unchanged"],
+            pruned=stats["pruned"],
+            pruned_allowed=prune_allowed,
+            counters=stats,
+        )
 
 
 def prune_all_for_user(db: Session, *, user_id: uuid.UUID) -> int:

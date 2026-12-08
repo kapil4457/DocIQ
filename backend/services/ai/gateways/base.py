@@ -26,6 +26,10 @@ class GenerationResult:
     # Future MCP: list of tool_call dicts the model requested.
     # None when the model answered directly.
     tool_calls: list[dict[str, Any]] | None = None
+    # Provider stop reason ("stop", "length", ...). A tool-call response
+    # with finish_reason="length" was truncated mid-call and must never be
+    # dispatched — the typed tool boundary rejects it.
+    finish_reason: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 

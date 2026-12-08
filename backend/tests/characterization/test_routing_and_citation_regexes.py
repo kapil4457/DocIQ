@@ -35,16 +35,9 @@ from services.ai.rag import answer as ans  # noqa: E402
 from services.ai.rag.agent import (  # noqa: E402
     AgenticRagService,
     _clean_about,
-    _evidence_result_state,
     _answer_refs_runtime,
-    _parse_tool_args,
-    _repair_truncated_json,
 )
 import services.mcp_gateway as mcp_gateway  # noqa: E402
-
-
-def _tc(arguments) -> dict:
-    return {"function": {"name": "submit_answer", "arguments": arguments}}
 
 
 class TestGuardsIntentFixtures(unittest.TestCase):
@@ -229,44 +222,13 @@ class TestAgentRegexFixtures(unittest.TestCase):
             "The acme wiki mentions X", {"acme", "wiki"}))
         self.assertFalse(_answer_refs_runtime("nothing here", {"acme", "wiki"}))
 
-    # agent.py:201-328 — partial JSON decoding/repair, frozen as-is. The
-    # desired rejection behavior is an xfail in the defect regression suite.
-    def test_truncated_json_repair_current_behavior(self):
-        # FROZEN DEFECT: truncated (finish_reason=length) arguments are
-        # closed into executable dicts and reported well_formed=True.
-        self.assertEqual(
-            _parse_tool_args(_tc('{"query": "notice perio')),
-            ({"query": "notice perio"}, True),
-        )
-        self.assertEqual(
-            _parse_tool_args(_tc('{"query": "x", "ids": [1, 2')),
-            ({"query": "x", "ids": [1, 2]}, True),
-        )
-        # Mid-value truncation cannot be repaired (well_formed=False).
-        self.assertEqual(_parse_tool_args(_tc('{"query":')), ({}, False))
-        # Non-dict JSON is rejected.
-        self.assertEqual(_parse_tool_args(_tc('"just a string"')), ({}, False))
-        # Unrepairable garbage returns None.
-        self.assertIsNone(_repair_truncated_json("this is not json at all"))
-        self.assertEqual(_repair_truncated_json('{"a": {"b": [1, {"c": "x"'),
-                         {"a": {"b": [1, {"c": "x"}]}})
-
-    # agent.py:174-199 — evidence status inferred from rendered strings.
-    def test_evidence_result_state_sniffing(self):
-        self.assertEqual(_evidence_result_state("search_documents", "Error: search failed"),
-                         ("failed", False))
-        self.assertEqual(_evidence_result_state("query_data", "0 rows returned"),
-                         ("empty", False))
-        self.assertEqual(_evidence_result_state("search_documents", "3 new source(s) found: ..."),
-                         ("success", True))
-        # FROZEN DEFECT: any occurrence of the exact token '"error"' — even
-        # a null error field in an otherwise SUCCESSFUL JSON result — is
-        # classified as a failure by the string sniffer.
-        self.assertEqual(
-            _evidence_result_state("query_data",
-                                    '{"error": null, "columns": ["region"], "rows": 1}'),
-            ("failed", False),
-        )
+    # agent.py's former partial-JSON repair (201-328) and evidence-status
+    # string sniffing (174-199) were REMOVED with the typed execution
+    # boundary: arguments are parsed strictly (rejection, never repair) and
+    # evidence status is declared by ToolResult at execution time. The
+    # fixed-behavior tests live in
+    # tests/characterization/test_known_defect_regressions.py and the
+    # boundary suite tests/test_tool_execution_boundary.py.
 
 
 class TestAnswerRegexFixtures(unittest.TestCase):

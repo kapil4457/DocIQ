@@ -62,11 +62,18 @@ class TestSelectInto(unittest.TestCase):
         ok = validate_sql(
             "SELECT name FROM scoped_users UNION ALL SELECT name FROM scoped_organization"
         )
-        self.assertIn("LIMIT 50", ok)
+        # One row BEYOND the cap is fetched to prove truncation truthfully.
+        self.assertIn("LIMIT 51", ok)
 
     def test_plain_select_allowed(self):
         ok = validate_sql("SELECT name, role FROM scoped_users")
-        self.assertIn("LIMIT 50", ok)
+        self.assertIn("LIMIT 51", ok)
+
+    def test_uuid_max_guides_chronological_ordering(self):
+        with self.assertRaises(SqlToolError) as ctx:
+            validate_sql("SELECT MAX(id) FROM scoped_users")
+        self.assertIn("ORDER BY created_at DESC LIMIT 1", str(ctx.exception))
+        self.assertNotIn("ORDER BY id DESC", str(ctx.exception))
 
     def test_side_effecting_functions_rejected(self):
         # A SELECT can call functions with side effects — the validator must
@@ -86,7 +93,16 @@ class TestSelectInto(unittest.TestCase):
             "SELECT count(*), coalesce(max(created_at), now()), "
             "date_trunc('day', created_at), upper(name) FROM scoped_documents"
         )
-        self.assertIn("LIMIT 50", ok)
+        self.assertIn("LIMIT 51", ok)
+
+
+class TestTruthfulTruncation(unittest.TestCase):
+    """The 51st row exists only to prove the result was cut: row-count
+    truncation must be reported, never silently dropped."""
+
+    def test_wrapper_fetches_one_row_beyond_the_cap(self):
+        ok = validate_sql("SELECT id FROM scoped_users")
+        self.assertIn("LIMIT 51", ok)
 
 
 if __name__ == "__main__":

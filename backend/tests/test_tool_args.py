@@ -1,86 +1,83 @@
-"""Unit tests for tool-call argument parsing.
+"""Unit tests for the strict tool-call argument boundary.
 
-Well-formed payloads are the execution contract. The repair helper tested at
-the bottom is legacy: truncated/mid-value arguments are required to be
-rejected before any handler runs. Its mechanics are characterized here only
-for as long as the helper exists; the DESIRED rejection behavior is an xfail
-in ``tests/characterization/test_known_defect_regressions.py``.
+The contract: a tool call's arguments are parsed exactly once as standard
+JSON. Malformed, truncated or non-object payloads are REJECTED before any
+handler runs — there is no repair path (closing truncated arguments would
+fabricate an executable call out of an output-cap truncation).
 """
 
 import unittest
 
-from services.ai.rag.agent import _parse_tool_args, _repair_truncated_json
+from services.tools.contracts import (
+    ErrorType,
+    ToolContractError,
+    parse_tool_arguments,
+)
 
 
-def _tc(arguments) -> dict:
-    return {"function": {"name": "submit_answer", "arguments": arguments}}
+def _tc(arguments, name="submit_answer") -> dict:
+    return {"function": {"name": name, "arguments": arguments}}
 
 
-class TestParseToolArgs(unittest.TestCase):
+class TestParseToolArguments(unittest.TestCase):
     def test_valid_json(self):
-        args, ok = _parse_tool_args(_tc('{"answer": "42%", "source_nos": [1]}'))
-        self.assertTrue(ok)
+        args = parse_tool_arguments(_tc('{"answer": "42%", "source_nos": [1]}'))
         self.assertEqual(args, {"answer": "42%", "source_nos": [1]})
 
     def test_empty_string_is_well_formed_empty(self):
-        args, ok = _parse_tool_args(_tc(""))
-        self.assertTrue(ok)
+        args = parse_tool_arguments(_tc(""))
         self.assertEqual(args, {})
 
     def test_none_arguments(self):
-        args, ok = _parse_tool_args(_tc(None))
-        self.assertTrue(ok)
+        args = parse_tool_arguments(_tc(None))
         self.assertEqual(args, {})
 
     def test_non_string_object_passthrough(self):
-        args, ok = _parse_tool_args(_tc({"answer": "x"}))
-        self.assertTrue(ok)
+        args = parse_tool_arguments(_tc({"answer": "x"}))
         self.assertEqual(args, {"answer": "x"})
 
-    def test_mid_value_cannot_be_repaired(self):
-        args, ok = _parse_tool_args(_tc('{"answer":'))
-        self.assertFalse(ok)
-        self.assertEqual(args, {})
+    def test_non_dict_json_rejected(self):
+        with self.assertRaises(ToolContractError) as raised:
+            parse_tool_arguments(_tc('"just a string"'))
+        self.assertIs(raised.exception.error.type, ErrorType.INVALID_ARGUMENTS)
 
-    def test_non_dict_rejected(self):
-        args, ok = _parse_tool_args(_tc('"just a string"'))
-        self.assertFalse(ok)
-        self.assertEqual(args, {})
+    def test_non_object_json_types_rejected(self):
+        for payload in ("[1, 2]", "42", "true", "null"):
+            with self.assertRaises(ToolContractError):
+                parse_tool_arguments(_tc(payload))
 
+    def test_non_string_non_dict_arguments_rejected(self):
+        with self.assertRaises(ToolContractError):
+            parse_tool_arguments(_tc(["not", "an", "object"]))
 
-class TestLegacyRepairHelper(unittest.TestCase):
-    """Characterizes the repair helper that must leave the execution path.
+    def test_malformed_json_rejected(self):
+        with self.assertRaises(ToolContractError) as raised:
+            parse_tool_arguments(_tc("{not json"))
+        self.assertIs(raised.exception.error.type, ErrorType.INVALID_JSON)
 
-    Closing truncated arguments turns an output-cap truncation into
-    an executable tool call. These are mechanics tests for as long as the
-    helper exists — not an endorsement of accepting truncated calls. The
-    desired contract (rejection) is asserted by the known-defect xfails in
-    ``tests/characterization``. Delete this class together with the helper.
-    """
-
-    def test_truncated_string_value_is_closed(self):
+    def test_truncated_string_value_rejected_not_repaired(self):
         # finish_reason=length mid-string: the common truncation shape.
-        args, ok = _parse_tool_args(_tc('{"answer": "The penalties under clause'))
-        self.assertTrue(ok)
-        self.assertEqual(args.get("answer"), "The penalties under clause")
+        # The partial payload must never be closed into an executable dict.
+        with self.assertRaises(ToolContractError) as raised:
+            parse_tool_arguments(_tc('{"answer": "The penalties under clause'))
+        self.assertIs(raised.exception.error.type, ErrorType.INVALID_JSON)
 
-    def test_truncated_with_open_bracket_is_closed(self):
-        args, ok = _parse_tool_args(_tc('{"answer": "x", "source_nos": [1, 2'))
-        self.assertTrue(ok)
-        self.assertEqual(args.get("source_nos"), [1, 2])
+    def test_truncated_with_open_bracket_rejected_not_repaired(self):
+        with self.assertRaises(ToolContractError) as raised:
+            parse_tool_arguments(_tc('{"answer": "x", "source_nos": [1, 2'))
+        self.assertIs(raised.exception.error.type, ErrorType.INVALID_JSON)
 
-    def test_trailing_escaped_quote_is_closed(self):
-        # a dangling backslash-escaped quote closes into a valid string
-        args, ok = _parse_tool_args(_tc('{"answer": "say \\"'))
-        self.assertTrue(ok)
-        self.assertEqual(args.get("answer"), 'say "')
+    def test_truncated_mid_value_rejected(self):
+        with self.assertRaises(ToolContractError):
+            parse_tool_arguments(_tc('{"answer":'))
 
-    def test_nested_structures_are_closed(self):
-        repaired = _repair_truncated_json('{"a": {"b": [1, {"c": "x"')
-        self.assertEqual(repaired, {"a": {"b": [1, {"c": "x"}]}})
-
-    def test_garbage_is_not_repaired(self):
-        self.assertIsNone(_repair_truncated_json("this is not json at all"))
+    def test_error_names_the_tool(self):
+        try:
+            parse_tool_arguments(_tc("{bad", name="search_documents"))
+        except ToolContractError as exc:
+            self.assertEqual(exc.tool, "search_documents")
+        else:
+            self.fail("expected ToolContractError")
 
 
 if __name__ == "__main__":

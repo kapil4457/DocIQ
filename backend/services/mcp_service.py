@@ -295,8 +295,16 @@ def sync_user_tool_embeddings(db: Session, user: User) -> bool:
       3. Persist — upsert deltas, prune removed tools/servers, prune rows
          under a stale model name.
 
+    Completeness gates (never prune against a partial catalogue, never
+    report success for a partial or failed sync):
+      - any per-server discovery failure -> the sync is skipped entirely;
+        rows stay at their previous state and False is returned;
+      - a catalogue that stopped at the tool cap -> deltas are embedded
+        but pruning is disabled and False is returned.
+
     Best-effort: failures are logged and leave previous rows intact.
-    Returns True when the sync completed (including 'nothing to do')."""
+    Returns True ONLY when the sync completed cleanly (including
+    'nothing to do')."""
     from services.mcp_tool_embeddings import sync_tool_embeddings
     from services.mcp_gateway import build_mcp_bridge
     from services.ai.config import get_ai_config
@@ -322,6 +330,16 @@ def sync_user_tool_embeddings(db: Session, user: User) -> bool:
             catalog_ttl_seconds=ai_config.mcp_catalog_ttl_seconds,
         )
         try:
+            if bridge.failures:
+                # PARTIAL discovery: at least one configured server could not
+                # be reached, so the catalogue cannot prove which stored rows
+                # are gone. Embed nothing, prune nothing, report failure.
+                logger.warning(
+                    "MCP tool-embedding sync skipped for user %s — incomplete "
+                    "catalogue (failed servers: %s)",
+                    user.id, "; ".join(bridge.failures),
+                )
+                return False
             # bridge.entries carry FULL descriptions + openai_name —
             # routing_catalog() truncates descriptions to 160 chars, which
             # would make stored SHAs mismatch the runtime's full-text hashes.
@@ -341,7 +359,7 @@ def sync_user_tool_embeddings(db: Session, user: User) -> bool:
                     dimensions=ai_config.embedding_dimensions,
                 )
             )
-            sync_tool_embeddings(
+            outcome = sync_tool_embeddings(
                 db,
                 user_id=user.id,
                 entries=entries,
@@ -349,8 +367,24 @@ def sync_user_tool_embeddings(db: Session, user: User) -> bool:
                 embed_batch_fn=embed_batch_fn,
                 model_name=ai_config.embedding_model,
                 active_servers=active_servers,
+                prune_allowed=not getattr(bridge, "catalog_truncated", False),
             )
-            return True
+            if not outcome.ok:
+                logger.warning(
+                    "MCP tool-embedding sync did not complete for user %s: %s",
+                    user.id, outcome.error,
+                )
+            elif not outcome.pruned_allowed:
+                logger.warning(
+                    "MCP tool-embedding sync for user %s ran without pruning "
+                    "(catalogue stopped at the tool cap); re-save once the "
+                    "catalogue is complete to reconcile removals",
+                    user.id,
+                )
+            # A sync that ran against a PARTIAL catalogue is not a successful
+            # sync: embeddings were refreshed but removals could not be
+            # reconciled, so the saved settings must not report success.
+            return outcome.ok and outcome.pruned_allowed
         finally:
             bridge.close()
     except Exception:  # noqa: BLE001 — best-effort; embeddings stay at previous state

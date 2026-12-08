@@ -29,6 +29,10 @@ import requests
 logger = logging.getLogger("app.services.mcp_client")
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+# Protocol revisions this client can speak. A server negotiating anything
+# else fails the handshake with a clear error instead of limping on with
+# mismatched semantics.
+_SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2025-06-18")
 
 # Hard bounds for one SSE response stream. A server that trickles bytes
 # forever, never terminates its events, or returns an oversized body cannot
@@ -38,6 +42,12 @@ _SSE_MAX_BYTES = 1_000_000
 _SSE_MAX_EVENTS = 5_000
 _SSE_WATCH_INTERVAL = 0.05
 _SESSION_TERMINATE_TIMEOUT = 3.0
+
+# tools/list pagination bounds: a server may page its catalog with
+# nextCursor; both the page count and the aggregate item count are capped
+# so a hostile cursor loop cannot spin the client.
+_TOOLS_LIST_MAX_PAGES = 10
+_TOOLS_LIST_MAX_ITEMS = 256
 
 # Redirect policy:
 #   * NEVER downgrade protocol — an HTTPS endpoint may not redirect to HTTP
@@ -218,13 +228,14 @@ class McpServerClient:
 
     url: str
     headers: dict[str, str]
-    transport: str = "http"  # "http" (streamable) | "sse"
+    transport: str = "http"  # "http" (streamable) | "sse" (rejected at connect)
     connect_timeout: float = 6.0
     call_timeout: float = 30.0
     deadline: float | None = None
     cancel_event: object | None = None
 
     session_id: str | None = None
+    protocol_version: str | None = None
     _next_id: int = 0
     _http: requests.Session | None = None
 
@@ -338,7 +349,9 @@ class McpServerClient:
 
     def _request(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
         """Send a JSON-RPC request and return the `result` object. Raises
-        McpError on protocol errors."""
+        McpError on protocol errors, including a JSON-RPC version/id
+        mismatch: a response that does not answer THIS request (wrong or
+        missing id, non-2.0 version) is never interpreted."""
         self._next_id += 1
         rid = self._next_id
         payload: dict = {"jsonrpc": "2.0", "id": rid, "method": method}
@@ -378,6 +391,13 @@ class McpServerClient:
 
         if not isinstance(msg, dict):
             raise McpError("MCP server returned an unexpected response shape")
+        if msg.get("jsonrpc") != "2.0":
+            raise McpError("MCP server response is not a JSON-RPC 2.0 message")
+        if msg.get("id") != rid:
+            raise McpError(
+                f"MCP server response id mismatch (expected {rid!r}, "
+                f"got {msg.get('id')!r})"
+            )
         if "error" in msg:
             err = msg["error"]
             raise McpError(f"MCP server error {err.get('code')}: {str(err.get('message'))[:200]}")
@@ -386,8 +406,16 @@ class McpServerClient:
         return msg["result"]
 
     def connect(self) -> None:
-        """Resolve the host (SSRF guard) and run the initialize handshake."""
+        """Resolve the host (SSRF guard) and run the initialize handshake
+        with protocol version negotiation. Unsupported transports fail with
+        an explicit error; an unsupported negotiated protocol version fails
+        the handshake rather than proceeding with mismatched semantics."""
         self._raise_if_cancelled()
+        if self.transport == "sse":
+            raise McpError(
+                "The SSE transport is not supported by this client; "
+                "configure the server with the streamable HTTP transport"
+            )
         _assert_public_host(self.url)
         self._http = requests.Session()
         self._next_id = 0
@@ -401,7 +429,19 @@ class McpServerClient:
             },
             timeout=self.connect_timeout,
         )
-        # Server may negotiate a different protocol version — accept it.
+        if not isinstance(result, dict):
+            raise McpError("MCP initialize response is not an object")
+        negotiated = result.get("protocolVersion")
+        if not isinstance(negotiated, str) or not negotiated.strip():
+            raise McpError("MCP server did not negotiate a protocol version")
+        if negotiated not in _SUPPORTED_PROTOCOL_VERSIONS:
+            raise McpError(
+                f"MCP server negotiates unsupported protocol version "
+                f"{negotiated!r} (this client speaks "
+                f"{', '.join(_SUPPORTED_PROTOCOL_VERSIONS)})"
+            )
+        self.protocol_version = negotiated
+        # Handshake completion notification (no response body expected).
         initialized_response, _ = self._post(
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             timeout=self.connect_timeout,
@@ -411,22 +451,44 @@ class McpServerClient:
         return result
 
     def list_tools(self) -> list[dict]:
-        """Return the server's tool list: [{name, description?, inputSchema?}]."""
-        result = self._request("tools/list", {})
-        tools = result.get("tools") if isinstance(result, dict) else None
-        if not isinstance(tools, list):
-            raise McpError("tools/list returned no tool list")
-        cleaned = []
-        for t in tools:
-            if not isinstance(t, dict) or not isinstance(t.get("name"), str):
-                continue
-            cleaned.append(t)
+        """Return the server's tool list: [{name, description?, inputSchema?}].
+
+        Follows the spec's `nextCursor` pagination with hard page and item
+        caps — a server cannot page forever or flood the catalogue."""
+        cleaned: list[dict] = []
+        cursor: str | None = None
+        for _ in range(_TOOLS_LIST_MAX_PAGES):
+            params: dict = {} if cursor is None else {"cursor": cursor}
+            result = self._request("tools/list", params)
+            tools = result.get("tools") if isinstance(result, dict) else None
+            if not isinstance(tools, list):
+                raise McpError("tools/list returned no tool list")
+            for t in tools:
+                if not isinstance(t, dict) or not isinstance(t.get("name"), str):
+                    continue
+                cleaned.append(t)
+            if len(cleaned) >= _TOOLS_LIST_MAX_ITEMS:
+                logger.warning(
+                    "MCP tool catalogue capped at %d items; extra tools ignored",
+                    _TOOLS_LIST_MAX_ITEMS,
+                )
+                break
+            next_cursor = result.get("nextCursor") if isinstance(result, dict) else None
+            if not isinstance(next_cursor, str) or not next_cursor:
+                break
+            cursor = next_cursor
+        else:
+            raise McpError(
+                f"tools/list exceeded {_TOOLS_LIST_MAX_PAGES} pages without terminating"
+            )
         return cleaned
 
     def call_tool(self, name: str, arguments: dict) -> str:
         """Execute a tool. Returns the text content; raises McpToolError when
         the server marks the result as an error (the agent loop surfaces that
-        to the model as a recoverable tool failure)."""
+        to the model as a recoverable tool failure). Structured content
+        (spec: `structuredContent`) is returned as serialized JSON when the
+        server provides no text items."""
         payload_result = self._request("tools/call", {"name": name, "arguments": arguments})
         content = payload_result.get("content") if isinstance(payload_result, dict) else None
         texts: list[str] = []
@@ -436,7 +498,16 @@ class McpServerClient:
                     texts.append(item["text"])
         if payload_result.get("isError"):
             raise McpToolError("\n".join(texts)[:500] or "MCP tool reported an error")
-        return "\n".join(texts) if texts else "(no content returned)"
+        if texts:
+            return "\n".join(texts)
+        structured = (
+            payload_result.get("structuredContent")
+            if isinstance(payload_result, dict)
+            else None
+        )
+        if isinstance(structured, dict):
+            return json.dumps(structured, ensure_ascii=False, default=str)
+        return "(no content returned)"
 
     def close(self) -> None:
         """Terminate the MCP session (protocol-level DELETE where the server

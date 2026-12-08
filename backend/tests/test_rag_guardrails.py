@@ -29,7 +29,6 @@ from services.ai.rag.answer import (
     _is_pure_not_found,
 )
 from services.ai.rag.agent import AgenticRagService
-from services.ai.rag.agent import _partial_json_string
 from services.ai.rag.guards import (
     contains_substantive_question,
     is_greetingish_short,
@@ -152,15 +151,6 @@ class TestIsPureNotFound(unittest.TestCase):
     def test_long_not_found_is_not_pure(self):
         self.assertFalse(_is_pure_not_found("not found in the sources. " + "x" * 400))
 
-    def test_partial_json_answer_decodes_streamed_escapes(self):
-        self.assertEqual(
-            _partial_json_string(
-                '{"answer":"Line one\\nLine two \\"quoted\\"',
-                "answer",
-            ),
-            'Line one\nLine two "quoted"',
-        )
-
     def test_unrelated_answer_is_not_pure(self):
         self.assertFalse(_is_pure_not_found("The notice period is 30 days."))
 
@@ -243,7 +233,10 @@ class TestAgenticLoop(unittest.TestCase):
         gateway = FakeGateway([
             _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
             _result(tool_calls=[
-                _tool_call("ask_user", {"question": "Which fiscal year?"}),
+                _tool_call("ask_user", {
+                    "question": "Which fiscal year?",
+                    "reason": "user_specific_information",
+                }),
                 _tool_call("submit_answer", {"answer": "Overriding answer"}),
             ]),
         ])
@@ -260,6 +253,7 @@ class TestAgenticLoop(unittest.TestCase):
             })]),
             _result(tool_calls=[_tool_call("ask_user", {
                 "question": "Which date range should I use?",
+                "reason": "user_specific_information",
                 "partial_answer": "I found the document record.",
             })]),
         ])

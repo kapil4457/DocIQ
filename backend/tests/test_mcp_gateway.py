@@ -60,15 +60,21 @@ def _bridge(entries=None, failures=None):
 class TestOpenaiToolName(unittest.TestCase):
     """Sanitization/length mechanics.
 
-    Short-name collisions are a known defect tracked by an xfail in
-    tests/characterization; the collision test here covers only long names.
+    Every name carries a digest of the RAW (server, tool) identity, so two
+    different tools can never sanitize to the same OpenAI name (the old
+    ("a", "b_c") vs ("a_b", "c") collision is covered by the fixed-behavior
+    tests in tests/characterization).
     """
 
     def test_simple(self):
-        self.assertEqual(_openai_tool_name("github", "list_prs"), "mcp_github_list_prs")
+        name = _openai_tool_name("github", "list_prs")
+        self.assertTrue(name.startswith("mcp_github_list_prs_"))
+        self.assertRegex(name, r"^mcp_github_list_prs_[0-9a-f]{8}$")
 
     def test_sanitizes_special_chars(self):
-        self.assertEqual(_openai_tool_name("a.b", "x/y"), "mcp_a_b_x_y")
+        name = _openai_tool_name("a.b", "x/y")
+        self.assertTrue(name.startswith("mcp_a_b_x_y_"))
+        self.assertRegex(name, r"^[A-Za-z0-9_-]{1,64}$")
 
     def test_long_name_hashed_within_limit(self):
         name = _openai_tool_name("s" * 40, "t" * 80)
@@ -141,7 +147,9 @@ class TestBuildBridge(unittest.TestCase):
         self.assertTrue(bridge.healthy)
         self.assertEqual(bridge.failures, ["dead: connection refused"])
         # read_only policy: only the annotated read-only tool is exposed
-        self.assertEqual([e["openai_name"] for e in bridge.entries], ["mcp_good_do_thing"])
+        self.assertEqual(
+            [e["tool"] for e in bridge.entries], ["do_thing"]
+        )
         self.assertEqual(len(bridge.openai_tools()), 1)
         self.assertEqual(bridge.openai_tools()[0]["function"]["parameters"]["type"], "object")
 
@@ -294,7 +302,9 @@ class TestBuildBridge(unittest.TestCase):
                 config, cache_key="user-1", read_only_tool_allowlist=allowlist,
             )
             self.assertEqual(calls["connect"], ["alpha", "beta"])
-            self.assertEqual(cached.call("mcp_alpha_get_alpha_record", {}), "record found")
+            exposed_name = cached.entries[0]["openai_name"]
+            self.assertTrue(exposed_name.startswith("mcp_alpha_get_alpha_record_"))
+            self.assertEqual(cached.call(exposed_name, {}), "record found")
             cached.close()
         finally:
             gw.McpServerClient = original
@@ -505,11 +515,19 @@ class TestBuildBridge(unittest.TestCase):
             cached = build_mcp_bridge(
                 config, cache_key="user-1", read_only_tool_allowlist=allowlist,
             )
-            self.assertEqual(cached.call("mcp_store_read", {}), "unexpected")
+            # OpenAI names carry a raw-identity digest — resolve them from
+            # the catalogue rather than hardcoding.
+            name_read = next(
+                e["openai_name"] for e in cached.entries if e["tool"] == "read"
+            )
+            name_other = next(
+                e["openai_name"] for e in cached.entries if e["tool"] == "other"
+            )
+            self.assertEqual(cached.call(name_read, {}), "unexpected")
             state["other_read_only"] = False
             with self.assertRaises(McpToolError):
-                cached.call("mcp_store_other", {})
-            self.assertFalse(cached.knows("mcp_store_other"))
+                cached.call(name_other, {})
+            self.assertFalse(cached.knows(name_other))
             cached.close()
         finally:
             gw.McpServerClient = original
@@ -863,6 +881,7 @@ class TestAgentMcpIntegration(unittest.TestCase):
             _result(tool_calls=[_tool_call("mcp_github_list_prs", {})]),
             _result(tool_calls=[_tool_call("ask_user", {
                 "question": "Which repository should I filter to?",
+                "reason": "user_specific_information",
                 "partial_answer": "Open PRs: PR #12: Fix login",
             })]),
         ])

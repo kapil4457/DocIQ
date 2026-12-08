@@ -193,6 +193,66 @@ def _store_diff(db: Session, organization_id, document_id, from_version, to_vers
     db.commit()
 
 
+# Change lists are trimmed largest-first; keys are ordered by how much a
+# dropped entry costs the reader (matching tables are the densest, then
+# per-element modifications, then plain additions/removals/moves).
+_TRIMMABLE_KEYS = ("tables", "modified", "added", "removed", "moved")
+
+# The truncation marker/note appended to a trimmed payload; its serialized
+# size is reserved INSIDE the caller's budget by the trimming loop.
+_TRUNCATION_NOTE = (
+    "This diff was trimmed to fit the tool-result budget. Rerun "
+    'compare_document_versions with a narrower "scope" to see the '
+    "changes relevant to your question."
+)
+_TRUNCATION_OVERHEAD = len(
+    json.dumps({"truncated": True, "truncation_note": _TRUNCATION_NOTE})
+) + 2
+
+
+def bound_diff_result(diff: dict, max_chars: int) -> dict:
+    """Trim a diff result so its JSON serialization fits `max_chars` while
+    remaining VALID JSON.
+
+    Naive string slicing would cut mid-escape and hand the model broken
+    JSON to reason over. Entries are instead dropped from the largest
+    change list first (whole objects only), and a `truncated` flag plus a
+    note tell the model the payload was bounded — a narrower scope re-run
+    shows the full picture. Metadata (summary, versions, document) is
+    always preserved; the marker/note itself is reserved inside the
+    budget."""
+    payload = dict(diff)
+    lists = {
+        key: list(payload.get(key) or [])
+        for key in _TRIMMABLE_KEYS
+        if isinstance(payload.get(key), list)
+    }
+    trimmed_any = False
+    while True:
+        try:
+            serialized = json.dumps(payload, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            break
+        allowance = _TRUNCATION_OVERHEAD if trimmed_any else 0
+        if len(serialized) + allowance <= max_chars:
+            break
+        largest_key, largest = None, -1
+        for key, entries in lists.items():
+            if len(entries) > largest:
+                largest_key, largest = key, len(entries)
+        if largest_key is None or largest == 0:
+            # Nothing left to trim: keep the payload (metadata only) as-is;
+            # the caller's byte cap is advisory at this floor.
+            break
+        removed = lists[largest_key].pop()
+        payload[largest_key] = list(lists[largest_key])
+        trimmed_any = True
+    if trimmed_any:
+        payload["truncated"] = True
+        payload["truncation_note"] = _TRUNCATION_NOTE
+    return payload
+
+
 def compare_versions(
     db: Session,
     organization_id: uuid.UUID,

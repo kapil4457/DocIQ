@@ -123,7 +123,8 @@ def validate_sql(raw_sql: str) -> str:
     # UUID idiom guard: every id column is a UUID, and MAX/MIN have no UUID
     # overload in PostgreSQL — a common model slip that fails at execution
     # time and costs a retry round-trip. Reject it up front with the exact
-    # correct idiom.
+    # correct idiom. (Chronological ordering uses created_at: UUIDs are
+    # random, so "latest by id" is meaningless.)
     for node in tree.walk():
         if isinstance(node, (exp.Max, exp.Min)):
             arg = node.this
@@ -133,8 +134,7 @@ def validate_sql(raw_sql: str) -> str:
             }:
                 raise SqlToolError(
                     "id columns are UUIDs - MAX/MIN do not work on UUID. To "
-                    "get the latest row use: ORDER BY id DESC LIMIT 1 (or "
-                    "ORDER BY created_at DESC LIMIT 1)."
+                    "get the latest row use: ORDER BY created_at DESC LIMIT 1."
                 )
     for node in tree.walk():
         if isinstance(node, _BLOCKED_STATEMENT_TYPES):
@@ -189,7 +189,10 @@ def validate_sql(raw_sql: str) -> str:
         elif not any(col in [c.lower() for c in cols] for cols in SCOPED_VIEWS.values()):
             raise SqlToolError(f"Column {col!r} is not accessible in any scoped view")
 
-    wrapped = f"SELECT * FROM ({sql}) AS _q LIMIT {_MAX_ROWS}"
+    # Fetch one row BEYOND the cap: a 51st row proves the result was cut,
+    # so truncation is reported truthfully instead of silently dropping
+    # rows the model believes it saw completely.
+    wrapped = f"SELECT * FROM ({sql}) AS _q LIMIT {_MAX_ROWS + 1}"
     return wrapped
 
 
@@ -313,8 +316,12 @@ def run_scoped_query(
     finally:
         db.close()
 
+    # The 51st row (if present) exists only to prove truncation.
+    truncated = len(rows) > _MAX_ROWS
+    if truncated:
+        rows = rows[:_MAX_ROWS]
+
     result_rows: list[dict] = []
-    truncated = False
     total_chars = 0
     for row in rows:
         cleaned = {}
@@ -328,6 +335,8 @@ def run_scoped_query(
             cleaned[key] = sval
         cell_chars = sum(len(str(v)) for v in cleaned.values())
         if total_chars + cell_chars > _MAX_RESULT_CHARS:
+            # Character-budget truncation compounds with row-count
+            # truncation: either way the model did not see every row.
             truncated = True
             break
         total_chars += cell_chars

@@ -62,6 +62,19 @@ class AIConfig:
     # Maximum evidence-tool iterations. The agent receives one additional
     # model iteration for final answer submission.
     agent_max_tool_iterations: int = _env_int("RAG_AGENT_MAX_TOOL_ITERATIONS", 6)
+    # Hard execution quotas on top of the iteration cap: how many tool
+    # dispatches one model response may request, how many a whole turn may
+    # execute, and how many may target one MCP server. Rejected/replayed
+    # calls do not consume quota.
+    agent_max_tool_calls_per_response: int = _env_int(
+        "RAG_AGENT_MAX_TOOL_CALLS_PER_RESPONSE", 4
+    )
+    agent_max_tool_calls_per_turn: int = _env_int(
+        "RAG_AGENT_MAX_TOOL_CALLS_PER_TURN", 16
+    )
+    agent_max_mcp_calls_per_server: int = _env_int(
+        "RAG_AGENT_MAX_MCP_CALLS_PER_SERVER", 6
+    )
     # Documents returned per list_documents tool page (paginated so a large
     # workspace cannot blow the prompt budget).
     agent_list_documents_page_size: int = _env_int("RAG_AGENT_LIST_DOCS_PAGE_SIZE", 25)
@@ -175,6 +188,15 @@ class AIConfig:
             raise ValueError("RAG_EMBEDDING_DIMENSIONS must be positive")
         if self.max_sub_queries < 1:
             raise ValueError("RAG_MAX_SUB_QUERIES must be >= 1")
+        if self.agent_max_tool_calls_per_response < 1:
+            raise ValueError("RAG_AGENT_MAX_TOOL_CALLS_PER_RESPONSE must be >= 1")
+        if self.agent_max_tool_calls_per_turn < self.agent_max_tool_calls_per_response:
+            raise ValueError(
+                "RAG_AGENT_MAX_TOOL_CALLS_PER_TURN must be >= "
+                "RAG_AGENT_MAX_TOOL_CALLS_PER_RESPONSE"
+            )
+        if self.agent_max_mcp_calls_per_server < 1:
+            raise ValueError("RAG_AGENT_MAX_MCP_CALLS_PER_SERVER must be >= 1")
 
 
 @lru_cache

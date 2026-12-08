@@ -103,6 +103,7 @@ class TestCompareVersionsTool(unittest.TestCase):
                 _result(tool_calls=[_tool_call("compare_document_versions", {"document_ref": "X"})]),
                 _result(tool_calls=[_tool_call("ask_user", {
                     "question": "Which document do you mean?",
+                    "reason": "missing_target",
                     "partial_answer": "",
                 })]),
             ])

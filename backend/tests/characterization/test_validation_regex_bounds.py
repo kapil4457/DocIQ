@@ -49,10 +49,12 @@ from services.mcp_service import _SERVER_NAME_RE  # noqa: E402
 
 class TestOpenAiToolNameSanitize(unittest.TestCase):
     def test_sanitizes_non_identifier_characters(self):
-        self.assertEqual(
-            mcp_gateway._openai_tool_name("acme corp", "get PR status!"),
-            "mcp_acme_corp_get_PR_status",
-        )
+        # Sanitization still applies; the raw-identity digest suffix is what
+        # makes the name collision-proof (fixed behavior — the digest scheme
+        # landed with the typed tool-execution boundary).
+        name = mcp_gateway._openai_tool_name("acme corp", "get PR status!")
+        self.assertTrue(name.startswith("mcp_acme_corp_get_PR_status_"))
+        self.assertRegex(name, r"^mcp_acme_corp_get_PR_status_[0-9a-f]{8}$")
 
     def test_name_cap_at_64_with_digest_suffix(self):
         name = mcp_gateway._openai_tool_name("srv" * 30, "tool" * 20)

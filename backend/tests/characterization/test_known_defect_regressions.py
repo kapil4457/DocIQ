@@ -40,7 +40,7 @@ from database.models.chat import ChatMessage  # noqa: E402
 from services.chat_service import _validate_scope  # noqa: E402
 from services.ai.rag import guards  # noqa: E402
 from services.ai.rag import answer as ans  # noqa: E402
-from services.ai.rag.agent import _evidence_result_state, _parse_tool_args  # noqa: E402
+from services.tools.contracts import ToolContractError, parse_tool_arguments  # noqa: E402
 from services.ai.rag import semantic_cache as sc  # noqa: E402
 from services.ai.tokens import estimate_tokens  # noqa: E402
 from services.mcp_client import McpError, McpServerClient  # noqa: E402
@@ -257,63 +257,35 @@ def test_chat_rows_carry_turn_identity():
 
 
 # =====================================================================
-# Truncated/repaired JSON tool arguments can execute (HIGH)
-# services/ai/rag/agent.py:201-328,1483-1545 — fix planned with the typed
-# tool-execution work.
+# Truncated/repaired JSON tool arguments can execute (HIGH) — FIXED:
+# the execution boundary parses standard JSON exactly once and rejects
+# malformed/truncated/non-object payloads before any handler runs
+# (services/tools/contracts.py; the per-tool schema enforcement and
+# quota/idempotency gates live in services/tools/executor.py).
 # =====================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: JSON repair closes truncated (finish_reason=length) "
-           "arguments into executable dicts (agent.py:201-328). Remove this "
-           "marker when malformed/truncated calls are rejected before any "
-           "handler runs.",
-)
 def test_truncated_tool_arguments_are_rejected_not_repaired():
     truncated = {"function": {"name": "search_documents",
                               "arguments": '{"query": "notice perio'}}
-    args, well_formed = _parse_tool_args(truncated)
-    assert well_formed is False, (
-        "truncated arguments must never be reported as executable "
-        f"(got {args!r})"
-    )
+    with pytest.raises(ToolContractError):
+        parse_tool_arguments(truncated)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: repair also closes dangling brackets, turning "
-           "truncated tool arguments into executable calls (agent.py:201-328). "
-           "Remove this marker when JSON repair is removed from the execution "
-           "path.",
-)
 def test_truncated_tool_arguments_with_open_bracket_are_rejected():
     truncated = {"function": {"name": "query_data",
                               "arguments": '{"sql": "SELECT 1", "ids": [1, 2'}}
-    args, well_formed = _parse_tool_args(truncated)
-    assert well_formed is False
+    with pytest.raises(ToolContractError):
+        parse_tool_arguments(truncated)
 
 
 # =====================================================================
 # Evidence status sniffing (non-regex brittle logic, agent.py:174-199) —
-# fix planned with typed ToolResult.
+# FIXED: evidence status is now declared by the typed ToolResult at
+# execution time (services/tools/contracts.py + the agent's
+# _register_evidence), never inferred from rendered strings. The
+# full typed-boundary suite lives in tests/test_tool_execution_boundary.py.
 # =====================================================================
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: tool success is inferred from rendered strings — a "
-           "successful query_data result whose JSON merely contains the quoted "
-           "token \"error\" is classified as failed (agent.py:174-199). Remove "
-           "this marker when evidence status comes from a typed "
-           "ToolResult.status instead of string sniffing.",
-)
-def test_evidence_status_is_not_inferred_from_result_text():
-    state, usable = _evidence_result_state(
-        "query_data", '{"error": null, "columns": ["region"], "rows": 1}'
-    )
-    assert state == "success"
-    assert usable is True
 
 
 # =====================================================================
@@ -410,19 +382,13 @@ def test_error_response_never_echoes_request_body_or_provider_detail():
 
 
 # =====================================================================
-# Sanitized MCP tool names can collide (MEDIUM)
-# services/mcp_gateway.py:547-554 — fix planned with the typed tool work.
+# Sanitized MCP tool names can collide (MEDIUM) — FIXED: every OpenAI
+# name carries a digest of the RAW (server, tool) identity, and the
+# bridge fails closed on any residual duplicate
+# (services/mcp_gateway.py; covered in tests/test_tool_execution_boundary.py).
 # =====================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: two different (server, tool) pairs sanitize to the same "
-           "OpenAI name and _by_name silently keeps the last "
-           "(mcp_gateway.py:547-554). Remove this marker when names are made "
-           "collision-proof with a raw-identity digest and duplicates fail "
-           "closed.",
-)
 def test_sanitized_tool_names_do_not_collide():
     left = mcp_gateway._openai_tool_name("a", "b_c")
     right = mcp_gateway._openai_tool_name("a_b", "c")
