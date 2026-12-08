@@ -900,16 +900,24 @@ if __name__ == "__main__":
     repository = VectorRepository(expected_dimension=manager.dimension)
 
     vision_provider = build_vision_provider()
+    # Tiered OCR: local tesseract first, VLM escalation on poor output.
+    # Falls back to the VLM-only processor when tesseract is unavailable
+    # (identical to the previous behavior).
+    from document_service.intelligence.routing.ocr import build_ocr_processor
+    from document_service.config import get_settings
+    ocr_processor = build_ocr_processor(vision_provider, get_settings())
     router = (
         ExtractionRouter(
-            ocr_processor=vision_provider.ocr_processor,
+            ocr_processor=ocr_processor,
             vision_processor=vision_provider.vision_processor,
         )
-        if vision_provider
+        if (vision_provider and ocr_processor)
         else None
     )
     logger.info(
-        "Vision fallback provider: %s",
+        "OCR/Vision tiers: OCR=%s, VLM=%s",
+        "tesseract+escalation" if ocr_processor and vision_provider
+        else ("tesseract-only" if ocr_processor else "disabled"),
         vision_provider.model if vision_provider else "disabled",
     )
     worker = IngestionPipeline(

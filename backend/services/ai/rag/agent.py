@@ -1305,6 +1305,10 @@ class AgenticRagService:
                             record["evidence_type"] != "document_search"
                             and record["execution_status"] in {"success", "empty"}
                             and not record.get("duplicate_of")
+                            and (
+                                record["evidence_type"] != "runtime"
+                                or mentions_runtime_capabilities(query)
+                            )
                         )
                     ]
 
@@ -1406,6 +1410,10 @@ class AgenticRagService:
                                 record["evidence_type"] != "document_search"
                                 and record["execution_status"] in {"success", "empty"}
                                 and not record.get("duplicate_of")
+                                and (
+                                    record["evidence_type"] != "runtime"
+                                    or mentions_runtime_capabilities(query)
+                                )
                             )
                         }
                         requested_evidence_ids = set(attribution)
@@ -2222,6 +2230,14 @@ class AgenticRagService:
                         if (
                             record["evidence_type"] != "document_search"
                             and record["execution_status"] in {"success", "empty"}
+                            # Runtime context answers RUNTIME questions: a
+                            # spurious get_runtime_context on any other topic
+                            # (e.g. "explain the transformer architecture")
+                            # must not license an off-topic answer.
+                            and (
+                                record["evidence_type"] != "runtime"
+                                or mentions_runtime_capabilities(query)
+                            )
                         )
                     }
                     invalid_evidence_ids = requested_evidence_ids - valid_evidence_ids
@@ -2352,6 +2368,10 @@ class AgenticRagService:
                                         record["evidence_type"] != "document_search"
                                         and record["execution_status"] in {"success", "empty"}
                                         and not record.get("duplicate_of")
+                                        and (
+                                            record["evidence_type"] != "runtime"
+                                            or mentions_runtime_capabilities(query)
+                                        )
                                     )
                                 }
                             elif runtime_injected_ids and _answer_refs_runtime(

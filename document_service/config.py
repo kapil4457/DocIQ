@@ -39,6 +39,19 @@ class Settings(BaseSettings):
     # top-k. Keep this value in sync with the backend's RAG_MIN_CHUNK_CHARS.
     min_chunk_chars: int = int(os.getenv("MIN_CHUNK_CHARS", "80"))
 
+    # Tiered OCR: a real local OCR engine (tesseract — free, milliseconds per
+    # page) absorbs scanned pages first; the VLM escalates only when OCR
+    # output looks poor (handwriting, stamps, complex layouts). This replaces
+    # the previous VLM-as-OCR behavior, which billed every scanned page at
+    # full VLM rates (uncapped per document).
+    ocr_provider: str = os.getenv("OCR_PROVIDER", "tesseract")  # tesseract|none
+    tesseract_cmd: str = os.getenv("TESSERACT_CMD", "")  # Windows: C:\Program Files\Tesseract-OCR\tesseract.exe
+    ocr_escalate_to_vlm: bool = os.getenv("OCR_ESCALATE_TO_VLM", "true").strip().lower() in ("1", "true", "yes", "on")
+    # Escalation thresholds: fewer than min_chars, or less than min_alpha_ratio
+    # alphanumeric content, is judged "poor" and escalates to the VLM.
+    ocr_min_chars: int = int(os.getenv("OCR_MIN_CHARS", "40"))
+    ocr_min_alpha_ratio: float = float(os.getenv("OCR_MIN_ALPHA_RATIO", "0.55"))
+
     # ClamAV
     clamav_host: str = os.getenv("CLAMAV_HOST", "127.0.0.1")
     clamav_port: int = int(os.getenv("CLAMAV_PORT", "3310"))
