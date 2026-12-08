@@ -45,6 +45,7 @@ from services.ai import guardrails
 from services.ai.rag.history import HistoryService
 from services.ai.rag import answer as answer_module
 from services.ai.rag.answer import AnswerService, synthesize_answers, with_greeting
+from database.models.user import User as ChatUser
 from services.ai.rag.history import _FOLLOWUP_REWRITE_NOTE
 from services.mcp_tool_embeddings import load_tool_embeddings
 from services.ai.tokens import PromptBudget
@@ -64,6 +65,7 @@ from services.ai.rag.guards import (
     is_capability_question as _is_capability_question,
     is_pure_acknowledgment as _is_pure_acknowledgment,
     is_short_meta_question as _is_short_meta_question,
+    mentions_runtime_capabilities as _mentions_runtime_capabilities,
     is_short_nonquestion as _is_short_nonquestion,
 )
 
@@ -77,8 +79,9 @@ NO_CONTEXT_ANSWER = (
 
 # Deterministic capability answer (provider-free short-circuit): assistant-
 # capability questions never need retrieval or a model round-trip, and never
-# carry citations.
-_CAPABILITY_ANSWER = (
+# carry citations. Mode-aware: with tool calling off, the tool-based
+# capabilities are unavailable and the answer says so honestly.
+_CAPABILITY_ANSWER_ON = (
     "You're talking to Dox, DocuSama's document assistant. Here's what I "
     "can do in this workspace:\n"
     "- search your uploaded documents and answer questions about them with "
@@ -92,6 +95,21 @@ _CAPABILITY_ANSWER = (
     "Ask me anything about your documents and I'll search them with cited "
     "sources."
 )
+_CAPABILITY_ANSWER_OFF = (
+    "You're talking to Dox, DocuSama's document assistant. Tool calling is "
+    "currently OFF, so I run the fast pipeline:\n"
+    "- search your uploaded documents and answer questions about them with "
+    "cited sources\n"
+    "- list the documents available in this workspace\n"
+    "Tool-based features (integrations, workspace-record queries, version "
+    "comparison) are unavailable until you enable Tool calling in Settings. "
+    "Ask me anything about your documents and I'll search them with cited "
+    "sources."
+)
+
+
+def _capability_answer(tool_calling: bool) -> str:
+    return _CAPABILITY_ANSWER_ON if tool_calling else _CAPABILITY_ANSWER_OFF
 
 
 def _has_verified_citations(citations: object, sources: object) -> bool:
@@ -281,6 +299,18 @@ class RagOrchestrator:
 
             budget = PromptBudget.resolve(config)
 
+            # User tool-calling preference (loaded once, used by the
+            # capability short-circuit AND the mode dispatch): ON = the
+            # agentic tool loop; OFF = the fast retrieval→generate pipeline.
+            # Flipping is instant — no embeddings, no ingestion, nothing
+            # re-warmed.
+            # User tool-calling preference: ON = the agentic tool loop;
+            # OFF = the fast retrieval→generate pipeline. Flipping is
+            # instant — no embeddings, no ingestion, nothing re-warmed.
+            # (Tolerant to test-harness session fakes without .get.)
+            _owner = db.get(ChatUser, conversation.user_id) if hasattr(db, "get") else None
+            _user_tool_calling = getattr(_owner, "tool_calling_enabled", True)
+
             # 3a. Deterministic greeting/non-question short-circuit: a pure
             # greeting — or a ≤5-token message with no question mark and no
             # interrogative vocabulary ("Yo gnnng!", "sup dawg") — is ALWAYS
@@ -330,7 +360,7 @@ class RagOrchestrator:
                     conversation_id=conversation.id,
                     role=MessageRole.ASSISTANT,
                     category=MessageCategory.ANSWER,
-                    content=_CAPABILITY_ANSWER,
+                    content=_capability_answer(_user_tool_calling),
                     citations={"sources": []},
                     intent=intent_label,
                     latency_ms=int((time.perf_counter() - started) * 1000),
@@ -470,13 +500,7 @@ class RagOrchestrator:
             # covers non-document turns (validated by the guards safety net);
             # multi-part questions are absorbed by its natural multi-search
             # behavior. RAG_MODE=pipeline keeps the conservative routed flow.
-            # Effective mode: the user's tool-calling toggle overrides the
-            # env default (RAG_MODE). OFF = the fast retrieval→generate
-            # pipeline regardless of RAG_MODE. Flipping is instant — no
-            # embeddings, no ingestion, nothing re-warmed.
-            from database.models.user import User as _User
-            _owner = db.get(_User, conversation.user_id)
-            _user_tool_calling = getattr(_owner, "tool_calling_enabled", True)
+            # Effective mode: computed above from the user's toggle.
             effective_mode = (
                 "agentic" if (config.rag_mode == "agentic" and _user_tool_calling)
                 else "pipeline"
@@ -494,10 +518,9 @@ class RagOrchestrator:
                 # thread (the request's DB session is not thread-safe), but
                 # the bridge itself is DB-free (HTTP + module caches).
                 import threading
-                from database.models.user import User
                 from services.mcp_service import get_active_mcp_config
 
-                owner = db.get(User, conversation.user_id)
+                owner = _owner
                 mcp_config = get_active_mcp_config(owner) if owner is not None else None
                 bridge_box: list = []
 
@@ -600,7 +623,7 @@ class RagOrchestrator:
 
             owner = db.get(User, conversation.user_id)
             mcp_config = get_active_mcp_config(owner) if owner is not None else None
-            if mcp_config is not None:
+            if mcp_config is not None and _user_tool_calling:
                 from services.mcp_gateway import build_mcp_bridge
 
                 mcp_bridge = build_mcp_bridge(
@@ -628,6 +651,11 @@ class RagOrchestrator:
                 )
                 if mcp_bridge.healthy:
                     available_mcp_tools = mcp_bridge.routing_catalog()
+            else:
+                # Tool calling off: no MCP surface is offered to the router,
+                # and no remote connections are opened at all.
+                mcp_bridge = None
+                available_mcp_tools = []
 
             decision = self._route(
                 query,
@@ -668,7 +696,15 @@ class RagOrchestrator:
                 if cache_hit is not None:
                     return cache_hit
 
-            if decision.source in {"mcp", "hybrid", "uncertain", "runtime"}:
+            # Escalation requires tool calling to be ON: with it off, mcp/
+            # hybrid/runtime sources degrade to the pipeline retrieval path.
+            # With it ON, the pipeline router's own judgment still escalates
+            # MCP questions to the tool loop (its existing behavior) — the
+            # toggle gates TOOL USAGE, not the router's routing judgment.
+            if (
+                decision.source in {"mcp", "hybrid", "uncertain", "runtime"}
+                and _user_tool_calling
+            ):
                 retrieval_metadata["intent"]["execution_path"] = "agentic_mcp"
                 try:
                     return self._answer_agentic(
@@ -815,6 +851,12 @@ class RagOrchestrator:
                 return assistant
 
             # 8. Generate with citation markers.
+            # Runtime context for the pipeline LLM: capability/configuration
+            # questions are answered INTELLIGENTLY by the model from this
+            # injected authoritative metadata — respecting the current toggle
+            # state rather than a canned string. Tiny (a few hundred chars),
+            # and it rides the same call as the answer.
+            _runtime_note = _capability_answer(_user_tool_calling)
             answer_result = self.answer.generate(
                 query=query,
                 history=history_context.recent_turns,
@@ -823,6 +865,7 @@ class RagOrchestrator:
                 budget=budget,
                 timeout=config.generation_timeout,
                 on_token=on_token,
+                context_note=_runtime_note,
             )
 
             # 8b. OUTPUT guardrail: PII egress filter + leak detection on the

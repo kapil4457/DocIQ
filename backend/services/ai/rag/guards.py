@@ -157,11 +157,16 @@ def is_short_meta_question(query: str) -> bool:
 _INVENTORY_RE = re.compile(
     r"^(?:please\s+|hey\s+|hi\s+|hello\s+|ok(?:ay)?\s+)?"
     r"(?:can (?:u|you)\s+|could (?:u|you)\s+)?"
-    r"(?:list|show|enumerate|give me|what(?:'s| is| are)|how many)\s+"
+    r"(?:list|show|enumerate|give me|what(?:'s| is| are)?|how many)\s+"
     r"(?:all\s+|the\s+|my\s+)?(?:available\s+|uploaded\s+)?"
     r"(?:documents?|files?)\b"
     r"(?:\s+(?:in|across|from)\s+(?:the\s+)?(?:workspace|database|organization|knowledge base))?"
-    r"[\s?.!]*$",
+    r"(?:\s+(?:do (?:i|you|we) have|i have|are there|are available))?"
+    r"[\s?.!]*$"
+    r"|"
+    r"^(?:list|show|enumerate)\s+(?:(?:them|all of them|it)\s+)?all\b[\s?.!]*$"
+    r"|"
+    r"^(?:list|show|enumerate)\s+(?:them|everything)\b[\s?.!]*$",
     re.IGNORECASE,
 )
 

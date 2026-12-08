@@ -96,6 +96,7 @@ class AnswerService:
         older_summary: str,
         retrieval: RetrievalResult,
         budget: PromptBudget,
+        context_note: str | None = None,
     ) -> tuple[str, list[RetrievedChunk]]:
         """Greedy source fill under the budget; history trimmed verbatim-first.
 
@@ -134,6 +135,10 @@ class AnswerService:
             # conversation:" label — do not wrap it in a second label.
             + (older + "\n" if older else "")
             + (f"Recent conversation:\n{history_block}\n" if history_block else "")
+            + (f"Assistant capabilities and current configuration (authoritative "
+               f"application metadata — use it to answer questions about Dox's own "
+               f"tools, integrations and restrictions):\n{context_note}\n\n"
+               if context_note else "")
             + f"Question: {query}"
         )
         return user_content, included
@@ -148,6 +153,7 @@ class AnswerService:
         budget: PromptBudget,
         timeout: float,
         on_token=None,
+        context_note: str | None = None,
     ) -> AnswerResult:
         user_content, included = self.build_prompt(
             query=query,
@@ -155,6 +161,7 @@ class AnswerService:
             older_summary=older_summary,
             retrieval=retrieval,
             budget=budget,
+            context_note=context_note,
         )
 
         # No provisional draft streaming: the answer is delivered once,

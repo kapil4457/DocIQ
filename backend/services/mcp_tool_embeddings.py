@@ -31,12 +31,6 @@ logger = logging.getLogger("app.mcp.tool_embeddings")
 _SYNC_LOCK = threading.Lock()  # one sync at a time per process (they are rare)
 
 
-def _description_sha(entry: dict[str, Any]) -> str:
-    return hashlib.sha256(
-        f"{entry['tool']}: {entry['description']}".encode("utf-8")
-    ).hexdigest()
-
-
 def _sha_of(entry: dict[str, Any]) -> str:
     return hashlib.sha256(
         f"{entry['tool']}: {entry['description']}".encode("utf-8")

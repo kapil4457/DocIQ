@@ -250,7 +250,7 @@ def parse_mcp_config(raw: str | dict[str, Any]) -> McpConfig:
 def get_mcp_settings(db: Session, user: User) -> dict[str, Any]:
     """Read the user's MCP config + enabled flag. Header values are DECRYPTED
     here so the settings textarea round-trips the credentials the user saved."""
-    return {"config": _decrypt_config_headers(user.mcp_config), "enabled": bool(user.mcp_enabled)}
+    return {"config": _decrypt_config_headers(user.mcp_config), "enabled": bool(user.mcp_enabled), "tool_calling": bool(user.tool_calling_enabled)}
 
 
 def save_mcp_config(db: Session, user: User, raw: str | dict[str, Any]) -> dict[str, Any]:
@@ -274,27 +274,10 @@ def save_mcp_config(db: Session, user: User, raw: str | dict[str, Any]) -> dict[
     user.mcp_config = _encrypt_config_headers(parsed.sanitized())
     db.commit()
     synced = True
-    if user.mcp_enabled:
+    if user.mcp_config and user.tool_calling_enabled:
         # Synchronous sync: the UI shows a spinner ("stay on this page")
         # while this runs. Discovery is internally parallel across servers;
         # embedding is ONE batched call per sync.
-        synced = sync_user_tool_embeddings(db, user)
-    return {**get_mcp_settings(db, user), "embeddings_synced": synced}
-
-
-def set_mcp_enabled(db: Session, user: User, enabled: bool) -> dict[str, Any]:
-    """Account-wide kill switch. Enabling without a stored config is a no-op
-    error — the user must save a config first."""
-    if enabled and not user.mcp_config:
-        raise BadRequestError("Save an MCP configuration before enabling it")
-    user.mcp_enabled = enabled
-    db.commit()
-    synced = True
-    if enabled:
-        # Re-toggle is the ONLY refresh mechanism (by design — see the
-        # McpToolEmbedding model contract): reconcile embeddings with the
-        # server's current catalogue via SHA-diff. Synchronous for the
-        # spinner UX; discovery is parallel, embedding is one batch.
         synced = sync_user_tool_embeddings(db, user)
     return {**get_mcp_settings(db, user), "embeddings_synced": synced}
 
@@ -376,11 +359,13 @@ def sync_user_tool_embeddings(db: Session, user: User) -> bool:
 
 
 def set_tool_calling(db: Session, user: User, enabled: bool) -> dict[str, Any]:
-    """Tool-calling toggle (settings page): ON = the agentic tool loop; OFF =
-    the fast retrieval→generate pipeline. Flipping this NEVER touches MCP
-    tool embeddings (they belong to the catalogue, not the mode) — by
-    design, toggling is free and instant."""
+    """THE single toggle (settings page): ON = the agentic tool loop with the
+    user's MCP integrations; OFF = the fast retrieval→generate pipeline with
+    no tool exposure. `mcp_enabled` follows this flag (kept as a column for
+    audit/history) — flipping NEVER touches MCP tool embeddings (they belong
+    to the catalogue, not the mode), so it is free and instant."""
     user.tool_calling_enabled = bool(enabled)
+    user.mcp_enabled = bool(enabled) and user.mcp_config is not None
     db.commit()
     return {**get_mcp_settings(db, user), "tool_calling": bool(user.tool_calling_enabled)}
 

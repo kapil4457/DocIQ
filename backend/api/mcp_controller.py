@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
 from services.mcp_service import (
-    get_mcp_settings, save_mcp_config, set_mcp_enabled, set_tool_calling,
+    get_mcp_settings, save_mcp_config, set_tool_calling,
 )
 from core.auth_dependencies import CurrentUser
 
@@ -22,10 +22,6 @@ class McpConfigRequest(BaseModel):
     already-parsed object (null/empty clears the stored config)."""
 
     config: str | dict | None = Field(None, description="Claude-style MCP config JSON")
-
-
-class McpEnabledRequest(BaseModel):
-    enabled: bool = Field(..., description="Account-wide MCP kill switch")
 
 
 class ToolCallingRequest(BaseModel):
@@ -45,14 +41,6 @@ def write_mcp_config(
 ):
     return save_mcp_config(db, user, request.config)
 
-
-@router.put("/enabled")
-def write_mcp_enabled(
-    request: McpEnabledRequest,
-    user: CurrentUser,
-    db: Annotated[Session, Depends(get_db)],
-):
-    return set_mcp_enabled(db, user, request.enabled)
 
 
 @router.put("/tool-calling")

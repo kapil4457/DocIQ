@@ -73,7 +73,6 @@ export default function SettingsPage() {
   const [hasConfig, setHasConfig] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [toggling, setToggling] = useState(false);
   const [toolCalling, setToolCalling] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -153,29 +152,6 @@ export default function SettingsPage() {
     }
   };
 
-  const toggle = async (next: boolean) => {
-    setToggling(true);
-    setError(null);
-    try {
-      const res = await apiFetch<McpSettings>("/user/mcp/enabled", {
-        method: "PUT",
-        body: JSON.stringify({ enabled: next }),
-      });
-      setEnabled(res.enabled);
-      setToolCalling(res.tool_calling ?? true);
-      success(
-        res.enabled
-          ? (res.embeddings_synced === false
-              ? "Enabled, but tool preparation failed — re-toggle to retry."
-              : "Tool calling enabled — your integrations are ready.")
-          : "Tool calling disabled — answers now use the fast pipeline.",
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update MCP usage");
-    } finally {
-      setToggling(false);
-    }
-  };
 
   if (!ready || !user) {
     return (
@@ -227,6 +203,7 @@ export default function SettingsPage() {
         </button>
       </section>
 
+      {toolCalling && (
       <section className="mt-8 overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-sm dark:border-zinc-800/70 dark:bg-zinc-800 dark:border-zinc-700">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-4 dark:border-zinc-800/70">
           <div>
@@ -241,30 +218,6 @@ export default function SettingsPage() {
               stay on this page until it completes).
             </p>
           </div>
-          <button
-            onClick={() => toggle(!enabled)}
-            disabled={toggling || !hasConfig}
-            aria-pressed={enabled}
-            className={`flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed ${
-              enabled
-                ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-400"
-                : "border-zinc-200 bg-zinc-50 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700/60 dark:hover:bg-zinc-800 dark:bg-zinc-800/50"
-            }`}
-            title={!hasConfig ? "Save a configuration first" : undefined}
-          >
-            {toggling ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : enabled ? (
-              <ToggleRight className="size-4" />
-            ) : (
-              <ToggleLeft className="size-4" />
-            )}
-            {toggling
-              ? "Preparing tools… stay on this page"
-              : enabled
-                ? "Integrations enabled"
-                : "Integrations disabled"}
-          </button>
         </div>
 
         <div className="space-y-3 px-5 py-4">
@@ -320,6 +273,8 @@ export default function SettingsPage() {
           </div>
         </div>
       </section>
+      )}
+
     </main>
   );
 }
