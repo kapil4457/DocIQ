@@ -44,6 +44,18 @@ jobs:
         env:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
         run: uv run python -m unittest discover -s tests -v
+      - name: Characterization + known-defect regressions (pytest)
+        # tests/characterization contains two suites built on pytest-only
+        # machinery: the known-defect regressions rely on
+        # xfail(strict=True) (green while the defect exists, XPASS failure
+        # the moment a fix lands) and the baseline scenarios use
+        # parametrize/monkeypatch. `unittest discover` imports those modules
+        # and silently runs 0 tests, so they need this explicit pytest step.
+        # uv sync above installs the dev group, so pytest is available.
+        # DB-free, provider-free; runs green: xfailed = known open defects.
+        env:
+          JWT_SECRET_KEY: ci-test-secret-not-a-real-key
+        run: uv run pytest -q tests/characterization
       - name: Integration tests (real Postgres)
         env:
           JWT_SECRET_KEY: ci-test-secret-not-a-real-key
