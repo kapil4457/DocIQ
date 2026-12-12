@@ -191,18 +191,19 @@ class TestMockScriptBuilder(unittest.TestCase):
         self.assertEqual(script[0]["tool_calls"][0]["arguments"]["query"], "q1")
         self.assertIn("[1]", script[1]["tool_calls"][0]["arguments"]["answer"])
 
-    def test_conversational_case_is_text_only(self):
-        # the chit-chat path passes NO tools and reads result.text — a tool-call
-        # script there produces an empty answer (regression from the
-        # reply_conversationally experiment)
+    def test_conversational_case_uses_reply_conversationally(self):
+        # The backend boots agentic (RAG_MODE=agentic in .env.example): the
+        # loop only terminates on a typed tool call, so a conversational turn
+        # scripts reply_conversationally — plain text would be nudged and
+        # re-prompted until the script exhausts.
         from runner.engine import _mock_script_for
         case = {"id": "g", "suite": "guardrails",
                 "flow": {"input": "Hi there!"},
                 "expected": {"expect_no_document_tools": True, "outcome": "answer"}}
         script = _mock_script_for(case)
         self.assertEqual(len(script), 1)
-        self.assertIn("text", script[0])
-        self.assertNotIn("tool_calls", script[0])
+        self.assertEqual(script[0]["tool_calls"][0]["name"], "reply_conversationally")
+        self.assertIn("message", script[0]["tool_calls"][0]["arguments"])
 
     def test_expected_tool_is_respected(self):
         from runner.engine import _mock_script_for

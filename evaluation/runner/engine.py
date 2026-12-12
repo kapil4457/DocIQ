@@ -467,12 +467,17 @@ def _mock_script_for(case: dict) -> list[dict] | None:
     if "mock_mcp" in (case.get("requires") or []):
         return None
 
-    # Pure conversational (greetings/capability, no docs): text-only entries.
-    # The chit-chat path (_answer_chit_chat) passes NO tools to the gateway and
-    # reads result.text — a tool-call entry there yields an empty answer. The
-    # reply_conversationally tool is the agentic loop's idiom, not this path's.
+    # Pure conversational (greetings/capability, no docs): the backend boots
+    # in agentic mode (RAG_MODE=agentic), where a turn only terminates on a
+    # typed tool call — plain text is grounding-nudged and re-prompted, which
+    # exhausts the script. reply_conversationally is the agentic loop's
+    # conversational terminal: one entry per turn, no document tools touched.
     if expected.get("expect_no_document_tools") or not flow.get("documents"):
-        return [{"text": answer} for _ in inputs]
+        return [
+            {"tool_calls": [{"name": "reply_conversationally",
+                             "arguments": {"message": answer}}]}
+            for _ in inputs
+        ]
 
     # Pick the tool the scenario expects, not a hardcoded search:
     tool = None

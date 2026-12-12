@@ -98,10 +98,14 @@ class TestResilience(unittest.TestCase):
     def setUp(self):
         os.environ["RAG_GATEWAY_MAX_RETRIES"] = "1"
         os.environ["RAG_GATEWAY_RETRY_BASE_S"] = "0.01"
+        # Breakers are process-wide; unittest discovery (CI) has no pytest
+        # conftest isolation, so reset explicitly around every test here.
+        resilience.reset_circuit_breakers()
 
     def tearDown(self):
         for k in ("RAG_GATEWAY_MAX_RETRIES", "RAG_GATEWAY_RETRY_BASE_S"):
             os.environ.pop(k, None)
+        resilience.reset_circuit_breakers()
 
     def _runner(self, providers: dict):
         def build(candidate):
@@ -351,6 +355,12 @@ class TestGatewayResolutionCache(unittest.TestCase):
 
 
 class TestPolicyGatewayUsage(unittest.TestCase):
+    def setUp(self):
+        resilience.reset_circuit_breakers()
+
+    def tearDown(self):
+        resilience.reset_circuit_breakers()
+
     def test_usage_recorded_per_call(self):
         from services.ai.gateway.policy import PolicyGateway
         from services.ai.gateway import context as ai_context

@@ -29,6 +29,12 @@ init_db()
 
 
 class _AnswerGateway:
+    """Fake gateway returning a typed AnswerDraft (structured output), the
+    only channel AnswerService accepts since the typed-I/O migration."""
+
+    def __init__(self, chunk_id):
+        self.chunk_id = chunk_id
+
     def complete(self, **kwargs):
         return GenerationResult(
             text="The notice period is 30 days. [1]",
@@ -36,6 +42,14 @@ class _AnswerGateway:
             prompt_tokens=20,
             completion_tokens=8,
             provider="integration-test",
+            structured={
+                "status": "answered",
+                "blocks": [{
+                    "markdown": "The notice period is 30 days.",
+                    "document_chunk_ids": [self.chunk_id],
+                    "quotes": [],
+                }],
+            },
         )
 
 
@@ -140,7 +154,7 @@ class RagPostgresIntegration(unittest.TestCase):
         self.assertEqual(retrieval.chunks[0].chunk_id, self.chunk_id)
 
         answer = AnswerService(
-            _AnswerGateway(),
+            _AnswerGateway(self.chunk_id),
             SimpleNamespace(
                 max_output_tokens=100,
                 temperature=0.0,

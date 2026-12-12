@@ -79,6 +79,12 @@ def _policy() -> PolicyGateway:
 
 class TestPolicyTurnDeadline(unittest.TestCase):
     def setUp(self):
+        # Process-wide provider breakers must not leak in from other tests
+        # (unittest discovery has no pytest conftest isolation).
+        from services.ai.gateway.resilience import reset_circuit_breakers
+
+        reset_circuit_breakers()
+        self.addCleanup(reset_circuit_breakers)
         self.ctx = ai_context.AiRequestContext(
             organization_id=uuid.uuid4(),
             user_id=uuid.uuid4(),
