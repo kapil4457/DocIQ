@@ -91,6 +91,12 @@ class AIConfig:
     # native structured-output channel; the turn is dispatched on the
     # typed intent. Routing failure fails open to document_qa.
     intent_timeout: float = _env_float("RAG_INTENT_TIMEOUT", 8.0)
+    # Completion caps for the two routing-task calls. These are deliberately
+    # separate from max_output_tokens (the generation cap): reasoning models
+    # spend part of the completion budget thinking before emitting any text,
+    # so the old hardcoded 512/256 caps guaranteed fail-open for them.
+    router_max_output_tokens: int = _env_int("RAG_ROUTER_MAX_OUTPUT_TOKENS", 1536)
+    rewrite_max_output_tokens: int = _env_int("RAG_REWRITE_MAX_OUTPUT_TOKENS", 1024)
 
     # --- Query embedding (fixed in code; dimension is a schema invariant) ---
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
@@ -173,6 +179,10 @@ class AIConfig:
         """Fail fast on incoherent config (mirrors document_service philosophy)."""
         if self.max_output_tokens < 256:
             raise ValueError("RAG_MAX_OUTPUT_TOKENS must be >= 256")
+        if self.router_max_output_tokens < 256:
+            raise ValueError("RAG_ROUTER_MAX_OUTPUT_TOKENS must be >= 256")
+        if self.rewrite_max_output_tokens < 256:
+            raise ValueError("RAG_REWRITE_MAX_OUTPUT_TOKENS must be >= 256")
         if self.max_prompt_tokens < self.max_output_tokens + 2000:
             raise ValueError("RAG_MAX_PROMPT_TOKENS too small for output reserve; raise it")
         if not (0.0 < self.history_share < 0.5):

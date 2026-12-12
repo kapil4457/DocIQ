@@ -138,6 +138,14 @@ def test_provider_failure_amplification_light():
     assert totals["provider_attempts"] == 3
 
 
+def test_provider_failure_amplification_routing():
+    totals = scenarios.provider_failure("routing").totals
+    # Routing tasks retry nothing either (fail-open beats same-model
+    # retries): 1 attempt per candidate = 3.
+    assert totals["provider_attempts"] == 3
+    assert totals["failed_attempts"] == 3
+
+
 def test_baseline_artifact_roundtrip(tmp_path):
     trace = scenarios.document_only()
     path = tmp_path / "document_only.json"

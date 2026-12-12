@@ -160,7 +160,7 @@ class HistoryService:
                     "role": "user",
                     "content": f"Chat history:\n{history_block}\n\nLatest message: {query}",
                 }],
-                max_tokens=256,
+                max_tokens=getattr(self.config, "rewrite_max_output_tokens", 1024),
                 temperature=0.0,
                 timeout=timeout,
                 model=None,

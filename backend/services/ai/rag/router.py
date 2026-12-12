@@ -114,7 +114,9 @@ class RouterService:
             result = self.gateway.complete(
                 system=_ROUTE_SYSTEM.format(max_sub=max_sub),
                 messages=[{"role": "user", "content": user_content}],
-                max_tokens=512,
+                # getattr default: minimal/legacy config objects (and the
+                # pre-config hardcoded-cap callers) keep working fail-open.
+                max_tokens=getattr(self.config, "router_max_output_tokens", 1536),
                 temperature=0.0,
                 timeout=timeout,
                 model=None,

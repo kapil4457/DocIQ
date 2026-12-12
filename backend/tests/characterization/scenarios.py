@@ -261,6 +261,7 @@ def provider_failure(task: str = "generation") -> TurnTrace:
 
       generation → 3 candidates x (1 + RAG_GATEWAY_MAX_RETRIES=2) = 9 attempts
       light       → retries_override=0 → 3 attempts (1 per candidate)
+      routing     → retries_override=0 → 3 attempts (1 per candidate)
 
     Set ``RAG_GATEWAY_RETRY_BASE_S=0`` before calling to keep the scripted
     backoff sleeps at zero.
@@ -270,7 +271,7 @@ def provider_failure(task: str = "generation") -> TurnTrace:
     reset_circuit_breakers()
     tel = TurnTelemetry(f"provider_failure.{task}")
     chain = [{"model": f"model-{i}", "provider": f"provider-{i}"} for i in range(3)]
-    retries_override = 0 if task == "light" else None
+    retries_override = 0 if task in ("light", "routing") else None
 
     def complete_call(candidate, model):
         started = time.perf_counter()

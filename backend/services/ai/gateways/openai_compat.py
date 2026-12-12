@@ -107,7 +107,8 @@ class OpenAICompatGateway(BaseGateway):
         if result.finish_reason == "length":
             raise GatewayError(
                 f"{self.provider_name} truncated the structured response at "
-                "the output cap; raise the cap or simplify the schema"
+                "the output cap; raise the cap or simplify the schema",
+                retryable=False,
             )
         if result.structured is None:
             raise GatewayError(
@@ -676,10 +677,16 @@ def _parse(body: Any, *, elapsed_ms: int, provider: str,
             if reasoning_tokens
             else "Generation hit the output cap before producing content"
         )
+        # Deterministic at a fixed cap: retrying the same model cannot
+        # recover (reasoning tokens are spent first), so this is permanent
+        # — resilience advances the chain instead of burning retries and
+        # tripping the provider circuit breaker.
         raise GatewayError(
-            f"{reason} - raise RAG_MAX_OUTPUT_TOKENS or select a model that emits a response.",
+            f"{reason} - raise the output cap for this task or select a "
+            "model that emits a response.",
             prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"),
+            retryable=False,
         )
     return GenerationResult(
         text=text,

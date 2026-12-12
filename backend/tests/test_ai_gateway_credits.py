@@ -86,6 +86,42 @@ class TestDatabaseModelSelection(unittest.TestCase):
         self.assertEqual(result.model, "mock_scripted")
         self.assertEqual(self.inner.models, ["mock_scripted"])
 
+    def test_routing_task_does_not_retry_same_candidate(self):
+        # Routing is fail-open and latency-bound: a transient failure must
+        # advance the chain immediately, never burn same-model retries.
+        resilience.reset_circuit_breakers()
+        self.inner.fail_times = 99
+        chain = [{"gateway": "db-gateway", "provider": "db-gateway", "model": "db-chat"}]
+        with patch.dict(os.environ, {
+            "RAG_GATEWAY_MAX_RETRIES": "2", "RAG_GATEWAY_RETRY_BASE_S": "0.01",
+        }), patch("services.ai.gateway.model_config.resolve_for_org",
+                  return_value=chain), \
+                patch("services.ai.gateway.policy._ensure_gateway_active", return_value=True):
+            with self.assertRaises(GatewayError):
+                self.gateway.complete(
+                    system="", messages=[], max_tokens=8, temperature=0,
+                    timeout=1, model=None, task="routing",
+                )
+        self.assertEqual(self.inner.calls, 1)
+        resilience.reset_circuit_breakers()
+
+    def test_generation_task_still_retries_same_candidate(self):
+        resilience.reset_circuit_breakers()
+        self.inner.fail_times = 1
+        chain = [{"gateway": "db-gateway", "provider": "db-gateway", "model": "db-chat"}]
+        with patch.dict(os.environ, {
+            "RAG_GATEWAY_MAX_RETRIES": "2", "RAG_GATEWAY_RETRY_BASE_S": "0.01",
+        }), patch("services.ai.gateway.model_config.resolve_for_org",
+                  return_value=chain), \
+                patch("services.ai.gateway.policy._ensure_gateway_active", return_value=True):
+            result = self.gateway.complete(
+                system="", messages=[], max_tokens=8, temperature=0,
+                timeout=1, model=None, task="generation",
+            )
+        self.assertEqual(result.model, "db-chat")
+        self.assertEqual(self.inner.calls, 2)  # one same-model retry
+        resilience.reset_circuit_breakers()
+
     def test_embedding_uses_code_config_when_model_is_unset(self):
         with patch("services.ai.config.get_ai_config") as get_config:
             get_config.return_value.embedding_model = "code-embedding"
@@ -290,6 +326,17 @@ class TestResilience(unittest.TestCase):
 
 
 class TestProviderErrorMetadata(unittest.TestCase):
+    def test_output_cap_errors_are_permanent(self):
+        for message in (
+            "Generation hit the output cap before producing content - "
+            "raise the output cap for this task or select a model that emits a response.",
+            "nebius truncated the structured response at the output cap; "
+            "raise the cap or simplify the schema",
+        ):
+            exc = GatewayError(message)
+            self.assertFalse(exc.retryable, message)
+            self.assertEqual(resilience.classify_error(exc), "permanent")
+
     def test_retry_after_header_is_parsed(self):
         from services.ai.gateways.openai_compat import _parse_retry_after
 

@@ -836,7 +836,8 @@ class TestUnifiedRouter(unittest.TestCase):
     document_qa (the safe direction), and cancellation always propagates.
     """
 
-    def _router(self, payload=None, raises: Exception | None = None, structured=None):
+    def _router(self, payload=None, raises: Exception | None = None, structured=None,
+                config=None):
         from services.ai.rag.router import RouterService
 
         class GW:
@@ -859,7 +860,7 @@ class TestUnifiedRouter(unittest.TestCase):
                     ),
                 )
 
-        return RouterService(GW(payload, raises, structured), AIConfig())
+        return RouterService(GW(payload, raises, structured), config or AIConfig())
 
     def test_parses_structured_decision(self):
         decision = self._router({
@@ -970,6 +971,27 @@ class TestUnifiedRouter(unittest.TestCase):
         }).route("x", [])
         self.assertEqual(decision.confidence, 1.0)
 
+    def test_router_uses_configured_output_cap(self):
+        # Reasoning models spend part of the completion budget thinking
+        # before emitting JSON; the router cap must come from config, not
+        # a hardcoded value the env var RAG_MAX_OUTPUT_TOKENS cannot reach.
+        router = self._router(
+            {
+                "standalone_question": "x",
+                "intent": "document_qa",
+                "source": "documents",
+                "confidence": 0.9,
+            },
+            config=AIConfig(router_max_output_tokens=2048),
+        )
+        router.route("notice period?", [])
+        self.assertEqual(router.gateway.calls[0]["max_tokens"], 2048)
+        self.assertEqual(router.gateway.calls[0]["task"], "routing")
+
+    def test_router_output_cap_below_minimum_fails_config_validation(self):
+        with self.assertRaisesRegex(ValueError, "RAG_ROUTER_MAX_OUTPUT_TOKENS"):
+            AIConfig(router_max_output_tokens=128).validate()
+
     def test_mcp_source_without_tools_degrades_to_documents(self):
         decision = self._router({
             "standalone_question": "pr status?",
@@ -978,6 +1000,41 @@ class TestUnifiedRouter(unittest.TestCase):
             "confidence": 0.9,
         }).route("pr status?", [])
         self.assertEqual(decision.source, "documents")
+
+
+class TestHistoryRewriteOutputCap(unittest.TestCase):
+    """The standalone-question rewrite shares the routing task; its cap must
+    come from config too (a reasoning model burning 256 tokens thinking
+    before rewriting was a guaranteed fail-open)."""
+
+    def test_rewrite_uses_configured_output_cap(self):
+        from services.ai.rag.history import HistoryService
+
+        calls = []
+
+        class GW:
+            def complete(self, **kw):
+                calls.append(kw)
+                return GenerationResult(
+                    text="What is the notice period in the supplier agreement?",
+                    model="m", provider="p",
+                )
+
+        service = HistoryService(
+            GW(), AIConfig(rewrite_max_output_tokens=777))
+        rewritten = service.rewrite_standalone_question(
+            "what about the notice period?",
+            [{"role": "user", "content": "show me the supplier agreement"}],
+            timeout=1.0,
+        )
+        self.assertEqual(
+            rewritten, "What is the notice period in the supplier agreement?")
+        self.assertEqual(calls[0]["max_tokens"], 777)
+        self.assertEqual(calls[0]["task"], "routing")
+
+    def test_rewrite_output_cap_below_minimum_fails_config_validation(self):
+        with self.assertRaisesRegex(ValueError, "RAG_REWRITE_MAX_OUTPUT_TOKENS"):
+            AIConfig(rewrite_max_output_tokens=128).validate()
 
 
 class TestPipelineMcpRouting(unittest.TestCase):

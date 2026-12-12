@@ -314,10 +314,11 @@ class PolicyGateway(BaseGateway):
                 if reservation_id is not None and not accounting_failed:
                     self._release_budget(reservation_id)
 
-        # Light tasks fail fast to their fallback chain (no same-model retry):
-        # during a provider hang, 2 retries x timeout would hold the UI ~90s
-        # before fallback ever fired.
-        retries_override = 0 if task == "light" else None
+        # Light and routing tasks fail fast to their fallback chain (no
+        # same-model retry): during a provider hang, 2 retries x timeout
+        # would hold the UI ~90s before fallback ever fired. Routing is
+        # fail-open by design, so advancing the chain beats retrying.
+        retries_override = 0 if task in ("light", "routing") else None
         return complete_with_resilience(
             task=task,
             build_gateway=lambda candidate: self._gateway_for(candidate, resolution_cache),

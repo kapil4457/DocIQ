@@ -36,6 +36,10 @@ class TestPureSocialClassifier(unittest.TestCase):
             "Good morning", "good evening.", "How are you?", "What's up?",
             "How's it going?", "Thanks!", "thank you so much", "Bye",
             "see you later",
+            # Real-user greetings observed in production trails (a Tier-1
+            # miss on these sends them to the router/agent instead).
+            "Satsrikal", "Sat Sri Akal", "Ki haal chaal?",
+            "How are you doing??", "Hello ji",
         ):
             self.assertEqual(_pure_social_intent(text), "small_talk", text)
 
@@ -176,6 +180,18 @@ class TestPureSocialDispatch(unittest.TestCase):
         self.assertEqual(answer.intent, "small_talk")
         self.assertIn("Dox", answer.content)
         self.assertEqual(gateway.calls, [])  # provider-free short-circuit
+
+    def test_chit_chat_call_has_reasoning_headroom(self):
+        # The light call must not starve reasoning-budget models: 256 tokens
+        # is consumed by thinking alone on GLM-Flash-class models, which
+        # then fails the chain instead of answering. The cap is a ceiling,
+        # not a target — a plain reply still stops in a few tokens.
+        gateway = _FakeGateway()
+        orchestrator = _orchestrator(gateway)
+        orchestrator.answer_query(
+            _FakeDb(), conversation=_conversation(), query="Hola!",
+        )
+        self.assertGreaterEqual(gateway.calls[0].get("max_tokens") or 0, 1024)
 
     def test_greeting_plus_question_still_reaches_the_agent(self):
         # "Hola! What is CDN?" is substantive: the preflight must not swallow
@@ -366,6 +382,35 @@ class TestForcedStageKeepsSocialTerminalReachable(unittest.TestCase):
         # and with nothing checked it must be "required", not submit-only.
         self.assertEqual(gateway.complete_calls[0].get("tool_choice"), "auto")
         self.assertEqual(gateway.complete_calls[2].get("tool_choice"), "required")
+
+
+class TestAgentPreEvidenceBudget(unittest.TestCase):
+    """Pre-evidence loop iterations must give reasoning-budget models room
+    to think *and* emit a tool call. A 1024 ceiling is consumed by thinking
+    alone on DeepSeek/GLM-Flash-class models (observed `generation_failed`
+    turn), and a first-call output-cap error propagates as a failed turn."""
+
+    def test_first_loop_call_has_reasoning_headroom(self):
+        from tests.test_rag_guardrails import (
+            FakeGateway, StubRetrieval, _agent, _chunk, _result, _run, _tool_call,
+        )
+
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "status": "not_found", "blocks": [],
+            })]),
+            _result(tool_calls=[_tool_call("submit_answer", {
+                "status": "not_found", "blocks": [],
+            })]),
+        ])
+        _run(
+            _agent(gateway, StubRetrieval(results=[[_chunk(1)]])),
+            standalone="What is the notice period?",
+        )
+        self.assertGreaterEqual(
+            gateway.complete_calls[0].get("max_tokens") or 0, 2048,
+        )
 
 
 if __name__ == "__main__":

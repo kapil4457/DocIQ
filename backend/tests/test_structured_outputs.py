@@ -126,11 +126,14 @@ class TestNativeResponseFormatChannel(unittest.TestCase):
         gateway = _gateway()
         gateway._session.post = MagicMock(return_value=_ok_response(
             '{"standalone_question": "what is the notice per', finish_reason="length"))
-        with self.assertRaises(GatewayError):
+        with self.assertRaises(GatewayError) as raised:
             gateway.complete(
                 system="route", messages=[], max_tokens=64, temperature=0,
                 timeout=1, model="model-1", response_schema=turn_decision_schema(),
             )
+        # Truncated at the same cap, a same-model retry cannot recover.
+        self.assertFalse(raised.exception.retryable)
+        self.assertTrue(raised.exception.permanent)
 
     def test_non_object_payload_is_rejected(self):
         gateway = _gateway()

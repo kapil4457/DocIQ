@@ -126,11 +126,14 @@ def _capability_answer(tool_calling: bool) -> str:
 # answers; everything else keeps the typed routing/evidence contract.
 _GREETING_PHRASE = (
     r"(?:h+i+|h+e+y+|h+e+l+l+o+|h+o+l+a+|namaste|namaskar|howdy|greetings?|"
+    r"satsrikal|sat\s+sri\s+akal|sat\s+shri\s+akal|"
     r"good\s+(?:morning|afternoon|evening))"
-    r"(?:\s+(?:there|everyone|all|amigos|dox))?"
+    r"(?:\s+(?:there|everyone|all|amigos|dox|ji))?"
 )
 _SOCIAL_QUESTION_PHRASE = (
-    r"(?:how\s+are\s+you|how\s+is\s+it\s+going|how's\s+it\s+going|"
+    r"(?:how\s+are\s+you(?:\s+doing)?|how\s+is\s+it\s+going|"
+    r"how's\s+it\s+going|how\s+is\s+everything|"
+    r"ki\s+haal\s+chaal(?:\s+hai)?|"
     r"what's\s+up|whats\s+up|how\s+do\s+you\s+do)"
 )
 _THANKS_PHRASE = (
@@ -2116,7 +2119,10 @@ class RagOrchestrator:
         call_kwargs = {
             "system": system,
             "messages": messages,
-            "max_tokens": min(256, config.max_output_tokens),
+            # Ceiling only — replies are still instructed to 1-2 sentences;
+            # the headroom exists so reasoning-budget light models are not
+            # starved by their own thinking tokens (256 was consumed whole).
+            "max_tokens": min(1024, config.max_output_tokens),
             "temperature": 0.5,
             "timeout": config.generation_timeout,
             "model": None,

@@ -170,6 +170,13 @@ class TestOpenAICompatibleGateway(unittest.TestCase):
         self.assertEqual(raised.exception.prompt_tokens, 8)
         self.assertEqual(raised.exception.completion_tokens, 5)
         self.assertIn("reasoning tokens", str(raised.exception))
+        # A deterministic output-cap failure (reasoning burned the whole
+        # budget) cannot succeed on a same-model retry at the same cap, so
+        # resilience must advance the chain instead of retrying — and must
+        # not count it toward the provider circuit breaker.
+        self.assertFalse(raised.exception.retryable)
+        self.assertTrue(raised.exception.permanent)
+        self.assertEqual(raised.exception.error_kind, "permanent")
 
 
 if __name__ == "__main__":

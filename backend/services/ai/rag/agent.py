@@ -1576,11 +1576,15 @@ class AgenticRagService:
             # tool calls (search/ask_user/list) — reserving the full answer
             # budget there lets the model ramble and burns a minute per call
             # for nothing. Full budget only once evidence exists (submit
-            # stage) or when forced to submit.
+            # stage) or when forced to submit. The pre-evidence ceiling is
+            # nevertheless floored at 4096 (bounded by the configured cap):
+            # reasoning-budget models spend the whole old 1024 thinking
+            # before emitting any tool call, which read as a hard
+            # generation failure on the very first iteration.
             call_max_tokens = (
                 config.max_output_tokens
                 if (force_submit or has_checked_evidence)
-                else min(1024, config.max_output_tokens)
+                else min(4096, max(1024, config.max_output_tokens))
             )
             try:
                 result = self.gateway.complete(

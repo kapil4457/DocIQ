@@ -106,6 +106,9 @@ def _classify_retryable(message: str, status_code: int | None) -> bool:
         "schema rejected", "draft rejected", "structured", "no structured-output",
         "unsupported parameter", "unknown field", "not supported",
         "schema validation", "invalid request", "validation error",
+        # Deterministic at a fixed cap: the same model at the same cap
+        # will truncate again; advance the chain instead of retrying.
+        "output cap",
     )):
         return False
     # Unknown provider failures: retry (historical behavior, safest for
