@@ -4,9 +4,9 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-    Coins, MessageSquare, FolderOpen, LogIn, LogOut, ChevronDown, FileText, Building2, Users, Sparkles, UserRound, Settings, BookOpen, Menu, X } from "lucide-react";
+    Coins, MessageSquare, FolderOpen, LogIn, LogOut, ChevronDown, FileText, Building2, Users, Sparkles, UserRound, Settings, BookOpen, Menu, X, KeyRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useAuth, setUser, canUploadDocuments, type AuthUser } from "@/lib/auth";
+import { useAuth, logoutUser, canUploadDocuments, type AuthUser } from "@/lib/auth";
 
 type NavItem = {
   href: string;
@@ -220,10 +220,22 @@ function AccountButton({
               <Settings className="size-4 text-zinc-400" />
               Settings
             </button>
+            {user.passwordChangeRequired && (
+              <button
+                onClick={() => {
+                  onOpenChange(false);
+                  router.push("/change-password");
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-amber-700 hover:bg-amber-50 dark:text-amber-300 cursor-pointer"
+              >
+                <KeyRound className="size-4" />
+                Change temporary password
+              </button>
+            )}
             <button
-              onClick={() => {
-                setUser(null);
+              onClick={async () => {
                 onOpenChange(false);
+                await logoutUser();
                 router.push("/login");
               }}
               className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40 transition-colors cursor-pointer"

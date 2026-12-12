@@ -10,6 +10,9 @@ export interface AuthUser {
   role: "participant" | "org_admin" | "org_super_admin" | "super_admin";
   accessToken?: string;
   refreshToken?: string;
+  /** True when the account authenticated with a generated temporary
+   * password and must replace it before using the app. */
+  passwordChangeRequired?: boolean;
 }
 
 const STORAGE_KEY = "docusama.auth.user";
@@ -59,10 +62,43 @@ export function setUser(next: AuthUser | null) {
   notify();
 }
 
-export function updateTokens(accessToken: string, refreshToken?: string) {
+export function updateTokens(
+  accessToken: string,
+  refreshToken?: string,
+  passwordChangeRequired?: boolean,
+) {
   const current = getUser();
   if (!current) return;
-  setUser({ ...current, accessToken, refreshToken: refreshToken ?? current.refreshToken });
+  setUser({
+    ...current,
+    accessToken,
+    refreshToken: refreshToken ?? current.refreshToken,
+    passwordChangeRequired:
+      passwordChangeRequired ?? current.passwordChangeRequired,
+  });
+}
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+/**
+ * Best-effort server-side logout: revokes the refresh-token family before
+ * clearing local state. Network failures never block signing out locally.
+ */
+export async function logoutUser(): Promise<void> {
+  const current = getUser();
+  try {
+    if (current?.refreshToken) {
+      await fetch(`${API_BASE}/user/logout`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: current.refreshToken }),
+      });
+    }
+  } catch {
+    // Local sign-out proceeds regardless; the refresh token still expires.
+  } finally {
+    setUser(null);
+  }
 }
 
 function subscribe(listener: () => void) {

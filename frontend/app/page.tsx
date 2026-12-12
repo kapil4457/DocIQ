@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Plus, Loader2, MessageSquare, FileText, Sparkles, Building2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,11 @@ export default function HomePage() {
   const [workspaceName, setWorkspaceName] = useState("");
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Temporary-password sessions must replace the credential first.
+  useEffect(() => {
+    if (user?.passwordChangeRequired) router.replace("/change-password");
+  }, [user, router]);
 
   const createWorkspace = async () => {
     if (!workspaceName.trim() || !user) return;

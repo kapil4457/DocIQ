@@ -32,6 +32,8 @@ async function tryRefreshToken(): Promise<boolean> {
           ...current,
           accessToken: data.accessToken,
           refreshToken: data.refreshToken,
+          passwordChangeRequired:
+            data.passwordChangeRequired ?? current.passwordChangeRequired,
         });
         return true;
       })
@@ -60,6 +62,30 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
 
   if (res.status === 401 && (await tryRefreshToken())) {
     res = await execute();
+  }
+
+  // Temporary-password accounts are confined to the change-password flow
+  // by the backend; bounce the browser there instead of surfacing a 403.
+  if (
+    res.status === 403 &&
+    typeof window !== "undefined" &&
+    !path.startsWith("/user/change-password") &&
+    !path.startsWith("/user/logout")
+  ) {
+    try {
+      const probe = (await res.clone().json()) as { detail?: unknown };
+      if (
+        typeof probe?.detail === "string" &&
+        probe.detail.includes("temporary password")
+      ) {
+        // Full navigation: this lib has no router, and a hard load drops
+        // any half-rendered app state behind the forced-change gate.
+        // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+        window.location.href = "/change-password";
+      }
+    } catch {
+      // Non-JSON 403 body: fall through to the normal error handling.
+    }
   }
 
   if (!res.ok) {

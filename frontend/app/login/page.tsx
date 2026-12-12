@@ -18,9 +18,11 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Already authenticated (e.g. navigated here after a reload): send back home.
+  // Already authenticated (e.g. navigated here after a reload): send back
+  // home — or into the forced password-change flow for temporary passwords.
   useEffect(() => {
-    if (ready && user) router.replace("/");
+    if (!ready || !user) return;
+    router.replace(user.passwordChangeRequired ? "/change-password" : "/");
   }, [ready, user, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -49,9 +51,10 @@ export default function LoginPage() {
         role: data.role,
         accessToken: data.accessToken,
         refreshToken: data.refreshToken,
+        passwordChangeRequired: Boolean(data.passwordChangeRequired),
       };
       setUser(user);
-      router.push("/");
+      router.push(user.passwordChangeRequired ? "/change-password" : "/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
     } finally {
