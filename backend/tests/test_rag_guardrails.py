@@ -675,8 +675,12 @@ class TestAnswerService(unittest.TestCase):
 # The greeting/acknowledgment/capability/substantive-question regex gates
 # were removed with the typed-planning migration: the router decides
 # small_talk / capability / inventory / self_profile / document_qa, and the
-# agent's reply_conversationally is the model's typed social terminal. No
-# prose-shape heuristic may return as a routing contract.
+# agent's reply_conversationally is the model's typed social terminal. The
+# one exception is the orchestrator's pure-social preflight (see
+# tests.test_pure_social_preflight): a message that is ENTIRELY a greeting/
+# thanks/identity/capability phrase is answered deterministically, because
+# model-only social routing demonstrably traps plain-text greetings in the
+# no-context fallback. Any substantive clause still routes typed.
 
 
 # --- 5. Deterministic canned replies ---------------------------------------------

@@ -390,7 +390,9 @@ class McpToolBridge:
                     # connected documentation server answers. Rank by
                     # embedding similarity (descriptions embedded once and
                     # memoized; the query embedding is one call, the same
-                    # one retrieval pays). No embed_fn → no fallback.
+                    # one retrieval pays — or reuses the seeded vector when
+                    # one was supplied). No embed_fn AND no seed → no
+                    # fallback.
                     entries = self._semantic_tool_fallback(query, entries)
             else:
                 entries = entries[:_MAX_RELEVANT_TOOLS]
@@ -420,7 +422,12 @@ class McpToolBridge:
     def _semantic_tool_fallback(
         self, query: str, entries: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        if self._embed_fn is None or not entries:
+        if not entries:
+            return []
+        # A seeded query vector (already embedded upstream, e.g. by the
+        # semantic-cache probe) is honoured even without an embed_fn;
+        # without either there is nothing to rank with.
+        if self._embed_fn is None and self._seed_query_embedding is None:
             return []
         specific = _query_tokens(query) - _GENERIC_REQUEST_TOKENS
         if not specific:

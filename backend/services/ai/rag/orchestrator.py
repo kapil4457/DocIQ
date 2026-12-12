@@ -29,6 +29,7 @@ the exact not-found protocol.
 from __future__ import annotations
 import hashlib
 import logging
+import re
 import time
 import uuid
 
@@ -107,6 +108,76 @@ def _capability_answer(tool_calling: bool) -> str:
     return _CAPABILITY_ANSWER_ON if tool_calling else _CAPABILITY_ANSWER_OFF
 
 
+# --- Pure-social preflight ---------------------------------------------------
+# A message that is ENTIRELY a greeting / thanks / bye / assistant-identity
+# question, or an unqualified capability question ("what can you do?"), is
+# answered deterministically before any retrieval, MCP build or agent loop.
+# "Entirely" is the safety property: any additional substantive clause
+# ("Hola! What is 401k?") fails the fullmatch and falls through to the
+# normal routed/agent flow untouched.
+#
+# Why this exists: in agentic mode the model's tool choice is the only
+# router, and a model that answers a greeting in plain text (instead of
+# calling reply_conversationally) is trapped — plain text is never an
+# accepted terminal, the anti-stall path then forces submit_answer (which
+# cannot be grounded without evidence), and the turn ends in the canned
+# no-context reply after several wasted model calls. Pure social turns
+# carry no factual content, so a code fast path cannot leak ungrounded
+# answers; everything else keeps the typed routing/evidence contract.
+_GREETING_PHRASE = (
+    r"(?:h+i+|h+e+y+|h+e+l+l+o+|h+o+l+a+|namaste|namaskar|howdy|greetings?|"
+    r"good\s+(?:morning|afternoon|evening))"
+    r"(?:\s+(?:there|everyone|all|amigos|dox))?"
+)
+_SOCIAL_QUESTION_PHRASE = (
+    r"(?:how\s+are\s+you|how\s+is\s+it\s+going|how's\s+it\s+going|"
+    r"what's\s+up|whats\s+up|how\s+do\s+you\s+do)"
+)
+_THANKS_PHRASE = (
+    r"(?:thanks?|thank\s+you(?:\s+(?:so\s+much|a\s+lot|very\s+much))?|"
+    r"many\s+thanks|gracias(?:\s+amigos)?|thx|ty)"
+)
+_BYE_PHRASE = r"(?:bye|goodbye|good\s*bye|see\s+you(?:\s+later)?)"
+_IDENTITY_PHRASE = (
+    r"(?:who\s+are\s+you|what\s+is\s+your\s+name|what's\s+your\s+name|"
+    r"whats\s+your\s+name|who\s+is\s+dox|introduce\s+yourself|"
+    r"(?:can\s+you\s+)?introduce\s+yourself|tell\s+me\s+about\s+yourself)"
+)
+_CAPABILITY_PHRASE = (
+    r"(?:what\s+can\s+(?:you|u)\s+(?:do|help(?:\s+me)?(?:\s+with)?)|"
+    r"what\s+do\s+you\s+do|"
+    r"what\s+are\s+(?:your\s+)?capabilities|"
+    r"what\s+(?:tools|integrations)\s+do\s+you\s+have(?:\s+access\s+to)?)"
+)
+_SMALL_TALK_RE = re.compile(
+    rf"(?:{_GREETING_PHRASE}(?:\s+{_SOCIAL_QUESTION_PHRASE})?"
+    rf"|{_SOCIAL_QUESTION_PHRASE}|{_THANKS_PHRASE}|{_BYE_PHRASE}"
+    rf"|{_IDENTITY_PHRASE})"
+)
+_CAPABILITY_RE = re.compile(rf"(?:{_CAPABILITY_PHRASE})")
+
+
+def _pure_social_intent(query: str) -> str | None:
+    """Typed intent for a message that is PURELY social/capability, else None.
+
+    Normalizes case, whitespace and edge punctuation, then requires the
+    WHOLE message to match. Returns "small_talk", "capability" or None —
+    None means "not pure": the turn follows the normal router/agent flow.
+    """
+    text = " ".join(
+        str(query or "").casefold().replace("’", "'").replace(",", " ").split()
+    ).strip(" .!?…,\"'()[]{}")
+    while text and text[-1] in " .!?…,":
+        text = text[:-1].rstrip()
+    if not text:
+        return None
+    if _CAPABILITY_RE.fullmatch(text):
+        return "capability"
+    if _SMALL_TALK_RE.fullmatch(text):
+        return "small_talk"
+    return None
+
+
 def _has_verified_citations(citations: object, sources: object) -> bool:
     if not isinstance(citations, list) or not isinstance(sources, list):
         return False
@@ -178,6 +249,51 @@ class RagOrchestrator:
             self.answer.gateway = self._gateway
         return self._gateway
 
+    def _mcp_embed_fn(self):
+        """Query embedder for the MCP bridge's semantic tool fallback.
+
+        The bridge embeds a terse technical query ("What is CDN?") once and
+        ranks the user's stored tool-description embeddings against it.
+        Without an embed_fn that fallback is dead code — every lexical miss
+        offers the model NO MCP tools at all — so every bridge build in
+        this module must pass one (None only when the feature is disabled).
+        """
+        if not self.config.mcp_semantic_tools_enabled:
+            return None
+
+        def _embed(text: str) -> list[float]:
+            return self._gateway_lazy().embed_query(
+                text,
+                model=None,
+                timeout=self.config.embedding_timeout,
+                dimensions=self.config.embedding_dimensions,
+            )
+
+        return _embed
+
+    def _answer_capability(
+        self, db: Session, *, conversation, retrieval_metadata,
+        started, turn_id, gateway_provider, tool_calling,
+    ) -> ChatMessage:
+        """Deterministic capability answer: provider-free, citation-free."""
+        assistant = ChatMessage(
+            conversation_id=conversation.id,
+            turn_id=turn_id,
+            role=MessageRole.ASSISTANT,
+            category=MessageCategory.ANSWER,
+            content=_capability_answer(tool_calling),
+            citations={"sources": []},
+            intent=persisted_intent_label("capability"),
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            model=None,
+            provider=gateway_provider,
+            status="complete",
+            metadata_json={"small_talk": True, **retrieval_metadata},
+        )
+        db.add(assistant)
+        db.commit()
+        return assistant
+
     def _turn_usage_metadata(self) -> dict:
         """Per-turn provider-attempt reconciliation (all completions AND
         embeddings, successful or failed) for the persisted answer row."""
@@ -243,6 +359,25 @@ class RagOrchestrator:
             timeout=self.config.intent_timeout,
             available_mcp_tools=available_mcp_tools,
         )
+
+    def _routed_small_talk(self, query, recent_turns):
+        """Tier-2 social detection for agentic mode (see 4b preflight).
+
+        Short turns the Tier-1 phrase list misses — paraphrased social chat
+        ("How's your day going?", "thanks buddy") — get ONE typed router
+        call. Only a confident ``small_talk`` decision short-circuits to
+        the conversational reply; every other outcome (document_qa, low
+        confidence, router failure fail-open) returns None and the turn
+        proceeds to the agent loop unchanged. Long turns never pay for
+        the router call: social turns are short, document questions that
+        matter are not missing from the loop by being long.
+        """
+        if len(str(query or "").split()) > 6:
+            return None
+        decision = self._route(query, recent_turns, None)
+        if decision.intent == "small_talk" and decision.confidence >= 0.7:
+            return decision
+        return None
 
     def _pending_needs_info(self, db: Session, conversation_id) -> str | None:
         """The open clarifying question, if the LAST answer asked one.
@@ -459,6 +594,38 @@ class RagOrchestrator:
             cache_hit = None
             cache_embedding = None
 
+            # 4b. Pure-social preflight (both modes): a message that is
+            # entirely a greeting/thanks/bye/identity question goes straight
+            # to the conversational reply, and an unqualified capability
+            # question to the deterministic capability answer — no cache
+            # probe, no MCP bridge build, no agent loop. Skipped while a
+            # clarifying question is pending (the reply may be its answer).
+            # Anything with a substantive clause falls through untouched.
+            social_intent = (
+                None if pending_needs_info else _pure_social_intent(query)
+            )
+            if social_intent == "small_talk":
+                return self._answer_chit_chat(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    history_context=history_context,
+                    retrieval_metadata=retrieval_metadata,
+                    started=started,
+                    on_token=on_token,
+                    turn_id=turn_id,
+                )
+            if social_intent == "capability":
+                return self._answer_capability(
+                    db,
+                    conversation=conversation,
+                    retrieval_metadata=retrieval_metadata,
+                    started=started,
+                    turn_id=turn_id,
+                    gateway_provider=gateway_provider,
+                    tool_calling=_user_tool_calling,
+                )
+
             # 5. Agentic mode: the LOOP is the router. No rewrite call, no
             # compound gate — the agent decides routing, search wording and
             # re-searching itself. reply_conversationally covers non-document
@@ -477,6 +644,37 @@ class RagOrchestrator:
                 _user_tool_calling,
             )
             if effective_mode == "agentic":
+                # Tier-2 social routing: Tier 1 (4b) handled whole-message
+                # pure phrases; a SHORT paraphrased social turn still gets
+                # one typed router call before the bridge warmup / cache
+                # probe / agent loop. Only a confident small_talk decision
+                # short-circuits (to the same conversational reply) —
+                # anything else proceeds below exactly as before. Skipped
+                # while a clarifying question is pending.
+                if not pending_needs_info:
+                    routed = self._routed_small_talk(query, recent_turns)
+                    if routed is not None:
+                        retrieval_metadata["intent"] = {
+                            "label": persisted_intent_label(routed.intent),
+                            "typed_intent": routed.intent,
+                            "confidence": routed.confidence,
+                            "router": routed.router,
+                            "raw_query": query,
+                            "standalone_question": routed.standalone_question,
+                            "source": routed.source,
+                            "subquery_count": len(routed.subqueries),
+                        }
+                        return self._answer_chit_chat(
+                            db,
+                            conversation=conversation,
+                            query=query,
+                            history_context=history_context,
+                            retrieval_metadata=retrieval_metadata,
+                            started=started,
+                            on_token=on_token,
+                            turn_id=turn_id,
+                        )
+
                 # PARALLEL PREFLIGHT: the MCP bridge build (~2-5s of remote
                 # connects) overlaps the semantic-cache probe (an embedding
                 # round-trip) instead of running after it. The bridge is
@@ -534,6 +732,7 @@ class RagOrchestrator:
                             )
                             if config.mcp_semantic_tools_enabled
                             else None,
+                            embed_fn=self._mcp_embed_fn(),
                             semantic_distance=config.mcp_semantic_distance,
                             deadline=turn_deadline,
                             cancel_event=build_cancel,
@@ -659,6 +858,7 @@ class RagOrchestrator:
                     )
                     if config.mcp_semantic_tools_enabled
                     else None,
+                    embed_fn=self._mcp_embed_fn(),
                     semantic_distance=config.mcp_semantic_distance,
                     deadline=turn_deadline,
                     cancel_event=effective_cancel,
@@ -784,23 +984,15 @@ class RagOrchestrator:
                 )
 
             if typed_intent == "capability":
-                assistant = ChatMessage(
-                    conversation_id=conversation.id,
+                return self._answer_capability(
+                    db,
+                    conversation=conversation,
+                    retrieval_metadata=retrieval_metadata,
+                    started=started,
                     turn_id=turn_id,
-                    role=MessageRole.ASSISTANT,
-                    category=MessageCategory.ANSWER,
-                    content=_capability_answer(_user_tool_calling),
-                    citations={"sources": []},
-                    intent=intent_label,
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    model=None,
-                    provider=gateway_provider,
-                    status="complete",
-                    metadata_json={"small_talk": True, **retrieval_metadata},
+                    gateway_provider=gateway_provider,
+                    tool_calling=_user_tool_calling,
                 )
-                db.add(assistant)
-                db.commit()
-                return assistant
 
             if typed_intent == "inventory":
                 docs = self.retrieval.list_available_documents(
@@ -1693,6 +1885,7 @@ class RagOrchestrator:
                         )
                         if config.mcp_semantic_tools_enabled
                         else None,
+                        embed_fn=self._mcp_embed_fn(),
                         semantic_distance=config.mcp_semantic_distance,
                         deadline=turn_deadline,
                     )

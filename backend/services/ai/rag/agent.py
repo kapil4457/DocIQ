@@ -603,6 +603,13 @@ _FORCE_SUBMIT_CHOICE = {
     "type": "function",
     "function": {"name": "submit_answer"},
 }
+# Forced stage with NO evidence checked yet: demand *a* tool call instead of
+# naming submit_answer. Naming submit here structurally dooms a social turn
+# whose model ignored reply_conversationally twice — submit cannot be
+# grounded without evidence, so the turn dies in the no-context fallback.
+# "required" keeps every terminal reachable (reply_conversationally,
+# ask_user, search, submit); once evidence exists the named submit choice
+# above applies instead.
 
 
 # --- Agent system prompt -------------------------------------------------------
@@ -1585,7 +1592,13 @@ class AgenticRagService:
                     model=None,
                     task="generation",
                     tools=all_tools,
-                    tool_choice="auto" if not force_submit else _FORCE_SUBMIT_CHOICE,
+                    tool_choice=(
+                        "auto" if not force_submit
+                        else (
+                            _FORCE_SUBMIT_CHOICE if has_checked_evidence
+                            else "required"
+                        )
+                    ),
                 )
                 logger.debug(
                     "MODEL RESPONSE WITHOUT TOOL CALLS: %s",
