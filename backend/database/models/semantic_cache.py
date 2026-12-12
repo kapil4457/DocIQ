@@ -49,6 +49,17 @@ class SemanticCache(Base, AuditMixin):
     response_payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     # Watermark of the workspace's available documents at cache time.
     watermark: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Full cache-key identity (CacheKeyV2): the fingerprint is the exact
+    # match key; the individual context columns keep lookups indexable and
+    # auditable.
+    cache_key: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    sharing_class: Mapped[str] = mapped_column(String(32), nullable=False, default="user")
+    document_scope: Mapped[str] = mapped_column(String(128), nullable=False, default="all")
+    history_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="none")
+    tool_config_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="none")
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
+    guardrail_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
+    model_version: Mapped[str] = mapped_column(String(256), nullable=False, default="auto")
     hit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     similarity: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
@@ -59,4 +70,13 @@ class SemanticCache(Base, AuditMixin):
     __table_args__ = (
         Index("ix_semantic_cache_tenant", "organization_id", "workspace_id"),
         Index("ix_semantic_cache_query", "organization_id", "workspace_id", "query_text"),
+        Index(
+            "ix_semantic_cache_exact",
+            "organization_id", "workspace_id", "createdBy", "cache_key",
+        ),
+        Index(
+            "ix_semantic_cache_context",
+            "organization_id", "workspace_id", "createdBy",
+            "watermark", "document_scope", "sharing_class",
+        ),
     )

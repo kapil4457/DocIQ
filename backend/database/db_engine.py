@@ -57,6 +57,47 @@ def _apply_column_migrations(conn) -> None:
          "GENERATED ALWAYS AS (to_tsvector('english', content)) STORED"),
         ("document_chunks", None,
          'CREATE INDEX IF NOT EXISTS ix_chunks_search_tsv ON document_chunks USING GIN (search_tsv)'),
+        # CacheKeyV2 context columns: exact lookups match the full answer
+        # context, semantic lookups additionally filter by the context
+        # fingerprints. Existing rows are cleared once by the migration
+        # below, so every retained row carries a real key.
+        ("semantic_cache", "cache_key",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS cache_key VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("semantic_cache", "sharing_class",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS sharing_class VARCHAR(32) NOT NULL DEFAULT 'user'"),
+        ("semantic_cache", "document_scope",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS document_scope VARCHAR(128) NOT NULL DEFAULT 'all'"),
+        ("semantic_cache", "history_fingerprint",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS history_fingerprint VARCHAR(64) NOT NULL DEFAULT 'none'"),
+        ("semantic_cache", "tool_config_fingerprint",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS tool_config_fingerprint VARCHAR(64) NOT NULL DEFAULT 'none'"),
+        ("semantic_cache", "prompt_version",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS prompt_version VARCHAR(32) NOT NULL DEFAULT 'v1'"),
+        ("semantic_cache", "guardrail_version",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS guardrail_version VARCHAR(32) NOT NULL DEFAULT 'v1'"),
+        ("semantic_cache", "model_version",
+         "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS model_version VARCHAR(256) NOT NULL DEFAULT 'auto'"),
+        ("semantic_cache", None,
+         'CREATE INDEX IF NOT EXISTS ix_semantic_cache_exact '
+         'ON semantic_cache (organization_id, workspace_id, "createdBy", cache_key)'),
+        ("semantic_cache", None,
+         'CREATE INDEX IF NOT EXISTS ix_semantic_cache_context '
+         'ON semantic_cache (organization_id, workspace_id, "createdBy", watermark, '
+         'document_scope, sharing_class)'),
+        # Retrieval/latest-version/inventory composite indexes for databases
+        # created before these index definitions existed.
+        ("document_versions", None,
+         'CREATE INDEX IF NOT EXISTS ix_document_versions_latest_available '
+         'ON document_versions ("documentId", status, "createdAt")'),
+        ("document_versions", None,
+         'CREATE INDEX IF NOT EXISTS ix_document_versions_status_created '
+         'ON document_versions (status, "createdAt")'),
+        ("document_chunks", None,
+         'CREATE INDEX IF NOT EXISTS ix_document_chunks_version_order '
+         'ON document_chunks (version_id, chunk_index, chunk_id)'),
+        ("document_chunks", None,
+         'CREATE INDEX IF NOT EXISTS ix_document_chunks_scope_version '
+         'ON document_chunks (organization_id, workspace_id, version_id)'),
         # AI credits: micro-dollar cost column (replaces the earlier cent-
         # grained cost_cents). The one-time migration below converts legacy
         # cent rows (×10 000) and drops the old column ONLY after the
@@ -147,6 +188,13 @@ ONE_TIME_MIGRATIONS: list[tuple[str, str]] = [
         # cannot prove otherwise, so the ambiguous rows are invalidated once.
         # New rows are written per user and for document-only turns only
         # (see services/ai/rag/semantic_cache.py).
+        "DELETE FROM semantic_cache",
+    ),
+    (
+        "clear_contextless_semantic_cache",
+        # Rows written before CacheKeyV2 carry no history/tool/prompt/model
+        # context. Their payload cannot prove which context produced them,
+        # so they are cleared once rather than served with default keys.
         "DELETE FROM semantic_cache",
     ),
     (

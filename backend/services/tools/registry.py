@@ -61,6 +61,7 @@ def build_builtin_registry(config) -> dict[str, ToolSpec]:
                 "properties": {
                     "query": {"type": "string"},
                     "document_ids": {"type": "array", "items": {"type": "string"}},
+                    "media_types": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["query"],
                 "additionalProperties": False,

@@ -43,7 +43,7 @@ from database.models.chat import (
 from services.ai.config import AIConfig
 from services.ai.gateways.base import GatewayCancelled, GatewayError
 from services.ai.credits.service import AiCreditsExhaustedError
-from services.ai.rag.retrieval import RetrievalService
+from services.ai.rag.retrieval import RetrievalService, ScorePolicy
 from services.ai.rag import semantic_cache
 from services.ai import guardrails
 from services.ai.rag.history import HistoryService
@@ -496,14 +496,20 @@ class RagOrchestrator:
                 try:
                     if not pending_needs_info:
                         probe_started = time.perf_counter()
+                        agent_tool_fp = semantic_cache.tool_config_fingerprint_for(
+                            mcp_config, tool_calling_enabled=_user_tool_calling,
+                        )
                         cache_hit, cache_embedding = self._cache_probe(
                             db,
                             conversation=conversation,
                             query=query,
+                            standalone=query,
                             document_ids=document_ids,
                             started=started,
                             retrieval_metadata=retrieval_metadata,
                             turn_id=turn_id,
+                            history_context=history_context,
+                            tool_config_fingerprint=agent_tool_fp,
                         )
                         if cache_hit is not None:
                             return cache_hit
@@ -534,6 +540,7 @@ class RagOrchestrator:
                         mcp_bridge=mcp_bridge,
                         turn_id=turn_id,
                         turn_deadline=turn_deadline,
+                        cache_tool_fingerprint=agent_tool_fp,
                     )
                 finally:
                     # ONE bridge owner: whatever the prewarm built is closed
@@ -635,10 +642,18 @@ class RagOrchestrator:
                         db,
                         conversation=conversation,
                         query=query,
+                        standalone=standalone,
                         document_ids=document_ids,
                         started=started,
                         retrieval_metadata=retrieval_metadata,
                         turn_id=turn_id,
+                        history_context=history_context,
+                        tool_config_fingerprint=(
+                            semantic_cache.tool_config_fingerprint_for(
+                                mcp_config,
+                                tool_calling_enabled=_user_tool_calling,
+                            )
+                        ),
                     )
                     if cache_hit is not None:
                         return cache_hit
@@ -841,6 +856,11 @@ class RagOrchestrator:
                 document_ids=document_ids,
                 min_chunk_chars=config.min_chunk_chars,
                 keyword_query=standalone,
+                score_policy=ScorePolicy(
+                    rerank=bool(getattr(config, "retrieval_rerank_enabled", False)),
+                    rerank_top_n=int(getattr(config, "retrieval_rerank_top_n", 20)),
+                    rerank_weight=float(getattr(config, "retrieval_rerank_weight", 0.25)),
+                ),
             )
 
             # 7. Empty retrieval → graceful no-context answer. A RETRIEVAL
@@ -936,6 +956,8 @@ class RagOrchestrator:
                             "document_id": c.document_id,
                             "version_id": c.version_id,
                             "distance": c.distance,
+                            "text_score": c.text_score,
+                            "rrf_score": c.rrf_score,
                             "pages": c.pages,
                         }
                         for i, c in enumerate(retrieval.chunks, start=1)
@@ -960,22 +982,35 @@ class RagOrchestrator:
                 model=answer_result.model,
                 provider=answer_result.provider,
                 status="complete" if answer_result.citations_complete else "degraded",
-                # When the model asked a clarifying question, surface it to
-                # the UI via metadata; normal answers carry no metadata.
-                metadata_json=(
-                    {"needs_info": answer_result.needs_info}
-                    if answer_result.needs_info else None
-                ),
+                # Clarifying questions surface via metadata; grounding metrics
+                # and validated blocks travel with the answer so citation
+                # quality is observable.
+                metadata_json={
+                    **({"needs_info": answer_result.needs_info}
+                       if answer_result.needs_info else {}),
+                    **({"grounding": answer_result.grounding}
+                       if answer_result.grounding else {}),
+                    **({"blocks": answer_result.blocks}
+                       if answer_result.blocks else {}),
+                } or None,
             )
             db.add(retrieval_row)
             db.add(assistant)
             db.commit()
             self._cache_maybe_store(
                 db, conversation=conversation, user_id=conversation.user_id,
-                query=query, assistant=assistant,
+                query=query, standalone=standalone, assistant=assistant,
                 query_embedding=cache_embedding,
                 output_guardrail_passed=not output_screen.violations,
                 document_ids=document_ids,
+                history_context=history_context,
+                tool_config_fingerprint=(
+                    semantic_cache.tool_config_fingerprint_for(
+                        mcp_config, tool_calling_enabled=_user_tool_calling,
+                    )
+                ),
+                blocks=answer_result.blocks,
+                grounding=answer_result.grounding,
                 sources=[
                     {
                         "source_no": i,
@@ -1072,39 +1107,114 @@ class RagOrchestrator:
             dimensions=config.embedding_dimensions,
         )
 
+    def _cache_model_version(self, organization_id) -> str:
+        """Fingerprint of the configured generation-model chain.
+
+        The cache key must include the model version, but the actual model is
+        chosen lazily inside the gateway. The configured chain is the stable
+        proxy: a chain change invalidates old answers. Failures degrade to
+        the explicit ``auto`` key rather than breaking the probe.
+        """
+        try:
+            if not isinstance(organization_id, uuid.UUID):
+                return "auto"
+            cached = getattr(self, "_cache_model_version_cached", None)
+            now = time.monotonic()
+            if cached and cached[0] == organization_id and now - cached[1] < 60.0:
+                return cached[2]
+            from services.ai.gateway import model_config
+
+            chain = model_config.resolve_for_org(organization_id, "generation")
+            names = [
+                f"{candidate.get('gateway')}:{candidate.get('model')}"
+                for candidate in chain
+                if candidate.get("model")
+            ]
+            value = (
+                hashlib.sha256("|".join(names).encode("utf-8")).hexdigest()[:16]
+                if names else "auto"
+            )
+            self._cache_model_version_cached = (organization_id, now, value)
+            return value
+        except Exception as exc:  # noqa: BLE001 — cache context is best-effort
+            logger.warning("Model-version fingerprint failed (non-fatal): %s", exc)
+            return "auto"
+
     def _cache_probe(
         self,
         db: Session,
         *,
         conversation: ChatConversation,
         query: str,
+        standalone: str | None = None,
         document_ids: list[uuid.UUID] | None = None,
         started: float,
         retrieval_metadata: dict,
         turn_id: uuid.UUID | None = None,
+        history_context=None,
+        tool_config_fingerprint: str = "none",
+        model_version: str | None = None,
     ) -> tuple[ChatMessage | None, list[float] | None]:
         """Return a cache hit and its query vector, or a miss with the vector.
 
-        Cache failures fall through to the normal RAG path except for credit
-        exhaustion, which must remain visible to the caller. Every failure
-        here is ISOLATED: the request session is explicitly rolled back so
-        a failed best-effort cache read can never poison the main turn.
+        The exact-context lookup runs FIRST and needs no embedding at all.
+        Only a miss proceeds to the semantic lookup, which pays one embedding
+        call. Cache failures fall through to the normal RAG path except for
+        credit exhaustion, which must remain visible to the caller. Every
+        failure here is ISOLATED: the request session is explicitly rolled
+        back so a failed best-effort cache read can never poison the main
+        turn.
         """
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
             return None, None
-        # Org-global conversations (workspace_id NULL) participate too: the
-        # lookup filters workspace_id IS NULL (same-org isolation unchanged),
-        # the document-scope key covers per-turn restrictions, and the
-        # watermark fingerprints org-global documents. Conversational
-        # traffic never reaches this probe: it only runs for typed
-        # document_qa turns, and it is bypassed while a clarifying
-        # question is pending.
+        probe_query = (standalone or query).strip() or query
+        model_version = model_version or self._cache_model_version(
+            conversation.organization_id
+        )
+        key = None
+        if db is not None:
+            try:
+                watermark = semantic_cache.current_watermark(
+                    db, conversation.organization_id, conversation.workspace_id
+                )
+                key = semantic_cache.build_cache_key(
+                    organization_id=conversation.organization_id,
+                    workspace_id=conversation.workspace_id,
+                    user_id=conversation.user_id,
+                    query=probe_query,
+                    document_watermark=watermark,
+                    document_scope=_document_scope_key(document_ids),
+                    history_fingerprint=semantic_cache.history_fingerprint_for(
+                        history_context
+                    ),
+                    tool_config_fingerprint=tool_config_fingerprint,
+                    model_version=model_version,
+                )
+                entry = semantic_cache.lookup_exact(db, key=key)
+                if entry is not None:
+                    replayed = self._replay_cache_entry(
+                        db,
+                        entry=entry,
+                        conversation=conversation,
+                        started=started,
+                        retrieval_metadata=retrieval_metadata,
+                        turn_id=turn_id,
+                        similarity=1.0,
+                    )
+                    if replayed is not None:
+                        return replayed, None
+            except (AiCreditsExhaustedError, GatewayCancelled):
+                raise
+            except Exception as exc:  # noqa: BLE001 — probe must never break a turn
+                logger.warning("Semantic cache exact probe failed (non-fatal): %s", exc)
+                self._safe_rollback(db, "cache exact probe")
+                key = None
+
         # Empty-scope short-circuit: if this org has NO cacheable entries at
-        # all, no lookup can possibly hit — skip the embedding round-trip
-        # (5-15s when the embedding provider is slow). One indexed count, no
-        # vector math. Once the first answer is stored, the probe resumes
-        # paying its way. (Skipped when db is None — test harnesses.)
+        # all, no semantic lookup can possibly hit — skip the embedding
+        # round-trip (5-15s when the embedding provider is slow). One indexed
+        # count, no vector math. (Skipped when db is None — test harnesses.)
         from sqlalchemy import select as _select, func as _func
         from database.models.semantic_cache import SemanticCache as _SC
         entry_count = None
@@ -1125,24 +1235,20 @@ class RagOrchestrator:
                 entry_count = None
         if entry_count == 0:
             return None, None
+
         embedding = None
         try:
             gateway = self._gateway_lazy()
-            gateway_provider = gateway.provider_name
             embedding = gateway.embed_query(
-                query,
+                probe_query,
                 model=None,
                 timeout=config.embedding_timeout,
                 dimensions=config.embedding_dimensions,
             )
-            entry, similarity = semantic_cache.lookup(
-                db,
-                organization_id=conversation.organization_id,
-                workspace_id=conversation.workspace_id,
-                user_id=conversation.user_id,
-                query=query,
-                query_embedding=embedding,
-                document_scope=_document_scope_key(document_ids),
+            if db is None or key is None:
+                return None, embedding
+            entry, similarity = semantic_cache.lookup_semantic(
+                db, key=key, query_embedding=embedding,
             )
         except Exception as exc:  # noqa: BLE001 — cache misses must never break a turn
             if isinstance(exc, (AiCreditsExhaustedError, GatewayCancelled)):
@@ -1152,25 +1258,92 @@ class RagOrchestrator:
             return None, None
         if entry is None:
             return None, embedding
+        replayed = self._replay_cache_entry(
+            db,
+            entry=entry,
+            conversation=conversation,
+            started=started,
+            retrieval_metadata=retrieval_metadata,
+            turn_id=turn_id,
+            similarity=similarity,
+        )
+        if replayed is None:
+            return None, embedding
+        return replayed, embedding
 
+    def _replay_cache_entry(
+        self,
+        db: Session,
+        *,
+        entry,
+        conversation: ChatConversation,
+        started: float,
+        retrieval_metadata: dict,
+        turn_id: uuid.UUID | None,
+        similarity: float | None,
+    ) -> ChatMessage | None:
+        """Re-screen a cached answer before it is replayed.
+
+        A cached row is only served when its payload is still grounded,
+        complete, non-clarifying, and passes the CURRENT output guardrail.
+        Everything else is a miss: stale or unsafe cached text must never
+        bypass the checks a fresh answer goes through.
+        """
         payload = entry.response_payload or {}
         if not isinstance(payload, dict):
-            return None, embedding
+            return None
         content = payload.get("content") or ""
         sources = payload.get("sources") or []
         citations = payload.get("citations") or []
+        blocks = payload.get("blocks") or []
         if (not content or payload.get("grounded") is not True
                 or payload.get("status") != "complete"
-                or payload.get("needs_info")
-                or not _has_verified_citations(citations, sources)):
-            return None, embedding
+                or payload.get("needs_info")):
+            return None
         # Defense in depth: a canned not-found reply must never replay from
-        # the cache even if a buggy writer stored it — it carries no
-        # citations, and serving it would look like a broken turn with no
-        # thinking trail at all. Exact-match against the canonical reply
-        # (a constant comparison, never prose detection).
+        # the cache even if a buggy writer stored it.
         if content.strip() == NOT_FOUND_ANSWER:
-            return None, embedding
+            return None
+        # Re-screen on replay: prompt/PII policy may have changed since the
+        # row was written. Any current violation is a miss (fail closed).
+        screened = guardrails.screen_output(content)
+        if screened.violations:
+            logger.warning(
+                "Cached answer rejected on replay screening: %s",
+                "; ".join(screened.violations),
+            )
+            return None
+        if screened.text is not None:
+            content = screened.text
+
+        available_chunk_ids = {
+            str(source.get("chunk_id"))
+            for source in sources
+            if isinstance(source, dict) and source.get("chunk_id")
+        }
+        if not _has_verified_citations(citations, sources):
+            return None
+        if blocks:
+            # Per-block re-validation: every stored block must still carry at
+            # least one chunk id that exists in the source set.
+            for block in blocks:
+                if not isinstance(block, dict):
+                    return None
+                if not str(block.get("markdown") or "").strip():
+                    return None
+                block_ids = {
+                    str(chunk_id)
+                    for chunk_id in (block.get("document_chunk_ids") or [])
+                    if chunk_id
+                }
+                if not (block_ids & available_chunk_ids):
+                    return None
+
+        try:
+            gateway = self._gateway_lazy()
+            gateway_provider = getattr(gateway, "provider_name", None) or "unknown"
+        except Exception:  # noqa: BLE001 — provider identity is presentation only
+            gateway_provider = "unknown"
         retrieval_row = ChatMessage(
             conversation_id=conversation.id,
             turn_id=turn_id,
@@ -1181,7 +1354,8 @@ class RagOrchestrator:
                 **retrieval_metadata,
                 "cache_hit": True,
                 "cache_id": str(entry.id),
-                "top_k": config.top_k,
+                "cache_kind": "exact" if similarity == 1.0 else "semantic",
+                "top_k": self.config.top_k,
                 "chunks_found": len(sources),
                 "sources": sources,
             },
@@ -1205,6 +1379,8 @@ class RagOrchestrator:
             metadata_json={
                 "cache_hit": True,
                 "cache_similarity": round(similarity, 6) if similarity is not None else None,
+                **({"grounding": payload["grounding"]} if payload.get("grounding") else {}),
+                **({"blocks": blocks} if blocks else {}),
             },
         )
         db.add(retrieval_row)
@@ -1216,7 +1392,7 @@ class RagOrchestrator:
             logger.warning("Semantic cache hit accounting failed (non-fatal): %s", exc)
             self._safe_rollback(db, "cache hit accounting")
         logger.info("Semantic cache hit (%.3f) for conversation %s", similarity or 0.0, conversation.id)
-        return assistant, embedding
+        return assistant
 
     def _cache_maybe_store(
         self,
@@ -1231,6 +1407,12 @@ class RagOrchestrator:
         output_guardrail_passed: bool,
         document_ids: list[uuid.UUID] | None = None,
         document_only: bool = True,
+        standalone: str | None = None,
+        history_context=None,
+        tool_config_fingerprint: str = "none",
+        model_version: str | None = None,
+        blocks: list[dict] | None = None,
+        grounding: dict | None = None,
     ) -> None:
         """Cache a grounded answer for future lookups. Best-effort; a failure
         here must never surface to the user.
@@ -1238,7 +1420,9 @@ class RagOrchestrator:
         `document_only=False` (the turn used MCP tools, scoped SQL/profile
         queries or runtime-context lookups) disables the write entirely —
         the cache holds standalone document-only answers only, and never
-        hybrid/external or otherwise user-specific tool output."""
+        hybrid/external or otherwise user-specific tool output. Failed,
+        degraded and clarifying answers are never cached.
+        """
         config = self.config
         if not config.semantic_cache_enabled or config.semantic_cache_bypass:
             return
@@ -1257,25 +1441,65 @@ class RagOrchestrator:
         citations = (assistant.citations or {}).get("sources", [])
         if not _has_verified_citations(citations, sources):
             return
+        if blocks:
+            # Cached blocks are re-validated against the stored sources on
+            # replay; a block with no document chunk ids could never pass
+            # that check, so such a turn is not cacheable with blocks.
+            if any(
+                not (block.get("document_chunk_ids") or [])
+                for block in blocks
+                if isinstance(block, dict)
+            ) or any(not isinstance(block, dict) for block in blocks):
+                return
+        store_query = (standalone or query).strip() or query
+        key = None
+        if db is not None:
+            try:
+                watermark = semantic_cache.current_watermark(
+                    db, conversation.organization_id, conversation.workspace_id
+                )
+                key = semantic_cache.build_cache_key(
+                    organization_id=conversation.organization_id,
+                    workspace_id=conversation.workspace_id,
+                    user_id=user_id,
+                    query=store_query,
+                    document_watermark=watermark,
+                    document_scope=_document_scope_key(document_ids),
+                    history_fingerprint=semantic_cache.history_fingerprint_for(
+                        history_context
+                    ),
+                    tool_config_fingerprint=tool_config_fingerprint,
+                    model_version=model_version or self._cache_model_version(
+                        conversation.organization_id
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 — key build is best-effort
+                logger.warning("Semantic cache key build failed (non-fatal): %s", exc)
+                self._safe_rollback(db, "cache key build")
+                key = None
+        kwargs = {
+            "organization_id": conversation.organization_id,
+            "workspace_id": conversation.workspace_id,
+            "user_id": user_id,
+            "query": store_query,
+            "query_embedding": query_embedding,
+            "document_scope": _document_scope_key(document_ids),
+            "payload": {
+                "content": assistant.content,
+                "citations": citations,
+                "sources": sources,
+                "model": assistant.model,
+                "provider": assistant.provider,
+                "status": assistant.status,
+                "grounded": True,
+                "blocks": blocks or [],
+                "grounding": grounding or {},
+            },
+        }
+        if key is not None:
+            kwargs["key"] = key
         try:
-            semantic_cache.store(
-                db,
-                organization_id=conversation.organization_id,
-                workspace_id=conversation.workspace_id,
-                user_id=user_id,
-                query=query,
-                query_embedding=query_embedding,
-                document_scope=_document_scope_key(document_ids),
-                payload={
-                    "content": assistant.content,
-                    "citations": citations,
-                    "sources": sources,
-                    "model": assistant.model,
-                    "provider": assistant.provider,
-                    "status": assistant.status,
-                    "grounded": True,
-                },
-            )
+            semantic_cache.store(db, **kwargs)
         except Exception as exc:  # noqa: BLE001 — cache writes are best-effort
             logger.warning("Semantic cache store failed (non-fatal): %s", exc)
             self._safe_rollback(db, "cache store")
@@ -1302,6 +1526,7 @@ class RagOrchestrator:
         mcp_tool_query: str | None = None,
         turn_id: uuid.UUID | None = None,
         turn_deadline: float | None = None,
+        cache_tool_fingerprint: str = "none",
     ) -> ChatMessage:
         """Bounded tool-calling loop (RAG_MODE=agentic). The loop is the
         router: the model decides search / re-search / ask-user /
@@ -1496,6 +1721,10 @@ class RagOrchestrator:
                     and metadata.get("mcp_server")
                     and metadata.get("mcp_tool")
                 }),
+                **({"grounding": getattr(result, "grounding", None)}
+                   if getattr(result, "grounding", None) else {}),
+                **({"blocks": getattr(result, "blocks", None)}
+                   if getattr(result, "blocks", None) else {}),
                 "agentic": {
                     "iterations": result.model_iterations,
                     "tool_calls": sum(
@@ -1512,11 +1741,16 @@ class RagOrchestrator:
         db.commit()
         self._cache_maybe_store(
             db, conversation=conversation, user_id=conversation.user_id,
-            query=query, assistant=assistant, sources=result.turn_sources,
+            query=query, standalone=standalone, assistant=assistant,
+            sources=result.turn_sources,
             query_embedding=cache_embedding,
             output_guardrail_passed=not output_screen.violations,
             document_ids=document_ids,
             document_only=_is_document_only_turn(result.steps),
+            history_context=history_context,
+            tool_config_fingerprint=cache_tool_fingerprint,
+            blocks=getattr(result, "blocks", None),
+            grounding=getattr(result, "grounding", None),
         )
         return assistant
 
@@ -1705,6 +1939,12 @@ class RagOrchestrator:
                     max_distance=config.max_distance,
                     document_ids=document_ids,
                     min_chunk_chars=config.min_chunk_chars,
+                    keyword_query=sub.question,
+                    score_policy=ScorePolicy(
+                        rerank=bool(getattr(config, "retrieval_rerank_enabled", False)),
+                        rerank_top_n=int(getattr(config, "retrieval_rerank_top_n", 20)),
+                        rerank_weight=float(getattr(config, "retrieval_rerank_weight", 0.25)),
+                    ),
                 )
             except GatewayError as exc:
                 if isinstance(exc, GatewayCancelled):
@@ -1731,6 +1971,8 @@ class RagOrchestrator:
                             "document_id": c.document_id,
                             "version_id": c.version_id,
                             "distance": c.distance,
+                            "text_score": c.text_score,
+                            "rrf_score": c.rrf_score,
                             "pages": c.pages,
                         }
                         for i, c in enumerate(retrieval.chunks, start=1)
@@ -1816,6 +2058,10 @@ class RagOrchestrator:
                     },
                     **({"needs_info": answer_result.needs_info}
                        if answer_result.needs_info else {}),
+                    **({"grounding": answer_result.grounding}
+                       if answer_result.grounding else {}),
+                    **({"blocks": answer_result.blocks}
+                       if answer_result.blocks else {}),
                 },
             )
             db.add(assistant)
@@ -1870,6 +2116,9 @@ class RagOrchestrator:
                     **retrieval_metadata,
                 },
                 **({"needs_info": needs_info} if needs_info else {}),
+                **({"grounding": synthesis.grounding}
+                   if synthesis.grounding else {}),
+                **({"blocks": synthesis.blocks} if synthesis.blocks else {}),
             },
         )
         db.add(assistant)

@@ -80,4 +80,13 @@ class DocumentVersion(Base, AuditMixin):
             "ingestion_lease_expires_at",
             postgresql_where=ingested_at.is_(None),
         ),
+        # Latest-version resolution: per document, the newest available row.
+        # The DISTINCT ON / ORDER BY shape is (documentId, createdAt DESC).
+        Index(
+            "ix_document_versions_latest_available",
+            "documentId", "status", "createdAt",
+        ),
+        # Scope-wide watermark and inventory: available rows ordered by
+        # creation across the organization.
+        Index("ix_document_versions_status_created", "status", "createdAt"),
     )

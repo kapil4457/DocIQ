@@ -153,7 +153,7 @@ flowchart TB
     PERSIST1 --> INGUARD{"input guardrail:<br/>prompt-injection screen<br/>(deterministic, zero-cost)"}
     INGUARD -- "injection detected" --> REFUSE["canned refusal<br/>+ violations in audit metadata"]
     INGUARD -- clean --> HIST["history: verbatim recent turns<br/>+ cached older-turn summary"]
-    HIST --> CACHE{"semantic cache probe<br/>exact match → cosine hit;<br/>watermark-staled"}
+    HIST --> CACHE{"semantic cache probe<br/>context-keyed exact → cosine;<br/>watermark-staled"}
     CACHE -- hit --> REPLAY["replay cached answer<br/>+ stored citations/sources<br/>(flagged cache_hit)"]
     CACHE -- miss --> MODE{"RAG_MODE"}
     MODE -- agentic --> AGENT["agent loop IS the router:<br/>evidence tools + reply_conversationally · ask_user ·<br/>submit_answer (typed AnswerDraft blocks)"]
@@ -197,7 +197,7 @@ flowchart TB
 | Deterministic screens never route | `guardrails/` - input screens REFUSE and output screens MASK/FLAG; routing is the typed model decision |
 | Only `GatewayError` is caught; every turn persists user message + failed answer row | orchestrator error path |
 | History fetch reads only `QUERY`/`ANSWER` rows — tool/retrieval rows never pollute future context | `history.py` |
-| The semantic cache is tenant-scoped unconditionally and staled by a document watermark — an answer can't outlive its evidence | `semantic_cache.py` |
+| The semantic cache is user-scoped and keyed by the full answer context (document scope, history, tool surface, prompt/guardrail/model versions) plus a document watermark — an answer can neither cross users/contexts nor outlive its evidence | `semantic_cache.py` |
 
 ---
 
@@ -532,13 +532,17 @@ the database. Each service loads its own `.env` (copy the `.env.example`):
 | Storage | `R2_*` (or `R2_ENDPOINT_URL` for any S3-compatible store) | shares the same store | — |
 | MCP | `RAG_MCP_TOOL_POLICY`, `RAG_MCP_READ_ONLY_TOOLS`, `MCP_ALLOW_LOOPBACK` (dev/eval only) | — | `EVAL_ENABLE_MCP_CASES` |
 | Noise floor | `RAG_MIN_CHUNK_CHARS` | `MIN_CHUNK_CHARS` (keep in sync) | — |
+| Reranking | `RAG_RERANK_ENABLED` (default off), `RAG_RERANK_TOP_N`, `RAG_RERANK_WEIGHT` | — | — |
 | Rate limiting | `RATE_LIMIT_*` (slowapi; `RATE_LIMIT_STORAGE_URI=redis://...` for multi-instance) | — | — |
 | Guardrails | `RAG_GUARDRAILS_*` (input injection, output PII mask/flag) | — | — |
 | Semantic cache | `RAG_SEMANTIC_CACHE_*`, `RAG_CACHE_BYPASS` (eval honesty) | — | — |
 | Eval budget | — | — | `EVAL_MAX_COST_USD` |
 
-⚠️ **The embedding model + dimension MUST match between ingestion and query.** A
-mismatch fails at query time, not at config time.
+⚠️ **The embedding model + dimension MUST match between ingestion and query.** The
+backend refuses to start when `RAG_EMBEDDING_DIMENSIONS` and `VECTOR_DIMENSION`
+differ; a different embedding *model* at the same dimension still fails at query
+time, not at config time. See `docs/vector-index-migration.md` for the coordinated
+dimension/ANN migration runbook.
 
 ---
 

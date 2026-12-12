@@ -83,6 +83,30 @@ class StubRetrieval:
         return list(self.documents)
 
 
+class PagedStubRetrieval(StubRetrieval):
+    """Retrieval exposing SQL-bounded inventory pagination."""
+
+    def __init__(self, results=None, documents=None):
+        super().__init__(results=results, documents=documents)
+        self.page_calls: list[dict] = []
+
+    def list_available_documents_page(
+        self, *, organization_id, workspace_id, document_ids=None,
+        limit=None, offset=0,
+    ):
+        self.page_calls.append({"limit": limit, "offset": offset})
+        total = len(self.documents)
+        end = total if limit is None else min(total, offset + limit)
+        return {
+            "documents": self.documents[offset:end],
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": end < total,
+            "paginated": True,
+        }
+
+
 def _tool_call(name: str, args: str | dict, call_id: str = "tc_1") -> dict:
     import json
 
@@ -113,15 +137,19 @@ def _submit_args(
     evidence_call_ids: list[str] | None = None,
     status: str = "answered",
     clarification: str | None = None,
+    quotes: list[str] | None = None,
 ) -> dict:
     """One typed submit_answer payload: status + evidence-bound blocks."""
+    block: dict = {
+        "markdown": markdown,
+        "document_chunk_ids": chunk_ids or [],
+        "evidence_call_ids": evidence_call_ids or [],
+    }
+    if quotes:
+        block["quotes"] = list(quotes)
     payload: dict = {
         "status": status,
-        "blocks": [{
-            "markdown": markdown,
-            "document_chunk_ids": chunk_ids or [],
-            "evidence_call_ids": evidence_call_ids or [],
-        }],
+        "blocks": [block],
     }
     if clarification is not None:
         payload["clarification"] = clarification
@@ -424,6 +452,61 @@ class TestAgenticLoop(unittest.TestCase):
         self.assertEqual(result.turn_sources[0]["chunk_id"], "c1")
         self.assertEqual(result.turn_sources[0]["source_no"], 1)
 
+    def test_agent_search_passes_metadata_filters_into_retrieval(self):
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("search_documents", {
+                "query": "q1", "media_types": ["PDF"],
+            })]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "Done", chunk_ids=["c1"],
+            ))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = _run(_agent(gateway, retrieval))
+
+        self.assertEqual(len(retrieval.calls), 1)
+        self.assertEqual(retrieval.calls[0]["filters"].media_types, ("pdf",))
+        self.assertEqual(retrieval.calls[0]["keyword_query"], "q1")
+        self.assertIn("Done", result.answer)
+
+    def test_agent_verifies_quote_against_cited_chunk(self):
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is 30 days.", chunk_ids=["c1"],
+                quotes=["notice period is 30 days"],
+            ))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = _run(_agent(gateway, retrieval))
+
+        self.assertIn("30 days", result.answer)
+        self.assertEqual(result.status, "complete")
+        self.assertEqual(result.grounding["quotes_checked"], 1)
+        self.assertEqual(result.grounding["quotes_verified"], 1)
+        self.assertEqual(result.blocks[0]["document_chunk_ids"], ["c1"])
+
+    def test_agent_rejects_hallucinated_quote_then_accepts_retry(self):
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("search_documents", {"query": "q1"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is 90 days.", chunk_ids=["c1"],
+                quotes=["notice period is 90 days"],
+            ))]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is 30 days.", chunk_ids=["c1"],
+                quotes=["notice period is 30 days"],
+            ))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = _run(_agent(gateway, retrieval))
+
+        self.assertNotIn("90 days", result.answer)
+        self.assertIn("30 days", result.answer)
+        self.assertEqual(result.grounding["quotes_verified"], 1)
+        nudge = gateway.complete_calls[2]["messages"][-1]
+        self.assertIn("valid evidence", nudge["content"])
+
 
 # --- 3. AnswerService.generate --------------------------------------------------
 
@@ -516,6 +599,36 @@ class TestAnswerService(unittest.TestCase):
         self.assertIn("30 days", result.answer)
         self.assertNotIn("parametric", result.answer)
         self.assertFalse(result.citations_complete)
+
+    def test_verified_quote_is_accepted_and_measured(self):
+        result = self._generate({
+            "status": "answered",
+            "blocks": [{
+                "markdown": "The notice period is 30 days.",
+                "document_chunk_ids": ["c1"],
+                "quotes": ["notice period is 30 days"],
+            }],
+        })
+        self.assertIn("30 days", result.answer)
+        self.assertEqual(result.grounding["quotes_checked"], 1)
+        self.assertEqual(result.grounding["quotes_verified"], 1)
+        self.assertEqual(result.grounding["citation_precision"], 1.0)
+        self.assertEqual(result.blocks[0]["document_chunk_ids"], ["c1"])
+
+    def test_unverifiable_quote_drops_the_block(self):
+        result = self._generate({
+            "status": "answered",
+            "blocks": [{
+                "markdown": "The notice period is 90 days.",
+                "document_chunk_ids": ["c1"],
+                "quotes": ["notice period is 90 days"],
+            }],
+        })
+        self.assertEqual(result.answer, NOT_FOUND_ANSWER)
+        self.assertEqual(result.grounding["blocks_grounded"], 0)
+        self.assertEqual(result.grounding["unsupported_claim_rate"], 1.0)
+        self.assertEqual(result.grounding["quote_verification_rate"], 0.0)
+        self.assertEqual(result.blocks, [])
 
     def test_generate_does_not_stream_provisional_answer_text(self):
         payload = {
@@ -1169,6 +1282,47 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         self.assertEqual(tool_results[0]["metadata"]["total_documents"], 30)
         self.assertEqual(tool_results[0]["metadata"]["returned"], 25)
         self.assertEqual(tool_results[1]["metadata"]["returned"], 5)
+
+    def test_list_documents_trusts_sql_paginated_payload(self):
+        """The page payload is already offset/limited in SQL — the renderer
+        must not slice it a second time or re-derive the total from the
+        page length."""
+        docs = [
+            {"document_id": f"d{i}", "document_name": f"Doc {i:02d}.pdf",
+             "media_type": "pdf", "ingested_at": "2026-12-01T10:00:00+00:00",
+             "chunk_count": 10 + i, "about": f"About document {i}"}
+            for i in range(30)
+        ]
+        gateway = FakeGateway([
+            _result(tool_calls=[_tool_call("list_documents", {})]),
+            _result(tool_calls=[_tool_call("list_documents", {"offset": 25})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The workspace has 30 documents.",
+            ))]),
+        ])
+        retrieval = PagedStubRetrieval(documents=docs)
+        result = _run(_agent(gateway, retrieval), standalone="what documents do you have?")
+
+        self.assertEqual(
+            retrieval.page_calls,
+            [{"limit": 25, "offset": 0}, {"limit": 25, "offset": 25}],
+        )
+        tool_results = [s for s in result.steps if s["metadata"].get("tool") == "list_documents"
+                        and s["category"].value == "tool_result"]
+        self.assertEqual(len(tool_results), 2)
+        self.assertEqual(tool_results[0]["metadata"]["offset"], 0)
+        self.assertEqual(tool_results[0]["metadata"]["returned"], 25)
+        self.assertEqual(tool_results[1]["metadata"]["offset"], 25)
+        self.assertEqual(tool_results[1]["metadata"]["returned"], 5)
+        self.assertEqual(tool_results[1]["metadata"]["total_documents"], 30)
+        # Numbering continues across pages instead of restarting at 1.
+        tool_messages = [
+            message["content"]
+            for message in gateway.complete_calls[2]["messages"]
+            if message.get("role") == "tool"
+        ]
+        self.assertIn("[26]", tool_messages[-1])
+        self.assertIn("5 more not shown", tool_messages[0])
 
     def test_list_documents_empty_scope(self):
         gateway = FakeGateway([

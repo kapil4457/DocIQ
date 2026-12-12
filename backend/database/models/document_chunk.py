@@ -56,6 +56,15 @@ class DocumentChunk(Base, AuditMixin):
         Index("uq_document_chunks_version_chunk", "version_id", "chunk_id", unique=True),
         Index("ix_document_chunks_tenant", "organization_id", "workspace_id"),
         Index("ix_document_chunks_document_version", "document_id", "version_id"),
+        # Latest-version retrieval joins on version_id and orders by
+        # chunk_index; inventory's first-chunk lookup uses the same shape.
+        Index("ix_document_chunks_version_order", "version_id", "chunk_index", "chunk_id"),
+        # Tenant-first composite keeps the retrieval scan inside one
+        # workspace scope before the version join.
+        Index(
+            "ix_document_chunks_scope_version",
+            "organization_id", "workspace_id", "version_id",
+        ),
         # NOTE: no ANN index here. pgvector caps hnsw/ivfflat at 2000 dims and
         # halfvec at 4000 — the 4096-dim Qwen3 embedding cannot be indexed by
         # any pgvector index type, so vector search uses sequential scans

@@ -442,6 +442,9 @@ class SearchDocumentsArgs(_StrictModel):
     # rejected call, never a silently broadened search scope.
     query: str = Field(min_length=1, max_length=2000)
     document_ids: list[UUID] | None = Field(default=None, max_length=50)
+    # Optional metadata restriction (e.g. only PDFs). Unknown values simply
+    # match nothing; they can never widen the tenant/workspace scope.
+    media_types: list[str] | None = Field(default=None, max_length=5)
 
 
 class ListDocumentsArgs(_StrictModel):

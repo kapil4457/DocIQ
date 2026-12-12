@@ -132,7 +132,7 @@ def _conversation():
 
 class _ScriptedExecuteDb(FakeDb):
     """Session whose execute() follows a script: each entry is either a
-    value (returned with .scalar()) or an exception to raise."""
+    value (returned through every terminal shape) or an exception to raise."""
 
     def __init__(self, script):
         super().__init__()
@@ -144,14 +144,28 @@ class _ScriptedExecuteDb(FakeDb):
         if isinstance(entry, Exception):
             self.raised.append(entry)
             raise entry
-        return SimpleNamespace(scalar=lambda: entry)
+
+        class _Result:
+            def one(self):
+                return entry
+
+            def scalar(self):
+                return entry
+
+            def scalar_one_or_none(self):
+                return entry
+
+            def first(self):
+                return entry
+
+        return _Result()
 
 
 class TestCacheProbeIsolation(unittest.TestCase):
     def test_count_failure_rolls_back_and_never_breaks_the_probe(self):
-        # The cache COUNT fails mid-transaction. The probe rolls the
-        # poisoned transaction back and continues as a miss — the count
-        # failure must never surface to, or break, the turn.
+        # The cache probe's DB reads fail mid-transaction. Each failure is
+        # rolled back and the probe continues as a miss; the embedding it
+        # already paid for is still returned for downstream reuse.
         db = _ScriptedExecuteDb([RuntimeError("relation is broken")])
         orchestrator = RagOrchestrator(_config(), db_session_factory=None)
         orchestrator._gateway = FakeGateway()
@@ -164,14 +178,16 @@ class TestCacheProbeIsolation(unittest.TestCase):
             retrieval_metadata={},
         )
         self.assertIsNone(hit)
-        self.assertIsNone(embedding)
+        self.assertEqual(embedding, [0.0, 0.1, 0.2, 0.3])
         self.assertGreaterEqual(db.rollbacks, 1)
 
     def test_lookup_failure_rolls_back_exactly_once_and_misses(self):
-        # Count succeeds (5 entries), the LOOKUP then fails: one explicit
-        # rollback, miss, embedding preserved for downstream reuse.
+        # Watermark + exact miss + count succeed (5 entries), the SEMANTIC
+        # lookup then fails: one explicit rollback, miss, embedding dropped.
         db = _ScriptedExecuteDb([
-            5,
+            (0, None),      # watermark
+            None,           # exact-context miss
+            5,              # entry count (not zero → semantic lookup runs)
             RuntimeError("vector index corrupted"),
         ])
         orchestrator = RagOrchestrator(_config(), db_session_factory=None)

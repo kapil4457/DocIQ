@@ -21,7 +21,7 @@ from database.models.user import User  # noqa: E402
 from database.models.workspace import Workspace  # noqa: E402
 from services.ai.gateways.base import GenerationResult  # noqa: E402
 from services.ai.rag.answer import AnswerService  # noqa: E402
-from services.ai.rag.retrieval import RetrievalService  # noqa: E402
+from services.ai.rag.retrieval import RetrievalFilters, RetrievalService  # noqa: E402
 from services.ai.tokens import PromptBudget  # noqa: E402
 from sqlalchemy import delete  # noqa: E402
 
@@ -159,3 +159,55 @@ class RagPostgresIntegration(unittest.TestCase):
         self.assertEqual(answer.answer, "The notice period is 30 days.")
         self.assertTrue(answer.citations_complete)
         self.assertEqual(answer.citations[0]["chunk_ids"], [self.chunk_id])
+
+    def test_media_type_filter_is_applied_inside_retrieval_sql(self):
+        retrieval_service = RetrievalService(SessionLocal)
+        embedding = [1.0] + [0.0] * (VECTOR_DIMENSION - 1)
+
+        excluded = retrieval_service.search(
+            query_embedding=embedding,
+            organization_id=self.org_id,
+            workspace_id=self.workspace_id,
+            top_k=5,
+            max_per_doc=3,
+            max_distance=0.1,
+            min_chunk_chars=0,
+            filters=RetrievalFilters(media_types=("pdf",)),
+        )
+        self.assertEqual(excluded.chunks, [])
+
+        included = retrieval_service.search(
+            query_embedding=embedding,
+            organization_id=self.org_id,
+            workspace_id=self.workspace_id,
+            top_k=5,
+            max_per_doc=3,
+            max_distance=0.1,
+            min_chunk_chars=0,
+            filters=RetrievalFilters(media_types=("txt",)),
+        )
+        self.assertEqual([c.chunk_id for c in included.chunks], [self.chunk_id])
+
+    def test_inventory_pagination_reports_total_and_bounds_rows(self):
+        retrieval_service = RetrievalService(SessionLocal)
+        first = retrieval_service.list_available_documents_page(
+            organization_id=self.org_id,
+            workspace_id=self.workspace_id,
+            limit=1,
+            offset=0,
+        )
+        self.assertEqual(first["total"], 1)
+        self.assertEqual(first["offset"], 0)
+        self.assertEqual(first["limit"], 1)
+        self.assertFalse(first["has_more"])
+        self.assertEqual(len(first["documents"]), 1)
+
+        beyond = retrieval_service.list_available_documents_page(
+            organization_id=self.org_id,
+            workspace_id=self.workspace_id,
+            limit=1,
+            offset=10,
+        )
+        self.assertEqual(beyond["documents"], [])
+        self.assertEqual(beyond["total"], 1)
+        self.assertFalse(beyond["has_more"])

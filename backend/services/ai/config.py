@@ -133,6 +133,13 @@ class AIConfig:
     # cluster at ~0.49 distance to EVERY query, crowding real content out of
     # the top-k. Real answer-bearing content is never this short.
     min_chunk_chars: int = _env_int("RAG_MIN_CHUNK_CHARS", 80)
+    # Optional bounded local reranker over the fused candidate head. Disabled
+    # by default: it is only justified when an offline recall/nDCG comparison
+    # shows a gain larger than its measured latency cost (the local reranker
+    # is deterministic and makes no model call).
+    retrieval_rerank_enabled: bool = _env_bool("RAG_RERANK_ENABLED", "false")
+    retrieval_rerank_top_n: int = _env_int("RAG_RERANK_TOP_N", 20)
+    retrieval_rerank_weight: float = _env_float("RAG_RERANK_WEIGHT", 0.25)
 
     # --- Semantic cache (response-level, pgvector-backed) ---
     # Repeated questions in the same workspace are served from the cache
@@ -172,6 +179,14 @@ class AIConfig:
             raise ValueError("RAG_HISTORY_SHARE must be in (0, 0.5)")
         if self.embedding_dimensions <= 0:
             raise ValueError("RAG_EMBEDDING_DIMENSIONS must be positive")
+        # Query and ingestion dimensions are one schema invariant: letting
+        # them drift independently produces silently unsearchable vectors.
+        vector_dimension = _env_int("VECTOR_DIMENSION", 4096)
+        if self.embedding_dimensions != vector_dimension:
+            raise ValueError(
+                "RAG_EMBEDDING_DIMENSIONS must match VECTOR_DIMENSION "
+                f"({self.embedding_dimensions} != {vector_dimension})"
+            )
         if self.max_sub_queries < 1:
             raise ValueError("RAG_MAX_SUB_QUERIES must be >= 1")
         if self.agent_max_tool_calls_per_response < 1:

@@ -24,7 +24,11 @@ class RetrievedSourceDTO(BaseModel):
     chunk_id: str
     document_id: str
     version_id: str
-    distance: float
+    # Real vector distance when the source was surfaced by vector ranking;
+    # None for keyword-only (lexical) hits — never a fabricated value.
+    distance: Optional[float] = None
+    text_score: Optional[float] = None
+    rrf_score: Optional[float] = None
     pages: list[int] = []
 
 

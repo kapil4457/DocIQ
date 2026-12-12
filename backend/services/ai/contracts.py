@@ -163,6 +163,11 @@ class AnswerBlock(_StrictModel):
     markdown: str = Field(min_length=1, max_length=100_000)
     document_chunk_ids: list[str] = Field(default_factory=list, max_length=50)
     evidence_call_ids: list[str] = Field(default_factory=list, max_length=50)
+    # Optional verbatim spans from the cited sources. When present they are
+    # deterministically verified against the chunk text (normalized
+    # whitespace/case); a block whose quotes do not occur in any cited chunk
+    # is ungrounded and is dropped.
+    quotes: list[str] = Field(default_factory=list, max_length=10)
 
 
 class AnswerDraft(_StrictModel):

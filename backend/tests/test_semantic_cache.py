@@ -1,13 +1,14 @@
 """Semantic cache tests.
 
-Unit part (DB-free): normalization, threshold math, payload gating.
+Unit part (DB-free): normalization, cache-key context fingerprints, replay
+re-screening/validation, write gating and exact-hit-without-embedding.
 Integration part (RUN_DB_TESTS=1): real pgvector store → exact hit,
 semantic hit, org/workspace isolation, USER isolation, watermark staleness,
 eviction.
 
-Scope note: these pin ORG/WORKSPACE isolation plus the per-user keying.
-The remaining context omissions (conversation history, tool configuration
-fingerprints, sharing classes) belong to a future cache-key redesign.
+Scope note: these pin ORG/WORKSPACE/USER isolation, the full context key
+(history, tools, prompt/guardrail/model versions) and the per-user sharing
+class.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -313,6 +315,321 @@ class TestAgenticCacheEligibility(unittest.TestCase):
                 document_only=True,
             )
         store.assert_called_once()
+
+
+class TestCacheKeyV2(unittest.TestCase):
+    def _key(self, **overrides):
+        values = {
+            "organization_id": uuid.uuid4(),
+            "workspace_id": uuid.uuid4(),
+            "user_id": uuid.uuid4(),
+            "query": "What is the notice period?",
+            "document_watermark": "4:2026-01-01T00:00:00+00:00",
+        }
+        values.update(overrides)
+        return sc.build_cache_key(**values)
+
+    def test_fingerprint_is_stable_and_query_is_normalized(self):
+        org = uuid.uuid4()
+        ws = uuid.uuid4()
+        user = uuid.uuid4()
+        left = sc.build_cache_key(
+            organization_id=org, workspace_id=ws, user_id=user,
+            query="  What   is the NOTICE period? ",
+            document_watermark="4:none",
+        )
+        right = sc.build_cache_key(
+            organization_id=org, workspace_id=ws, user_id=user,
+            query="what is the notice period",
+            document_watermark="4:none",
+        )
+        self.assertEqual(left.fingerprint(), right.fingerprint())
+        self.assertEqual(len(left.fingerprint()), 64)
+
+    def test_every_context_change_changes_the_key(self):
+        base = self._key()
+        variants = [
+            self._key(query="What is the payment term?"),
+            self._key(document_watermark="5:none"),
+            self._key(document_scope="scope-a"),
+            self._key(history_fingerprint="history-a"),
+            self._key(tool_config_fingerprint="tools-a"),
+            self._key(prompt_version="prompt-b"),
+            self._key(guardrail_version="guardrail-b"),
+            self._key(model_version="model-b"),
+            self._key(sharing_class="workspace"),
+        ]
+        fingerprints = {base.fingerprint()} | {item.fingerprint() for item in variants}
+        self.assertEqual(len(fingerprints), len(variants) + 1)
+
+    def test_sharing_class_defaults_to_user(self):
+        self.assertEqual(self._key().sharing_class, sc.SHARING_USER)
+
+    def test_history_fingerprint_tracks_recent_turns_and_summary(self):
+        history_a = SimpleNamespace(
+            recent_turns=[{"role": "user", "content": "first question"}],
+            older_summary="",
+        )
+        history_b = SimpleNamespace(
+            recent_turns=[{"role": "user", "content": "different question"}],
+            older_summary="",
+        )
+        self.assertEqual(sc.history_fingerprint_for(None), "none")
+        self.assertNotEqual(
+            sc.history_fingerprint_for(history_a),
+            sc.history_fingerprint_for(history_b),
+        )
+        self.assertEqual(
+            sc.history_fingerprint_for(history_a),
+            sc.history_fingerprint_for(history_a),
+        )
+
+    def test_tool_fingerprint_tracks_server_names_not_secret_headers(self):
+        from services.mcp_service import McpConfig, McpServerSpec
+
+        base = McpConfig(servers=[
+            McpServerSpec(
+                name="alpha", url="https://alpha.example",
+                headers={"Authorization": "Bearer one"},
+            ),
+        ])
+        rotated_secret = McpConfig(servers=[
+            McpServerSpec(
+                name="alpha", url="https://alpha.example",
+                headers={"Authorization": "Bearer two"},
+            ),
+        ])
+        renamed = McpConfig(servers=[
+            McpServerSpec(name="beta", url="https://beta.example"),
+        ])
+        fingerprint = sc.tool_config_fingerprint_for(
+            base, tool_calling_enabled=True,
+        )
+        self.assertEqual(
+            fingerprint,
+            sc.tool_config_fingerprint_for(rotated_secret, tool_calling_enabled=True),
+        )
+        self.assertNotEqual(
+            fingerprint,
+            sc.tool_config_fingerprint_for(renamed, tool_calling_enabled=True),
+        )
+        self.assertNotEqual(
+            fingerprint,
+            sc.tool_config_fingerprint_for(base, tool_calling_enabled=False),
+        )
+
+
+class _FakeDb:
+    def __init__(self):
+        self.messages: list = []
+        self.commits = 0
+        self.rollbacks = 0
+
+    def add(self, message):
+        self.messages.append(message)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+def _cache_entry(payload, *, entry_id=None):
+    return SimpleNamespace(
+        id=entry_id or uuid.uuid4(),
+        response_payload=payload,
+        hit_count=0,
+    )
+
+
+def _cache_payload(**overrides):
+    sources = [
+        {
+            "source_no": 1, "chunk_id": "c1", "document_id": "d1",
+            "version_id": "v1", "distance": 0.1, "pages": [1],
+        },
+    ]
+    citations = [{
+        "source_no": 1, "chunk_id": "c1", "chunk_ids": ["c1"],
+        "document_id": "d1", "version_id": "v1", "pages": [1],
+    }]
+    payload = {
+        "content": "The notice period is 30 days.",
+        "citations": citations,
+        "sources": sources,
+        "model": "test-model",
+        "provider": "test-provider",
+        "status": "complete",
+        "grounded": True,
+        "blocks": [{
+            "markdown": "The notice period is 30 days.",
+            "document_chunk_ids": ["c1"],
+        }],
+        "grounding": {"citation_precision": 1.0},
+    }
+    payload.update(overrides)
+    return payload
+
+
+class TestCacheReplay(unittest.TestCase):
+    """Cached output is never trusted: it is re-screened and re-validated."""
+
+    def setUp(self):
+        from services.ai.rag.orchestrator import RagOrchestrator
+
+        config = SimpleNamespace(
+            semantic_cache_enabled=True,
+            semantic_cache_bypass=False,
+            embedding_timeout=1.0,
+            embedding_dimensions=3,
+            top_k=5,
+        )
+        self.orchestrator = RagOrchestrator(config, db_session_factory=None)
+        self.orchestrator._gateway = SimpleNamespace(provider_name="fake")
+        self.conversation = SimpleNamespace(
+            id=uuid.uuid4(),
+            organization_id=uuid.uuid4(),
+            workspace_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+        )
+        self.db = _FakeDb()
+
+    def _replay(self, entry):
+        return self.orchestrator._replay_cache_entry(
+            self.db,
+            entry=entry,
+            conversation=self.conversation,
+            started=0.0,
+            retrieval_metadata={},
+            turn_id=uuid.uuid4(),
+            similarity=1.0,
+        )
+
+    def test_grounded_cached_answer_replays_with_grounding_metadata(self):
+        entry = _cache_entry(_cache_payload())
+        message = self._replay(entry)
+        self.assertIsNotNone(message)
+        self.assertEqual(message.content, "The notice period is 30 days.")
+        self.assertTrue(message.metadata_json["cache_hit"])
+        self.assertEqual(message.metadata_json["grounding"]["citation_precision"], 1.0)
+        self.assertEqual(entry.hit_count, 1)
+
+    def test_cached_citation_outside_the_source_set_is_a_miss(self):
+        payload = _cache_payload()
+        payload["citations"][0]["chunk_ids"] = ["invented"]
+        self.assertIsNone(self._replay(_cache_entry(payload)))
+
+    def test_cached_block_outside_the_source_set_is_a_miss(self):
+        payload = _cache_payload()
+        payload["blocks"][0]["document_chunk_ids"] = ["invented"]
+        self.assertIsNone(self._replay(_cache_entry(payload)))
+
+    def test_degraded_or_clarifying_rows_never_replay(self):
+        self.assertIsNone(self._replay(_cache_entry(_cache_payload(status="degraded"))))
+        self.assertIsNone(
+            self._replay(_cache_entry(_cache_payload(needs_info="Which year?")))
+        )
+        self.assertIsNone(self._replay(_cache_entry(_cache_payload(grounded=False))))
+
+    def test_replay_re_screens_output_under_current_policy(self):
+        with patch(
+            "services.ai.rag.orchestrator.guardrails.screen_output",
+            return_value=SimpleNamespace(violations=["blocked"], text=None),
+        ):
+            self.assertIsNone(self._replay(_cache_entry(_cache_payload())))
+
+    def test_exact_hit_returns_without_any_embedding_call(self):
+        class _Gateway:
+            provider_name = "fake"
+
+            def embed_query(self, *a, **k):
+                raise AssertionError("exact cache hits must not embed")
+
+        self.orchestrator._gateway = _Gateway()
+        self.orchestrator._cache_model_version = lambda organization_id: "model-v1"
+        entry = _cache_entry(_cache_payload())
+
+        with patch.object(sc, "current_watermark", return_value="1:none"), \
+                patch.object(sc, "lookup_exact", return_value=entry):
+            hit, embedding = self.orchestrator._cache_probe(
+                self.db,
+                conversation=self.conversation,
+                query="What is the notice period?",
+                started=0.0,
+                retrieval_metadata={},
+            )
+
+        self.assertIsNotNone(hit)
+        self.assertIsNone(embedding)
+
+
+class TestCacheWriteGating(unittest.TestCase):
+    def setUp(self):
+        from services.ai.rag.orchestrator import RagOrchestrator
+
+        config = SimpleNamespace(
+            semantic_cache_enabled=True,
+            semantic_cache_bypass=False,
+            embedding_timeout=1.0,
+            embedding_dimensions=3,
+        )
+        self.orchestrator = RagOrchestrator(config, db_session_factory=None)
+        self.conversation = SimpleNamespace(
+            organization_id=uuid.uuid4(),
+            workspace_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+        )
+        self.sources = [{"chunk_id": "c1"}]
+        self.assistant = SimpleNamespace(
+            status="complete",
+            content="The notice period is 30 days.",
+            intent="document_qa",
+            metadata_json={},
+            citations={"sources": [{"chunk_ids": ["c1"]}]},
+            model="m",
+            provider="p",
+        )
+
+    def test_blocks_without_document_references_are_not_cached(self):
+        with patch("services.ai.rag.orchestrator.semantic_cache.store") as store:
+            self.orchestrator._cache_maybe_store(
+                None,
+                conversation=self.conversation,
+                user_id=self.conversation.user_id,
+                query="question",
+                assistant=self.assistant,
+                sources=self.sources,
+                query_embedding=[0.1],
+                output_guardrail_passed=True,
+                blocks=[{
+                    "markdown": "Inventory answer.",
+                    "document_chunk_ids": [],
+                    "evidence_call_ids": ["call-1"],
+                }],
+            )
+        store.assert_not_called()
+
+    def test_document_grounded_blocks_are_cached_with_grounding(self):
+        with patch("services.ai.rag.orchestrator.semantic_cache.store") as store:
+            self.orchestrator._cache_maybe_store(
+                None,
+                conversation=self.conversation,
+                user_id=self.conversation.user_id,
+                query="question",
+                assistant=self.assistant,
+                sources=self.sources,
+                query_embedding=[0.1],
+                output_guardrail_passed=True,
+                blocks=[{
+                    "markdown": "The notice period is 30 days.",
+                    "document_chunk_ids": ["c1"],
+                }],
+                grounding={"citation_precision": 1.0},
+            )
+        payload = store.call_args.kwargs["payload"]
+        self.assertEqual(payload["blocks"][0]["document_chunk_ids"], ["c1"])
+        self.assertEqual(payload["grounding"]["citation_precision"], 1.0)
 
 
 # --- integration (real Postgres) -------------------------------------------------

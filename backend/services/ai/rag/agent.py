@@ -49,7 +49,14 @@ from services.ai.config import AIConfig
 from services.ai.contracts import INTENT_CHIT_CHAT, INTENT_DOCUMENT_QA
 from services.ai.gateways.base import BaseGateway, GatewayCancelled, GatewayError
 from services.ai.gateway.context import raise_if_cancelled
-from services.ai.rag.retrieval import RetrievalResult, RetrievalService, RetrievedChunk
+from services.ai.rag.grounding import validate_blocks
+from services.ai.rag.retrieval import (
+    RetrievalFilters,
+    RetrievalResult,
+    RetrievalService,
+    RetrievedChunk,
+    ScorePolicy,
+)
 from services.ai.rag.history import HistoryService
 from services.ai.rag.answer import NOT_FOUND_ANSWER
 from services.ai.tokens import PromptBudget
@@ -175,6 +182,14 @@ SEARCH_DOCS_TOOL = {
                         "ones mentioned by the user earlier in this conversation)."
                     ),
                 },
+                "media_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional metadata restriction, e.g. [\"pdf\"] to "
+                        "search only PDF documents."
+                    ),
+                },
             },
             "required": ["query"],
         },
@@ -289,6 +304,9 @@ SUBMIT_ANSWER_TOOL = {
             "the source blocks), and — when the answer rests on SQL, diff, "
             "runtime, inventory or MCP results — the current-turn "
             "tool_call_id values of those calls in evidence_call_ids. "
+            "For document-grounded blocks, include up to three short "
+            "verbatim quotes from the cited chunks; they are verified "
+            "against the source text. "
             "Use status \"not_found\" (with no blocks) when NO permitted "
             "source covers the question; status \"needs_info\" (with one "
             "clarification question) only when a specific fact the user "
@@ -328,6 +346,15 @@ SUBMIT_ANSWER_TOOL = {
                                     "Current-turn tool_call_id values for SQL, "
                                     "diff, runtime, inventory and MCP evidence "
                                     "used in this block."
+                                ),
+                            },
+                            "quotes": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "Up to three short verbatim spans copied "
+                                    "from the cited document chunks. They are "
+                                    "checked against the source text."
                                 ),
                             },
                         },
@@ -782,6 +809,8 @@ class AgentTurnResult:
         turn_sources: list[dict] | None = None,
         intent: str = INTENT_DOCUMENT_QA,
         progress_events: list[dict] | None = None,
+        blocks: list[dict] | None = None,
+        grounding: dict | None = None,
     ) -> None:
         self.answer = answer
         self.citations = citations
@@ -805,6 +834,10 @@ class AgentTurnResult:
         # Realtime progress trail (label/detail) — persisted with the answer
         # row so the UI can re-show the thinking timeline after a reload.
         self.progress_events = progress_events or []
+        # Validated answer blocks + measured citation quality, carried for
+        # persistence and cache replay.
+        self.blocks = blocks or []
+        self.grounding = grounding or {}
 
 
 class AgenticRagService:
@@ -968,6 +1001,8 @@ class AgenticRagService:
         asked_question: str | None = None
         final_answer: str | None = None
         final_chunk_ids: list[str] = []
+        final_blocks: list[dict] = []
+        final_grounding: dict = {}
         degraded = False
         conversational = False
         document_search_executed = False
@@ -1063,6 +1098,15 @@ class AgenticRagService:
                 # invalid reference was rejected at the boundary and can
                 # never silently broaden the search scope here.
                 doc_uuids = [uuid.UUID(d) for d in req_doc_ids]
+            requested_media = tuple(sorted({
+                str(media_type).strip().casefold()
+                for media_type in (args.get("media_types") or [])
+                if str(media_type).strip()
+            }))
+            filters = (
+                RetrievalFilters(media_types=requested_media)
+                if requested_media else None
+            )
             try:
                 embedding = self.gateway.embed_query(
                     q,
@@ -1080,6 +1124,12 @@ class AgenticRagService:
                     document_ids=doc_uuids,
                     min_chunk_chars=config.min_chunk_chars,
                     keyword_query=q,
+                    filters=filters,
+                    score_policy=ScorePolicy(
+                        rerank=bool(getattr(config, "retrieval_rerank_enabled", False)),
+                        rerank_top_n=int(getattr(config, "retrieval_rerank_top_n", 20)),
+                        rerank_weight=float(getattr(config, "retrieval_rerank_weight", 0.25)),
+                    ),
                 )
             except GatewayCancelled:
                 raise
@@ -1087,7 +1137,11 @@ class AgenticRagService:
                 logger.warning("Agent search failed for %r (%s)", q, exc)
                 return ToolResult.failure(
                     ToolError(ErrorType.PROVIDER, str(exc)[:300]),
-                    data={"query": q, "document_ids": sorted(req_doc_ids or [])},
+                    data={
+                        "query": q,
+                        "document_ids": sorted(req_doc_ids or []),
+                        "media_types": list(requested_media),
+                    },
                     latency_ms=_latency_ms(started),
                 )
             return ToolResult.success(
@@ -1095,6 +1149,7 @@ class AgenticRagService:
                     "chunks": list(retrieval.chunks),
                     "query": q,
                     "document_ids": sorted(req_doc_ids or []),
+                    "media_types": list(requested_media),
                 },
                 latency_ms=_latency_ms(started),
             )
@@ -1103,6 +1158,21 @@ class AgenticRagService:
             raise_if_cancelled()
             started = time.perf_counter()
             _emit("Listing available documents")
+            offset = max(0, int(args.get("offset") or 0))
+            page_size = max(1, self.config.agent_list_documents_page_size)
+            page_method = getattr(self.retrieval, "list_available_documents_page", None)
+            if callable(page_method):
+                page = page_method(
+                    organization_id=conversation.organization_id,
+                    workspace_id=conversation.workspace_id,
+                    document_ids=document_ids,
+                    limit=page_size,
+                    offset=offset,
+                )
+                return ToolResult.success(
+                    data=page,
+                    latency_ms=_latency_ms(started),
+                )
             docs = self.retrieval.list_available_documents(
                 organization_id=conversation.organization_id,
                 workspace_id=conversation.workspace_id,
@@ -2028,9 +2098,20 @@ class AgenticRagService:
                     offset = int(args.get("offset") or 0)
                     docs = tr.data.get("documents") or []
                     page_size = max(1, self.config.agent_list_documents_page_size)
-                    page = docs[offset : offset + page_size]
+                    if tr.data.get("paginated"):
+                        # SQL already applied LIMIT/OFFSET; re-slicing here
+                        # would skip a whole page. Trust the page payload.
+                        page = docs
+                        page_offset = int(tr.data.get("offset") or offset)
+                        total = int(tr.data.get("total") or len(docs))
+                    else:
+                        # Legacy full-list payload (test/alternate retrieval):
+                        # slice in memory to keep the same presentation.
+                        page = docs[offset : offset + page_size]
+                        page_offset = offset
+                        total = len(docs)
                     lines = []
-                    for i, d in enumerate(page, start=offset + 1):
+                    for i, d in enumerate(page, start=page_offset + 1):
                         ingested = (d.get("ingested_at") or "")[:10]
                         about = f' — "{d["about"]}"' if d.get("about") else ""
                         lines.append(
@@ -2039,15 +2120,15 @@ class AgenticRagService:
                             + f", {d['chunk_count']} sections{about})"
                         )
                     header = (
-                        f"{len(docs)} document(s) available in this scope "
-                        f"(showing {offset + 1}–{offset + len(page)})"
-                        if docs else "No documents are currently available in this scope."
+                        f"{total} document(s) available in this scope "
+                        f"(showing {page_offset + 1}–{page_offset + len(page)})"
+                        if total else "No documents are currently available in this scope."
                     )
-                    remaining = len(docs) - (offset + len(page))
+                    remaining = total - (page_offset + len(page))
                     if remaining > 0:
                         header += (
                             f" — {remaining} more not shown; call list_documents "
-                            f"with offset={offset + len(page)} to continue."
+                            f"with offset={page_offset + len(page)} to continue."
                         )
                     _record_step({
                         "category": MessageCategory.TOOL_CALL,
@@ -2060,12 +2141,12 @@ class AgenticRagService:
                     })
                     _record_step({
                         "category": MessageCategory.TOOL_RESULT,
-                        "content": f"[tool result: {len(page)}/{len(docs)} document(s)]",
+                        "content": f"[tool result: {len(page)}/{total} document(s)]",
                         "metadata": {
                             "tool": "list_documents",
                             "tool_call_id": tool_call_id,
-                            "total_documents": len(docs),
-                            "offset": offset,
+                            "total_documents": total,
+                            "offset": page_offset,
                             "returned": len(page),
                             "documents": [
                                 {
@@ -2084,10 +2165,10 @@ class AgenticRagService:
                     list_docs_state["names"].extend(
                         d["document_name"] for d in page
                     )
-                    list_docs_state["total"] = len(docs)
+                    list_docs_state["total"] = total
                     if lines:
                         ui_lines = []
-                        for i, d in enumerate(page, start=offset + 1):
+                        for i, d in enumerate(page, start=page_offset + 1):
                             about = _bounded_about(d.get("about"))
                             about = f' — "{about}"' if about else ""
                             ui_lines.append(f"{i}. {d['document_name']}{about}")
@@ -2364,32 +2445,42 @@ class AgenticRagService:
                         break
 
                     # answered / partial / needs_info: render validated blocks.
-                    rendered: list[str] = []
-                    cited_chunk_ids: list[str] = []
-                    used_evidence_ids: set[str] = set()
-                    dropped_blocks = 0
+                    # Validation is deterministic and per block: every chunk /
+                    # tool-call reference must belong to the evidence this
+                    # turn actually delivered, and supplied quotes must occur
+                    # in the cited chunk text. Measurements travel with the
+                    # answer so citation quality is observable.
+                    submitted_blocks = list(args.get("blocks") or [])
+                    grounding_chunks = {
+                        chunk_id: chunk
+                        for chunk_id, (_no, chunk) in pool._by_chunk_id.items()
+                    }
+                    validated, metrics = validate_blocks(
+                        submitted_blocks,
+                        grounding_chunks,
+                        valid_evidence_ids=valid_evidence_ids,
+                    )
+                    rendered: list[str] = [block.markdown for block in validated]
+                    cited_chunk_ids: list[str] = [
+                        chunk_id
+                        for block in validated
+                        for chunk_id in block.chunk_ids
+                    ]
+                    used_evidence_ids: set[str] = {
+                        call_id
+                        for block in validated
+                        for call_id in block.evidence_call_ids
+                    }
+                    persisted_blocks: list[dict] = [
+                        {
+                            "markdown": block.markdown,
+                            "document_chunk_ids": list(block.chunk_ids),
+                            "evidence_call_ids": list(block.evidence_call_ids),
+                        }
+                        for block in validated
+                    ]
+                    dropped_blocks = metrics.blocks_total - metrics.blocks_grounded
                     auto_attributed = False
-                    for block in args.get("blocks") or []:
-                        block_chunk_ids = [
-                            str(chunk_id)
-                            for chunk_id in block.get("document_chunk_ids") or []
-                            if str(chunk_id) in pool._by_chunk_id
-                        ]
-                        block_evidence_ids = {
-                            str(value)
-                            for value in block.get("evidence_call_ids") or []
-                            if isinstance(value, str)
-                        } & valid_evidence_ids
-                        if not block_chunk_ids and not block_evidence_ids:
-                            dropped_blocks += 1
-                            continue
-                        markdown = str(block.get("markdown") or "").strip()
-                        if not markdown:
-                            dropped_blocks += 1
-                            continue
-                        rendered.append(markdown)
-                        cited_chunk_ids.extend(block_chunk_ids)
-                        used_evidence_ids |= block_evidence_ids
 
                     if not rendered:
                         # No block carries valid grounding.
@@ -2424,8 +2515,34 @@ class AgenticRagService:
                                 if str(block.get("markdown") or "").strip()
                             ]
                             used_evidence_ids = attributable
+                            persisted_blocks = [
+                                {
+                                    "markdown": markdown,
+                                    "document_chunk_ids": [],
+                                    "evidence_call_ids": sorted(attributable),
+                                }
+                                for markdown in rendered
+                            ]
+                            # Auto-attribution can only ground a block when a
+                            # successful non-document call exists; a failed
+                            # attempt closes gracefully but measures as an
+                            # unsupported claim.
+                            auto_validated, metrics = validate_blocks(
+                                [
+                                    {
+                                        "markdown": markdown,
+                                        "document_chunk_ids": [],
+                                        "evidence_call_ids": sorted(attributable),
+                                    }
+                                    for markdown in rendered
+                                ],
+                                grounding_chunks,
+                                valid_evidence_ids=attributable,
+                            )
                             auto_attributed = True
                             if not attributable:
+                                degraded = True
+                            elif len(auto_validated) != len(rendered):
                                 degraded = True
                         elif force_submit:
                             # Termination guarantee: at the cap (or after
@@ -2491,6 +2608,8 @@ class AgenticRagService:
                         asked_question = clarification
                     final_answer = answer
                     final_chunk_ids = cited_chunk_ids
+                    final_blocks = persisted_blocks
+                    final_grounding = metrics.as_dict()
                     terminate = True
                     _emit("Composing the answer")
                     # Stop processing the remaining calls in this batch: the
@@ -2580,6 +2699,8 @@ class AgenticRagService:
             iteration_limit_reached=iteration > max_iters,
             intent=INTENT_CHIT_CHAT if conversational else INTENT_DOCUMENT_QA,
             progress_events=progress_events,
+            blocks=final_blocks,
+            grounding=final_grounding,
             turn_sources=[
                 {
                     "source_no": no,
@@ -2587,6 +2708,8 @@ class AgenticRagService:
                     "document_id": c.document_id,
                     "version_id": c.version_id,
                     "distance": c.distance,
+                    "text_score": c.text_score,
+                    "rrf_score": c.rrf_score,
                     "pages": c.pages,
                 }
                 for no, c in (pool._by_chunk_id[cid] for cid in pool._order)
