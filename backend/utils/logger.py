@@ -19,6 +19,15 @@ def _json_default(obj):
 
 class JSONFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        # Imported lazily so the logging module stays importable during
+        # early bootstrap and tests that do not install telemetry.
+        from utils.telemetry import (
+            current_request_id,
+            current_trace_id,
+            current_turn_id,
+            redact_mapping,
+        )
+
         log_record = {
             "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
             "level": record.levelname,
@@ -28,11 +37,20 @@ class JSONFormatter(logging.Formatter):
             "line": record.lineno,
             "message": record.getMessage(),
         }
+        request_id = current_request_id()
+        turn_id = current_turn_id()
+        trace_id = current_trace_id()
+        if request_id:
+            log_record["request_id"] = request_id
+        if turn_id:
+            log_record["turn_id"] = turn_id
+        if trace_id:
+            log_record["trace_id"] = trace_id
         if record.exc_info:
             log_record["exception"] = self.formatException(record.exc_info)
 
         if hasattr(record, "extra_data"):
-            log_record["extra"] = record.extra_data
+            log_record["extra"] = redact_mapping(record.extra_data)
 
         return json.dumps(log_record, default=_json_default)
 

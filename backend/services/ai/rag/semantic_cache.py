@@ -212,7 +212,25 @@ def current_watermark(db: Session, organization_id, workspace_id) -> str:
     return f"{count}:{latest.isoformat() if latest else 'none'}"
 
 
+def _record_cache_outcome(result: str) -> None:
+    try:
+        from utils.telemetry import record_cache
+
+        record_cache(result=result)
+    except Exception:  # noqa: BLE001 — telemetry never breaks retrieval
+        pass
+
+
 def _cache_enabled() -> bool:
+    # Rollout kill switch: disabling cache_v2 stops both reads and writes
+    # instantly (rollback to always-compute) without a schema change.
+    try:
+        from services.feature_flags import FLAG_CACHE, is_enabled
+
+        if not is_enabled(FLAG_CACHE):
+            return False
+    except Exception:  # noqa: BLE001 — a flag-layer failure must not break retrieval
+        pass
     config = get_ai_config()
     return bool(config.semantic_cache_enabled and not config.semantic_cache_bypass)
 
@@ -320,8 +338,11 @@ def lookup(
     )
     exact = lookup_exact(db, key=key)
     if exact is not None:
+        _record_cache_outcome("exact_hit")
         return exact, 1.0
-    return lookup_semantic(db, key=key, query_embedding=query_embedding)
+    semantic, score = lookup_semantic(db, key=key, query_embedding=query_embedding)
+    _record_cache_outcome("semantic_hit" if semantic is not None else "miss")
+    return semantic, score
 
 
 def store(

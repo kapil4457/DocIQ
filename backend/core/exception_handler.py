@@ -2,6 +2,7 @@ from fastapi.responses import JSONResponse
 from fastapi import Request, status
 from fastapi.exceptions import RequestValidationError
 import logging
+import os
 import uuid
 
 logger = logging.getLogger("app.errors")
@@ -71,7 +72,27 @@ async def global_exception_handler(request: Request, exc: Exception):
         if isinstance(exc, AppError) and status_code < 500
         else _INTERNAL_ERROR_DETAIL
     )
-    request_id = uuid.uuid4().hex
+    request_id = (
+        getattr(request.state, "request_id", None)
+        or os.getenv("REQUEST_ID_OVERRIDE")
+        or uuid.uuid4().hex
+    )
+    try:
+        from utils.telemetry import current_request_id, record_event
+
+        request_id = current_request_id() or request_id
+        record_event(
+            "http.error",
+            {
+                "request_id": request_id,
+                "status": status_code,
+                "error_type": type(exc).__name__,
+                "http_method": request.method,
+                "http_route": request.url.path,
+            },
+        )
+    except Exception:  # noqa: BLE001 — diagnostics must never mask the error
+        logger.debug("Telemetry error event failed", exc_info=True)
 
     # Server-side evidence: the full stack (logs stay internal) correlated
     # with the request id returned to the client. Handled business errors

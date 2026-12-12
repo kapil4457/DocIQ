@@ -28,6 +28,62 @@ import requests
 
 logger = logging.getLogger("app.services.mcp_client")
 
+
+def _mcp_bulkhead_limit() -> int:
+    try:
+        return max(1, int(os.getenv("MCP_GLOBAL_CONCURRENCY", "16")))
+    except ValueError:
+        return 16
+
+
+def _mcp_bulkhead_timeout() -> float:
+    try:
+        return max(0.0, float(os.getenv("MCP_BULKHEAD_TIMEOUT_SECONDS", "2")))
+    except ValueError:
+        return 2.0
+
+
+_MCP_BULKHEAD_LOCK = threading.Lock()
+_MCP_BULKHEAD: threading.BoundedSemaphore | None = None
+_MCP_BULKHEAD_LIMIT_AT_CREATION = 0
+
+
+def _mcp_bulkhead() -> threading.BoundedSemaphore:
+    global _MCP_BULKHEAD, _MCP_BULKHEAD_LIMIT_AT_CREATION
+    limit = _mcp_bulkhead_limit()
+    with _MCP_BULKHEAD_LOCK:
+        if _MCP_BULKHEAD is None or _MCP_BULKHEAD_LIMIT_AT_CREATION != limit:
+            _MCP_BULKHEAD = threading.BoundedSemaphore(limit)
+            _MCP_BULKHEAD_LIMIT_AT_CREATION = limit
+        return _MCP_BULKHEAD
+
+
+def reset_mcp_bulkhead() -> None:
+    """Test/ops hook: rebuild the outbound MCP bulkhead from env."""
+    global _MCP_BULKHEAD, _MCP_BULKHEAD_LIMIT_AT_CREATION
+    with _MCP_BULKHEAD_LOCK:
+        _MCP_BULKHEAD = None
+        _MCP_BULKHEAD_LIMIT_AT_CREATION = 0
+
+
+@contextmanager
+def _mcp_slot(server_hint: str = ""):
+    """One global outbound-MCP slot. Saturation fails fast (the turn can
+    degrade) instead of piling unbounded calls onto a slow server."""
+    bulkhead = _mcp_bulkhead()
+    if not bulkhead.acquire(timeout=_mcp_bulkhead_timeout()):
+        try:
+            from utils.telemetry import incr
+
+            incr("mcp.bulkhead_rejections", server=server_hint or "unknown")
+        except Exception:  # noqa: BLE001 — metrics never block a call
+            pass
+        raise McpError("Outbound MCP concurrency limit reached; try again shortly")
+    try:
+        yield
+    finally:
+        bulkhead.release()
+
 MCP_PROTOCOL_VERSION = "2025-03-26"
 # Protocol revisions this client can speak. A server negotiating anything
 # else fails the handshake with a clear error instead of limping on with
@@ -489,7 +545,47 @@ class McpServerClient:
         to the model as a recoverable tool failure). Structured content
         (spec: `structuredContent`) is returned as serialized JSON when the
         server provides no text items."""
-        payload_result = self._request("tools/call", {"name": name, "arguments": arguments})
+        with _mcp_slot(self.url):
+            return self._call_tool_bulkheaded(name, arguments)
+
+    def _call_tool_bulkheaded(self, name: str, arguments: dict) -> str:
+        # Telemetry sees the server HOST and tool name only — never the
+        # arguments, URL query, headers or returned content.
+        host = (urlsplit(self.url).hostname or "unknown").lower()
+        started = time.perf_counter()
+        status = "success"
+        try:
+            from utils.telemetry import span as _telemetry_span
+
+            span_cm = _telemetry_span(
+                "mcp.tool_call",
+                {"mcp.server": host, "mcp.tool": name, "mcp.method": "tools/call"},
+            )
+            span_cm.__enter__()
+        except Exception:  # noqa: BLE001 — tracing must never break a call
+            span_cm = None
+        try:
+            payload_result = self._request("tools/call", {"name": name, "arguments": arguments})
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            if span_cm is not None:
+                try:
+                    span_cm.__exit__(None, None, None)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                from utils.telemetry import record_mcp
+
+                record_mcp(
+                    server=host,
+                    method="tools/call",
+                    status=status,
+                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                )
+            except Exception:  # noqa: BLE001 — metrics never break a call
+                pass
         content = payload_result.get("content") if isinstance(payload_result, dict) else None
         texts: list[str] = []
         if isinstance(content, list):

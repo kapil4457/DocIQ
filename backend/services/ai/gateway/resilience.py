@@ -255,6 +255,30 @@ def _label_of(choice) -> str:
     return f"{_provider_of(choice)}/{_model_of(choice)}"
 
 
+def _record_circuit(provider: str) -> None:
+    try:
+        from utils.telemetry import record_circuit
+
+        record_circuit(provider=provider, state=circuit_state(provider))
+    except Exception:  # noqa: BLE001 — telemetry never breaks a model call
+        pass
+
+
+def _record_model_call(task: str, provider: str, model: str, status: str, started: float) -> None:
+    try:
+        from utils.telemetry import record_model_call
+
+        record_model_call(
+            task=task,
+            provider=provider,
+            model=model,
+            status=status,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+    except Exception:  # noqa: BLE001 — telemetry never breaks a model call
+        pass
+
+
 def complete_with_resilience(
     *,
     task: str,
@@ -283,6 +307,7 @@ def complete_with_resilience(
             break
         provider = _provider_of(choice)
         if not _CIRCUITS.allow(provider):
+            _record_circuit(provider)
             attempts.append(f"{_label_of(choice)}: circuit open")
             continue
         try:
@@ -291,6 +316,7 @@ def complete_with_resilience(
             raise
         except Exception as exc:  # noqa: BLE001 — gateway unavailable → next candidate
             _CIRCUITS.record_failure(provider)
+            _record_circuit(provider)
             attempts.append(f"{_label_of(choice)}: gateway unavailable ({exc})")
             continue
         model = _model_of(choice)
@@ -299,24 +325,31 @@ def complete_with_resilience(
                 attempts.append(f"{_label_of(choice)}: total gateway deadline exceeded")
                 break
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            call_started = time.perf_counter()
             try:
                 with _bulkhead(provider, remaining if remaining is not None else 5.0):
                     result = complete_call(choice, model)
                 _CIRCUITS.record_success(provider)
+                _record_circuit(provider)
+                _record_model_call(task, provider, model, "success", call_started)
                 return result
             except GatewayCancelled:
                 # The caller went away — not a provider failure. Never let
                 # user cancellation open a provider's circuit.
+                _record_model_call(task, provider, model, "cancelled", call_started)
                 raise
             except GatewayError as exc:
                 kind = classify_error(exc)
+                _record_model_call(task, provider, model, kind, call_started)
                 attempts.append(f"{_label_of(choice)}: {exc}")
                 if kind == "permanent":
                     # The same candidate cannot recover from a caller/schema
                     # error; advance the chain without burning retries.
                     _CIRCUITS.record_success(provider)  # provider is alive
+                    _record_circuit(provider)
                     break
                 _CIRCUITS.record_failure(provider)
+                _record_circuit(provider)
                 if attempt < retries:
                     delay = _backoff_seconds(
                         attempt,

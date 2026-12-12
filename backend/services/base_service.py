@@ -67,6 +67,37 @@ def check_pgvector() -> tuple[bool, str | None]:
     return (True, "enabled") if ext else (False, "vector extension missing")
 
 
+@register_health_check("schema-migrations")
+def check_schema_migrations() -> tuple[bool, str | None]:
+    """Readiness: a replica only serves once the versioned migrations have
+    been applied by the single-runner migration step."""
+    from database.db_engine import latest_version, migrations_current
+
+    with engine.connect() as conn:
+        if migrations_current(conn):
+            return True, f"schema at version {latest_version()}"
+    return False, "schema migrations pending; run the migration step"
+
+
+@register_health_check("event-publisher")
+def check_event_publisher() -> tuple[bool, str | None]:
+    from events.factory import validate_publisher_config
+
+    healthy, detail = validate_publisher_config()
+    return healthy, detail
+
+
+@register_health_check("rollout-flags")
+def check_rollout_flags() -> tuple[bool, str | None]:
+    from services.feature_flags import ROLLOUT_ORDER, is_enabled, validate_rollout_order
+
+    enabled = {name for name in ROLLOUT_ORDER if is_enabled(name)}
+    violations = validate_rollout_order(enabled)
+    if violations:
+        return False, violations[0]
+    return True, "rollout order valid"
+
+
 @register_health_check("object-storage")
 def check_object_storage() -> tuple[bool, str | None]:
     from utils import object_storage as store

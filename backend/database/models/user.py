@@ -1,6 +1,7 @@
+from datetime import datetime
 from enum import Enum
 import uuid
-from sqlalchemy import Boolean, Enum as SAEnum, ForeignKey, String
+from sqlalchemy import Boolean, DateTime, Enum as SAEnum, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from database.models.base_model import Base, AuditMixin
@@ -38,3 +39,19 @@ class User(Base, AuditMixin):
     # retrieval→generate pipeline. MCP embeddings are managed independently
     # of this flag — a toggle flip never re-embeds anything.
     tool_calling_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Forced-change credential flow: generated temporary passwords set this
+    # flag; the account may only change its password (and log out) until
+    # the user replaces the temporary credential.
+    password_must_change: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    password_changed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Access-token generation counter: bumped on password reset/change,
+    # role change and refresh-token reuse detection. Tokens carry the
+    # counter at issue time (`tv` claim); a mismatch means the token was
+    # issued before a security-relevant change and is rejected.
+    token_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )

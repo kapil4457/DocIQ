@@ -1,5 +1,19 @@
 """Event publisher protocol and event types."""
 
+
+class EventPublishError(RuntimeError):
+    """A publish attempt failed and the delivery may be retried.
+
+    Strategies raise this instead of swallowing transport failures so the
+    transactional outbox relay can apply bounded retries; direct (legacy)
+    callers keep their own catch-and-log behaviour.
+    """
+
+
+class EventPublisherConfigError(RuntimeError):
+    """The configured publisher transport is missing required settings."""
+
+
 from dataclasses import dataclass
 from typing import Protocol
 import json
@@ -27,5 +41,6 @@ class EventPublisher(Protocol):
     """Publish document-ready events to a downstream queue/stream."""
 
     def publish_document_ready(self, event: DocumentReadyEvent) -> None:
-        """Fire-and-forget publish; logs failures but never raises."""
+        """Publish one event. Raises EventPublishError on failure so the
+        caller (outbox relay) can retry with backoff."""
         ...

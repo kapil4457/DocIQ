@@ -1,12 +1,15 @@
 """Per-user concurrency cap for SSE streams + the bounded turn worker pool.
 
-slowapi caps requests per time window; the complementary industry-standard
-control for expensive streaming endpoints is a concurrency limit — an
-unbounded number of simultaneously open streams is the cheapest DoS on an
-LLM backend. This is the standard per-user semaphore registry pattern,
-thread-based (the stream route runs in the threadpool and its generator
-blocks on a queue). Swappable for a Redis-backed counter when DocuSama runs
-multi-instance.
+slowapi caps requests per time window; the complementary control for
+expensive streaming endpoints is a concurrency limit — an unbounded number
+of simultaneously open streams is the cheapest DoS on an LLM backend.
+
+Single-process deployments use a tracked semaphore registry (idle entries
+are evicted so the registry cannot grow without bound). Multi-instance
+deployments set ``REDIS_URL`` (or ``DISTRIBUTED_LIMITS_ENABLED=true``) and
+the same cap is enforced through TTL leases in the shared lease store
+(``utils/distributed_limits.py``), so the limit holds across replicas and a
+crashed holder's slot expires instead of leaking.
 
 TurnWorkerPool is the bounded, TRACKED execution model for RAG turn tasks:
 no raw daemon threads. Submissions are counted and capped (a saturated pool
@@ -15,6 +18,7 @@ raised to the caller so its cleanup path (close session, release capacity)
 always runs, and shutdown() joins workers for graceful server shutdown.
 
 Env knobs: RATE_LIMIT_MAX_CONCURRENT_STREAMS (default 3; 0 = unlimited),
+STREAM_LEASE_TTL_SECONDS (default 300; distributed lease lifetime),
 CHAT_TURN_WORKERS (default 4; the whole-process bound on concurrent RAG
 turn tasks), CHAT_TURN_SHUTDOWN_GRACE_SECONDS (default 5; how long a
 disconnect waits for the cancelled worker before reclaiming its session).
@@ -22,8 +26,10 @@ disconnect waits for the cancelled worker before reclaiming its session).
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
@@ -31,8 +37,47 @@ from fastapi import HTTPException, Request, status
 
 from middlewares.rate_limiting import request_key
 
-_semaphores: dict[str, threading.Semaphore] = {}
+logger = logging.getLogger("app.middlewares.stream_concurrency")
+
+_MAX_TRACKED_STREAM_KEYS = 4096
+
+
+class _TrackedSemaphore:
+    """Counting semaphore: over-release is a no-op, idle entries evictable."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(1, int(limit))
+        self._sem = threading.Semaphore(self.limit)
+        self._lock = threading.Lock()
+        self._in_use = 0
+
+    def acquire(self, blocking: bool = True) -> bool:
+        acquired = self._sem.acquire(blocking=blocking)
+        if acquired:
+            with self._lock:
+                self._in_use += 1
+        return acquired
+
+    def release(self) -> None:
+        with self._lock:
+            if self._in_use <= 0:
+                return
+            self._in_use -= 1
+        self._sem.release()
+
+    @property
+    def in_use(self) -> int:
+        with self._lock:
+            return self._in_use
+
+    def idle(self) -> bool:
+        return self.in_use <= 0
+
+
+_semaphores: dict[str, _TrackedSemaphore] = {}
 _registry_lock = threading.Lock()
+_distributed_leases: dict[str, object] = {}
+_MAX_DISTRIBUTED_LEASE_HANDLES = 4096
 
 
 def max_concurrent_streams() -> int:
@@ -42,13 +87,53 @@ def max_concurrent_streams() -> int:
         return 3
 
 
-def _semaphore_for(key: str, limit: int) -> threading.Semaphore:
+def _lease_ttl_seconds() -> float:
+    try:
+        return max(1.0, float(os.getenv("STREAM_LEASE_TTL_SECONDS", "300")))
+    except ValueError:
+        return 300.0
+
+
+def _distributed_enabled() -> bool:
+    from utils.distributed_limits import distributed_limits_enabled
+
+    return distributed_limits_enabled()
+
+
+def cleanup_stream_registry() -> int:
+    """Evict idle per-user semaphores and expired distributed leases."""
+    removed = 0
+    with _registry_lock:
+        for key in [k for k, sem in _semaphores.items() if sem.idle()]:
+            _semaphores.pop(key, None)
+            removed += 1
+    try:
+        from utils.distributed_limits import get_lease_store
+
+        removed += int(get_lease_store().cleanup() or 0)
+    except Exception as exc:  # noqa: BLE001 — cleanup is best-effort diagnostics
+        logger.debug("Distributed lease cleanup failed: %s", exc)
+    return removed
+
+
+def _semaphore_for(key: str, limit: int) -> _TrackedSemaphore:
     with _registry_lock:
         sem = _semaphores.get(key)
         if sem is None:
-            sem = threading.Semaphore(limit)
+            if len(_semaphores) >= _MAX_TRACKED_STREAM_KEYS:
+                for stale in [k for k, value in _semaphores.items() if value.idle()]:
+                    _semaphores.pop(stale, None)
+            sem = _TrackedSemaphore(limit)
             _semaphores[key] = sem
         return sem
+
+
+def _too_many_streams() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many concurrent streams; finish an existing conversation first",
+        headers={"Retry-After": "1"},
+    )
 
 
 def acquire_stream_slot(request: Request) -> str:
@@ -59,24 +144,57 @@ def acquire_stream_slot(request: Request) -> str:
     if limit <= 0:
         return ""
     key = request_key(request)
+
+    if _distributed_enabled():
+        from utils.distributed_limits import acquire_lease
+        from utils.telemetry import record_active_streams
+
+        lease = acquire_lease(
+            f"streams:{key}", limit=limit, ttl_seconds=_lease_ttl_seconds()
+        )
+        if not lease.acquired:
+            raise _too_many_streams()
+        handle = f"lease:{uuid.uuid4().hex}"
+        with _registry_lock:
+            if len(_distributed_leases) >= _MAX_DISTRIBUTED_LEASE_HANDLES:
+                # Refuse to grow the handle table without bound; the just
+                # taken lease is returned immediately.
+                lease.release()
+                raise _too_many_streams()
+            _distributed_leases[handle] = lease
+        try:
+            record_active_streams(len(_distributed_leases))
+        except Exception as exc:  # noqa: BLE001 — metrics never block a stream
+            logger.debug("Active-stream gauge update failed: %s", exc)
+        return handle
+
     sem = _semaphore_for(key, limit)
     # Non-blocking acquire: a queued stream would hold a worker anyway.
     if not sem.acquire(blocking=False):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many concurrent streams; finish an existing conversation first",
-            headers={"Retry-After": "1"},
-        )
+        raise _too_many_streams()
     return key
 
 
 def release_stream_slot(key: str) -> None:
     if not key:
         return
+    if key.startswith("lease:"):
+        with _registry_lock:
+            lease = _distributed_leases.pop(key, None)
+        if lease is not None:
+            lease.release()
+        return
     with _registry_lock:
         sem = _semaphores.get(key)
     if sem is not None:
         sem.release()
+
+
+def active_stream_slots() -> int:
+    """In-process active stream count (diagnostics/health)."""
+    with _registry_lock:
+        local = sum(sem.in_use for sem in _semaphores.values())
+        return local + len(_distributed_leases)
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +264,13 @@ class TurnWorkerPool:
                     thread_name_prefix="rag-turn",
                 )
             self._in_flight += 1
+            in_flight_now = self._in_flight
+        try:
+            from utils.telemetry import record_active_workers
+
+            record_active_workers(in_flight_now)
+        except Exception as exc:  # noqa: BLE001 — metrics never block a turn
+            logger.debug("Active-worker gauge update failed: %s", exc)
         try:
             future = self._executor.submit(fn)
         except BaseException:
@@ -164,6 +289,14 @@ class TurnWorkerPool:
     def _release(self) -> None:
         with self._guard:
             self._in_flight = max(0, self._in_flight - 1)
+            in_flight_now = self._in_flight
+        try:
+            from utils.telemetry import record_active_streams, record_active_workers
+
+            record_active_workers(in_flight_now)
+            record_active_streams(active_stream_slots())
+        except Exception as exc:  # noqa: BLE001 — metrics never block cleanup
+            logger.debug("Worker/stream gauge update failed: %s", exc)
 
     def join_workers(self, timeout: float) -> None:
         """Wait up to `timeout` seconds for every tracked task to finish

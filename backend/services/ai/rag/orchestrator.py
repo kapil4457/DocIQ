@@ -276,6 +276,62 @@ class RagOrchestrator:
         cancel_event=None,
         turn_context=None,
     ) -> ChatMessage:
+        """Traced entrypoint: binds turn correlation, opens the turn span
+        and records RED/turn metrics around the implementation."""
+        from utils.telemetry import bind_turn, record_turn, span
+
+        turn_id_value = turn_context.turn_id if turn_context is not None else None
+        mode_value = str(
+            getattr(self.config, "mode", "")
+            or getattr(self.config, "rag_mode", "")
+            or ""
+        )
+        started = time.perf_counter()
+        with bind_turn(str(turn_id_value) if turn_id_value else None), span(
+            "chat.turn",
+            {
+                "turn.id": str(turn_id_value or ""),
+                "conversation.id": str(getattr(conversation, "id", "") or ""),
+                "turn.mode": mode_value,
+            },
+        ):
+            try:
+                result = self._answer_query_impl(
+                    db,
+                    conversation=conversation,
+                    query=query,
+                    document_ids=document_ids,
+                    on_event=on_event,
+                    on_token=on_token,
+                    cancel_event=cancel_event,
+                    turn_context=turn_context,
+                )
+            except BaseException:
+                record_turn(
+                    status="error",
+                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                    mode=mode_value,
+                )
+                raise
+            record_turn(
+                status=str(getattr(result, "status", "") or "complete"),
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                mode=mode_value,
+            )
+            return result
+
+    def _answer_query_impl(
+        self,
+        db: Session,
+        *,
+        conversation: ChatConversation,
+        query: str,
+        document_ids: list[uuid.UUID] | None = None,
+        on_event=None,
+        on_token=None,
+        cancel_event=None,
+        turn_context=None,
+    ) -> ChatMessage:
         """Full RAG turn. Returns the persisted assistant ChatMessage.
 
         `turn_context` (services.turn_context.TurnContext) carries the

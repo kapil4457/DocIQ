@@ -410,7 +410,33 @@ def complete_upload_handler(db: Session, version_id: uuid.UUID, request: Complet
         str(document_version.versionId),
         DocumentVersionStatus.UPLOADED.value,
     )
-    move_object(old_key, new_key)
+    try:
+        move_object(old_key, new_key)
+    except Exception as exc:
+        # Compensation: the multipart upload is already finished remotely,
+        # so abort it, delete the pending object, and mark the version
+        # ABORTED before surfacing the failure — storage and the row must
+        # never disagree about a completed upload.
+        logger.error(
+            "Failed to move completed upload to the unprocessed folder; compensating",
+            extra={"extra_data": {"documentVersionId": str(document_version.versionId)}},
+            exc_info=True,
+        )
+        try:
+            abort_upload(old_key, request.uploadId)
+        except Exception:  # noqa: BLE001 — compensation is best-effort per step
+            logger.warning("Multipart abort during compensation failed", exc_info=True)
+        try:
+            delete_object(old_key)
+        except Exception:  # noqa: BLE001 — compensation is best-effort per step
+            logger.warning("Pending-object delete during compensation failed", exc_info=True)
+        document_version.status = DocumentVersionStatus.ABORTED
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.warning("Abort commit during compensation failed", exc_info=True)
+        raise ObjectStorageError("Failed to complete file upload") from exc
 
     document_version.status = DocumentVersionStatus.UPLOADED
     document_version.objectKey = new_key
@@ -422,6 +448,45 @@ def complete_upload_handler(db: Session, version_id: uuid.UUID, request: Complet
     document_version.source_url = build_object_url(new_key)
     stored_hash = request.hash if request.hash else result["etag"]
     document_version.hash = stored_hash
+
+    # Transactional outbox: the document-ready event is written in the SAME
+    # transaction as the UPLOADED transition, so the announcement can never
+    # be lost between commit and publish. The relay delivers at-least-once
+    # with retries; consumers key idempotent effects on the version id.
+    ready_event = DocumentReadyEvent(
+        document_version_id=str(document_version.versionId),
+        user_id=str(current_user.id),
+        document_id=str(document.id),
+        organization_id=str(document.organizationId),
+        workspace_id=str(document.workspaceId) if document.workspaceId else None,
+        object_key=new_key,
+        file_size=document_version.fileSize,
+        media_type=document_version.mediaType.value,
+        sha256_hash=stored_hash,
+        published_at=datetime.now(timezone.utc).isoformat(),
+    )
+    outbox_row = None
+    try:
+        from events.outbox import enqueue_document_ready
+
+        outbox_row = enqueue_document_ready(db, ready_event)
+    except Exception:  # noqa: BLE001 — poisoned session rolls back explicitly
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            logger.warning("Outbox enqueue rollback failed", exc_info=True)
+        logger.warning(
+            "Outbox enqueue failed; falling back to direct publish after commit",
+            extra={"extra_data": {"documentVersionId": str(document_version.versionId)}},
+            exc_info=True,
+        )
+        # Re-apply the transition the rollback expired, then commit it.
+        document_version.status = DocumentVersionStatus.UPLOADED
+        document_version.objectKey = new_key
+        document_version.storage_path = new_key
+        document_version.source_url = build_object_url(new_key)
+        document_version.hash = stored_hash
+        outbox_row = None
     db.commit()
     db.refresh(document_version)
 
@@ -435,55 +500,35 @@ def complete_upload_handler(db: Session, version_id: uuid.UUID, request: Complet
         hash=stored_hash,
     )
 
-    # ------------------------------------------------------------------
-    # DESIGN — compensation & transactional outbox for this handler
-    # (design only; the implementation belongs to the events/infra
-    # hardening work).
-    #
-    # Today this path is best-effort: a multipart failure before the size
-    # check aborts the remote upload, but a failure of `move_object` after
-    # `finish_upload` leaves the completed object at the pending key with a
-    # still-PENDING row (retryable — the row is untouched), and the
-    # document-ready publish is AT-MOST-ONCE (a publish failure is logged
-    # and swallowed, so the version is never ingested).
-    #
-    # The designed end state:
-    #   1. REMOTE MULTIPART COMPENSATION — every failure exit after
-    #      finish_upload aborts the remote upload and deletes the pending
-    #      object before marking the row ABORTED (the pre-size-check exits
-    #      already do this; the post-completion exits need the same
-    #      guarantee).
-    #   2. TRANSACTIONAL OUTBOX — the DocumentReadyEvent is written to an
-    #      outbox table INSIDE the same transaction as the UPLOADED status
-    #      commit above; a relay (external scheduler/worker) delivers with
-    #      retries + acknowledgment, so publication becomes at-least-once
-    #      with idempotent consumers (document_version_id keys the effect).
-    #   3. PUBLISHER HEALTH — production startup fails when
-    #      EVENT_PUBLISHER_TYPE names a transport that is not configured
-    #      (see events/factory.py) instead of silently degrading to noop.
-    # ------------------------------------------------------------------
-    try:
-        publisher = create_event_publisher()
-        publisher.publish_document_ready(
-            DocumentReadyEvent(
-                document_version_id=str(document_version.versionId),
-                user_id=str(current_user.id),
-                document_id=str(document.id),
-                organization_id=str(document.organizationId),
-                workspace_id=str(document.workspaceId) if document.workspaceId else None,
-                object_key=document_version.objectKey,
-                file_size=document_version.fileSize,
-                media_type=document_version.mediaType.value,
-                sha256_hash=document_version.hash,
-                published_at=datetime.now(timezone.utc).isoformat(),
+    if outbox_row is not None:
+        # Best-effort immediate relay; rows that fail stay PENDING for the
+        # next relay pass (bounded retries in events/outbox.py).
+        try:
+            from events.outbox import deliver_pending
+
+            deliver_pending(db, limit=20)
+        except Exception:  # noqa: BLE001 — relay failures never fail the upload
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                logger.warning("Outbox relay rollback failed", exc_info=True)
+            logger.warning(
+                "Immediate outbox relay failed; row remains pending",
+                extra={"extra_data": {"documentVersionId": str(document_version.versionId)}},
+                exc_info=True,
             )
-        )
-    except Exception:
-        logger.warning(
-            "Failed to publish document ready event (non-blocking)",
-            extra={"extra_data": {"documentVersionId": str(document_version.versionId)}},
-            exc_info=True,
-        )
+    else:
+        # Legacy direct publish for sessions without outbox persistence
+        # (unit-test stubs). Production sessions always take the outbox path.
+        try:
+            publisher = create_event_publisher()
+            publisher.publish_document_ready(ready_event)
+        except Exception:
+            logger.warning(
+                "Failed to publish document ready event (non-blocking)",
+                extra={"extra_data": {"documentVersionId": str(document_version.versionId)}},
+                exc_info=True,
+            )
 
     return _build_complete_response(document, document_version, result["fileSize"], result["etag"], stored_hash)
 

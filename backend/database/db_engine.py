@@ -1,25 +1,86 @@
-from typing import Generator
+import hashlib
+import inspect
+import os
+from dataclasses import dataclass
+from typing import Callable, Generator
+
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from database.models.base_model import Base
 from config import get_database_url
 
 from database.models import (  # noqa: F401
-     document, document_version, document_chunk, organization, user, workspace
+     document, document_version, document_chunk, organization, user, workspace,
+     refresh_session, outbox_event,
 )
+
+
+def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+def pool_size() -> int:
+    return _int_env("DB_POOL_SIZE", 5, minimum=1)
+
+
+def pool_max_overflow() -> int:
+    return _int_env("DB_MAX_OVERFLOW", 5)
+
+
+def pool_timeout_seconds() -> int:
+    return _int_env("DB_POOL_TIMEOUT", 30, minimum=1)
+
+
+def pool_recycle_seconds() -> int:
+    return _int_env("DB_POOL_RECYCLE", 240, minimum=1)
+
+
+def statement_timeout_ms() -> int:
+    """Per-connection statement timeout applied at connect (0 = disabled)."""
+    return _int_env("DB_STATEMENT_TIMEOUT_MS", 30_000)
+
+
+def lock_timeout_ms() -> int:
+    return _int_env("DB_LOCK_TIMEOUT_MS", 10_000)
+
+
+def _connect_args() -> dict:
+    options = []
+    if statement_timeout_ms() > 0:
+        options.append(f"-c statement_timeout={statement_timeout_ms()}")
+    if lock_timeout_ms() > 0:
+        options.append(f"-c lock_timeout={lock_timeout_ms()}")
+    return {"options": " ".join(options)} if options else {}
+
+
 # pool_recycle instead of pool_pre_ping: pre_ping costs one extra DB
 # round-trip on EVERY checkout (~186ms cross-region) — a real tax on RAG
 # turns, which check out a session multiple times. Recycle bounds stale
 # connections by age instead (the Supabase pooler also replaces dead
 # server-side connections); failures still surface as retryable errors.
 # NOTE: integer seconds — this SQLAlchemy version rejects timedelta here.
+# Pool/statement timeouts are env-tunable so every replica applies the
+# same bounded-wait policy (a stuck checkout or statement cannot hold a
+# pooled connection forever).
 engine = create_engine(
     get_database_url(),
-    pool_recycle=240,
-    pool_size=5,
-    max_overflow=5,
+    pool_recycle=pool_recycle_seconds(),
+    pool_size=pool_size(),
+    max_overflow=pool_max_overflow(),
+    pool_timeout=pool_timeout_seconds(),
+    connect_args=_connect_args(),
 )
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+try:
+    from utils.telemetry import instrument_engine
+
+    instrument_engine(engine)
+except Exception:  # noqa: BLE001 — telemetry DB spans must never break boot
+    pass
 
 
 def _apply_column_migrations(conn) -> None:
@@ -233,6 +294,233 @@ def _apply_one_time_migrations(conn) -> None:
             )
 
 
+# ---------------------------------------------------------------------------
+# Versioned, single-runner migrations
+#
+# The column/one-time lists above remain the historical record; the versioned
+# layer wraps them (versions 1–2) and adds every later change as a numbered
+# migration with an optional downgrade. Applied versions are recorded in
+# `schema_versions` with a checksum of the migration body, and the whole run
+# takes a transaction-scoped Postgres advisory lock so concurrent replicas
+# can never apply migrations twice (the lock releases at commit, which is
+# pooling-safe). Rollback to a version requires downgrades for every later
+# migration; irreversible steps (legacy additive columns / one-time data
+# conversions) report their version so an operator restores from backup
+# instead of guessing.
+# ---------------------------------------------------------------------------
+
+_MIGRATION_LOCK_KEY1 = 0x646f6373  # "docs"
+_MIGRATION_LOCK_KEY2 = 1
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    upgrade: Callable
+    downgrade: Callable | None = None
+
+    def checksum(self) -> str:
+        try:
+            source = inspect.getsource(self.upgrade)
+        except (OSError, TypeError):
+            source = self.name
+        return hashlib.sha256(f"{self.version}:{self.name}:{source}".encode()).hexdigest()[:32]
+
+
+def _apply_auth_columns(conn) -> None:
+    columns = [
+        ("users", "password_must_change", "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_must_change BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("users", "password_changed_at", "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP WITH TIME ZONE"),
+        ("users", "token_version", "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for table, column, ddl in columns:
+        exists = conn.execute(
+            text("SELECT 1 FROM information_schema.columns WHERE table_name = :t AND column_name = :c"),
+            {"t": table, "c": column},
+        ).first()
+        if not exists:
+            conn.execute(text(ddl))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_refresh_sessions_user_status "
+        "ON refresh_sessions (user_id, status)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_refresh_sessions_family ON refresh_sessions (token_family)"
+    ))
+
+
+def _downgrade_auth_columns(conn) -> None:
+    conn.execute(text("DROP INDEX IF EXISTS ix_refresh_sessions_family"))
+    conn.execute(text("DROP INDEX IF EXISTS ix_refresh_sessions_user_status"))
+    conn.execute(text("ALTER TABLE users DROP COLUMN IF EXISTS token_version"))
+    conn.execute(text("ALTER TABLE users DROP COLUMN IF EXISTS password_changed_at"))
+    conn.execute(text("ALTER TABLE users DROP COLUMN IF EXISTS password_must_change"))
+
+
+def _apply_outbox_columns(conn) -> None:
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_outbox_events_pending "
+        "ON outbox_events (status, available_at, created_at)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_outbox_events_aggregate "
+        "ON outbox_events (aggregate_id)"
+    ))
+
+
+def _downgrade_outbox_columns(conn) -> None:
+    conn.execute(text("DROP INDEX IF EXISTS ix_outbox_events_aggregate"))
+    conn.execute(text("DROP INDEX IF EXISTS ix_outbox_events_pending"))
+
+
+VERSIONED_MIGRATIONS: list[Migration] = [
+    Migration(1, "legacy_column_migrations", _apply_column_migrations),
+    Migration(2, "legacy_one_time_migrations", _apply_one_time_migrations),
+    Migration(3, "auth_session_columns", _apply_auth_columns, _downgrade_auth_columns),
+    Migration(4, "outbox_indexes", _apply_outbox_columns, _downgrade_outbox_columns),
+]
+
+
+def _ensure_schema_versions(conn) -> None:
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS schema_versions (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()
+        )
+    """))
+
+
+def _acquire_migration_lock(conn) -> None:
+    """Single-runner guard. No-op on non-Postgres dialects (tests)."""
+    try:
+        dialect = conn.dialect.name if hasattr(conn, "dialect") else ""
+    except Exception:  # noqa: BLE001
+        dialect = ""
+    if dialect != "postgresql":
+        # Connection objects from engine.begin() expose dialect via get_bind.
+        try:
+            dialect = conn.get_bind().dialect.name
+        except Exception:  # noqa: BLE001
+            return
+    if dialect == "postgresql":
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(:k1, :k2)"),
+            {"k1": _MIGRATION_LOCK_KEY1, "k2": _MIGRATION_LOCK_KEY2},
+        )
+
+
+def applied_migration_versions(conn) -> dict[int, tuple[str, str]]:
+    _ensure_schema_versions(conn)
+    rows = conn.execute(text("SELECT version, name, checksum FROM schema_versions")).all()
+    return {int(r[0]): (r[1], r[2]) for r in rows}
+
+
+def latest_version() -> int:
+    return max((m.version for m in VERSIONED_MIGRATIONS), default=0)
+
+
+def pending_migrations(conn) -> list[Migration]:
+    applied = applied_migration_versions(conn)
+    return [m for m in VERSIONED_MIGRATIONS if m.version not in applied]
+
+
+def migrations_current(conn) -> bool:
+    applied = applied_migration_versions(conn)
+    return latest_version() in applied
+
+
+def run_versioned_migrations(conn) -> list[int]:
+    """Apply every pending migration in version order. Returns the versions
+    applied by THIS run (empty when the schema is already current)."""
+    _acquire_migration_lock(conn)
+    _ensure_schema_versions(conn)
+    applied = applied_migration_versions(conn)
+    by_version = {m.version: m for m in VERSIONED_MIGRATIONS}
+    for version, (name, checksum) in applied.items():
+        migration = by_version.get(version)
+        if migration is None:
+            continue
+        if name != migration.name or checksum != migration.checksum():
+            raise RuntimeError(
+                f"Migration {version} checksum mismatch (recorded {name!r}); "
+                "refusing to migrate a database whose history was edited"
+            )
+    applied_now: list[int] = []
+    for migration in VERSIONED_MIGRATIONS:
+        if migration.version in applied:
+            continue
+        migration.upgrade(conn)
+        conn.execute(
+            text("INSERT INTO schema_versions (version, name, checksum) VALUES (:v, :n, :c)"),
+            {"v": migration.version, "n": migration.name, "c": migration.checksum()},
+        )
+        applied_now.append(migration.version)
+    return applied_now
+
+
+def rollback_plan(target_version: int) -> list[Migration]:
+    """Migrations that must be downgraded to reach ``target_version``."""
+    return [m for m in sorted(VERSIONED_MIGRATIONS, key=lambda m: m.version, reverse=True)
+            if m.version > target_version]
+
+
+def run_rollback(conn, target_version: int) -> list[int]:
+    """Downgrade to ``target_version``. Raises RuntimeError listing any
+    irreversible migration in the path (restore-from-backup territory)."""
+    _acquire_migration_lock(conn)
+    _ensure_schema_versions(conn)
+    applied = applied_migration_versions(conn)
+    rolled_back: list[int] = []
+    for migration in rollback_plan(target_version):
+        if migration.version not in applied:
+            continue
+        if migration.downgrade is None:
+            raise RuntimeError(
+                f"Migration {migration.version} ({migration.name}) is irreversible; "
+                "restore from backup to roll back past it"
+            )
+        migration.downgrade(conn)
+        conn.execute(text("DELETE FROM schema_versions WHERE version = :v"), {"v": migration.version})
+        rolled_back.append(migration.version)
+    return rolled_back
+
+
+def backup_manifest(conn) -> dict:
+    """Pre-migration backup evidence: applied versions + core table counts."""
+    _ensure_schema_versions(conn)
+    applied = sorted(applied_migration_versions(conn))
+    counts: dict[str, int] = {}
+    for table in ("users", "chat_conversations", "document_versions", "outbox_events"):
+        try:
+            counts[table] = int(conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() or 0)
+        except Exception:  # noqa: BLE001 — missing tables report as absent
+            counts[table] = -1
+    return {"applied_versions": applied, "latest_version": latest_version(), "table_counts": counts}
+
+
+def create_backup(destination: str) -> str:
+    """Dump the database with pg_dump. Operator-run only (never at boot):
+    raises RuntimeError when pg_dump is unavailable instead of pretending."""
+    import shutil
+    import subprocess
+
+    pg_dump = shutil.which("pg_dump")
+    if not pg_dump:
+        raise RuntimeError("pg_dump not found on PATH; cannot create a backup")
+    url = get_database_url()
+    dsn = url.render_as_string(hide_password=False)
+    result = subprocess.run(
+        [pg_dump, "--dbname", dsn, "--file", destination],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"pg_dump failed with exit code {result.returncode}")
+    return destination
+
+
 def init_db() -> None:
     # Extensions cannot be declared in models, so this stays here.
     # ORDER MATTERS: create_all must run BEFORE the column migrations — the
@@ -244,8 +532,7 @@ def init_db() -> None:
     # commit — with engine.connect() these ALTERs/UPDATEs would silently
     # roll back when the connection closes.
     with engine.begin() as conn:
-        _apply_column_migrations(conn)
-        _apply_one_time_migrations(conn)
+        run_versioned_migrations(conn)
 
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()

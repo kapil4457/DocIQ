@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from database.db_engine import get_db
+from dto.request.change_password import ChangePasswordRequest
 from dto.request.create_organization_user import CreateOrganizationUserRequest
 from dto.request.update_user_role import UpdateUserRoleRequest
 from dto.request.login_user import LoginUserRequest
@@ -13,15 +14,17 @@ from dto.response.create_user import CreateUserResponse
 from dto.response.get_organization_users import GetOrganizationUsersResponse
 from dto.response.reset_credentials import ResetCredentialsResponse
 from services.user_service import (
+    change_password_handler,
     create_organization_user_handler,
     get_organization_users_handler,
+    logout_handler,
     update_organization_user_role_handler,
     delete_organization_user_handler,
     reset_organization_user_credentials_handler,
     login_handler,
     refresh_token_handler,
 )
-from core.auth_dependencies import OrgSuperAdminDependency
+from core.auth_dependencies import CurrentUser, OrgSuperAdminDependency
 from middlewares.rate_limiting import auth_limit_string, limiter
 
 router = APIRouter(prefix="/user", tags=["User"])
@@ -34,8 +37,26 @@ def login(request: Request, req: LoginUserRequest, db: Annotated[Session, Depend
 
 
 @router.post("/refresh")
-def refresh_token(request: RefreshTokenRequest, db: Annotated[Session, Depends(get_db)]):
-    return refresh_token_handler(db, request)
+@limiter.limit(lambda: auth_limit_string())
+def refresh_token(request: Request, req: RefreshTokenRequest, db: Annotated[Session, Depends(get_db)]):
+    return refresh_token_handler(db, req)
+
+
+@router.post("/logout")
+@limiter.limit(lambda: auth_limit_string())
+def logout(request: Request, req: RefreshTokenRequest, db: Annotated[Session, Depends(get_db)]):
+    return logout_handler(db, req)
+
+
+@router.post("/change-password")
+@limiter.limit(lambda: auth_limit_string())
+def change_password(
+    request: Request,
+    req: ChangePasswordRequest,
+    user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
+):
+    return change_password_handler(db, user, req)
 
 
 @router.post("/organization/{organization_id}/users", response_model=CreateUserResponse)

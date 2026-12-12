@@ -51,6 +51,42 @@ _LEDGER_MAX_ENTRIES = 1024
 _LEDGER_RESULT_CHARS = 4000
 
 
+def _record_tool(tool: str, status: str, started: float) -> None:
+    try:
+        from utils.telemetry import record_tool_call
+
+        record_tool_call(
+            tool=tool,
+            status=status,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+    except Exception:  # noqa: BLE001 — telemetry never breaks tool execution
+        pass
+
+
+class _tool_telemetry_span:
+    """Tool span whose attributes are the tool name only (never arguments)."""
+
+    def __init__(self, tool: str) -> None:
+        self._tool = tool
+        self._manager = None
+
+    def __enter__(self):
+        try:
+            from utils.telemetry import span
+
+            self._manager = span("tool.call", {"tool.name": self._tool})
+            return self._manager.__enter__()
+        except Exception:  # noqa: BLE001 — tracing is optional at runtime
+            self._manager = None
+            return None
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._manager is not None:
+            return self._manager.__exit__(exc_type, exc, tb)
+        return False
+
+
 class QuotaExceededError(Exception):
     """Raised when a call would exceed a per-response/per-turn/per-server
     execution quota. Nothing has executed for that call."""
@@ -474,12 +510,36 @@ class ToolExecutor:
         from all futures and re-raised."""
         if not jobs:
             return {}
+
+        def timed(call: PlannedCall, handler: Callable[[], ToolResult]) -> ToolResult:
+            started = time.perf_counter()
+            try:
+                with _tool_telemetry_span(call.name):
+                    result = handler()
+            except BaseException:
+                _record_tool(call.name, "error", started)
+                raise
+            status = getattr(result, "status", "success")
+            _record_tool(call.name, str(getattr(status, "value", status)), started)
+            return result
+
         if len(jobs) == 1:
             call, handler = jobs[0]
-            return {call.index: handler()}
+            return {call.index: timed(call, handler)}
+        # Rollout kill switch: with the typed-execution capability disabled,
+        # batches run sequentially (provider order preserved either way).
+        try:
+            from services.feature_flags import FLAG_TOOLS, is_enabled
+
+            if not is_enabled(FLAG_TOOLS):
+                return {call.index: timed(call, handler) for call, handler in jobs}
+        except Exception:  # noqa: BLE001 — flag layer failure keeps concurrency
+            pass
         workers = min(_MAX_CONCURRENT_WORKERS, len(jobs))
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {executor.submit(handler): call for call, handler in jobs}
+            futures = {
+                executor.submit(timed, call, handler): call for call, handler in jobs
+            }
             results: dict[int, ToolResult] = {}
             first_failure: BaseException | None = None
             for future, call in futures.items():

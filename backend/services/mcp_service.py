@@ -65,31 +65,38 @@ _MAX_HEADER_VALUE_CHARS = 1_000
 
 # --- Credential encryption at rest -------------------------------------------
 # MCP header values (bearer tokens, API keys) are stored ENCRYPTED in
-# users.mcp_config. The key is derived from the app's JWT secret — rotate
-# JWT_SECRET_KEY and stored credentials must be re-saved (read failures
-# degrade to dropping the header, never crashing).
-_ENC_PREFIX = "enc:v1:"
+# users.mcp_config with envelope encryption (core/secret_box.py): a fresh
+# data key per value, wrapped by a configured KEK/KMS key. Legacy v1 rows
+# (Fernet derived from the JWT secret) still decrypt during the transition;
+# read failures degrade to dropping the header, never crashing.
+_ENC_PREFIX = "enc:v2:"
 
 
 def _fernet():
-    from core.jwt_handler import JWT_SECRET_KEY
+    """Legacy Fernet helper kept for the v1 decrypt path and old callers."""
+    from core.secret_box import legacy_fernet
 
-    digest = hashlib.sha256(("docusama-mcp-credentials:" + JWT_SECRET_KEY).encode()).digest()
-    return Fernet(base64.urlsafe_b64encode(digest))
+    return legacy_fernet()
 
 
 def _encrypt_header_value(value: str) -> str:
-    return _ENC_PREFIX + _fernet().encrypt(value.encode()).decode()
+    from core.secret_box import encrypt_secret
+
+    return encrypt_secret(value)
 
 
 def _decrypt_header_value(value: str) -> str:
-    if not isinstance(value, str) or not value.startswith(_ENC_PREFIX):
+    if not isinstance(value, str):
+        return value
+    if not value.startswith(("enc:v1:", "enc:v2:")):
         # Legacy plaintext rows (pre-encryption) read as-is; they are
         # re-encrypted on the next save.
         return value
+    from core.secret_box import decrypt_secret
+
     try:
-        return _fernet().decrypt(value[len(_ENC_PREFIX):].encode()).decode()
-    except InvalidToken:
+        return decrypt_secret(value)
+    except Exception:  # noqa: BLE001 — a bad credential drops the header
         logger.warning("MCP credential failed to decrypt (rotated key?) — dropping header")
         return ""
 

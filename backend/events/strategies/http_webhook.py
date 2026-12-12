@@ -2,15 +2,21 @@
 
 import json
 import logging
+import urllib.error
 import urllib.request
-from events.publisher import DocumentReadyEvent, EventPublisher
+from events.publisher import DocumentReadyEvent, EventPublishError, EventPublisher
 
 logger = logging.getLogger("app.events")
 
 
 class HttpWebhookEventPublisher(EventPublisher):
     """Generic HTTP webhook publisher — works with Cloudflare Queues HTTP pull,
-    SQS HTTP endpoint, Kafka REST proxy, or any JSON webhook."""
+    SQS HTTP endpoint, Kafka REST proxy, or any JSON webhook.
+
+    Transport failures raise ``EventPublishError`` (type only, never the
+    provider body) so the outbox relay can retry; the event payload itself
+    is identifiers/metadata, never credentials.
+    """
 
     def __init__(
         self,
@@ -35,16 +41,19 @@ class HttpWebhookEventPublisher(EventPublisher):
                 if resp.status >= 300:
                     logger.warning(
                         "Event webhook returned non-2xx",
-                        extra={"extra_data": {"status": resp.status, "event": event.__dict__}},
+                        extra={"extra_data": {"status": resp.status, "documentVersionId": event.document_version_id}},
                     )
-                else:
-                    logger.info(
-                        "Document ready event published",
-                        extra={"extra_data": {"documentVersionId": event.document_version_id}},
-                    )
+                    raise EventPublishError(f"webhook returned HTTP {resp.status}")
+                logger.info(
+                    "Document ready event published",
+                    extra={"extra_data": {"documentVersionId": event.document_version_id}},
+                )
+        except EventPublishError:
+            raise
         except Exception as exc:
             logger.error(
                 "Failed to publish document ready event",
-                extra={"extra_data": {"event": event.__dict__, "error": str(exc)}},
+                extra={"extra_data": {"documentVersionId": event.document_version_id, "error_type": type(exc).__name__}},
                 exc_info=True,
             )
+            raise EventPublishError(f"webhook publish failed ({type(exc).__name__})") from exc

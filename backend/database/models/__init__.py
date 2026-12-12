@@ -12,6 +12,8 @@ from database.models.chat import (
     MessageCategory,
 )
 from database.models.review_action import DocumentReviewAction, ReviewActionStatus
+from database.models.refresh_session import RefreshSession
+from database.models.outbox_event import OutboxEvent
 from database.models.version_diff import DocumentVersionDiff
 from database.models.semantic_cache import SemanticCache
 from database.models.mcp_tool_embedding import McpToolEmbedding
@@ -40,5 +42,7 @@ __all__ = [
     "ReviewActionStatus",
     "DocumentVersionDiff",
     "McpToolEmbedding",
+    "RefreshSession",
+    "OutboxEvent",
 ]
 from database.models.ai_model_config import (AiGatewayRegistry, AiModelCatalog, AiModelPrice, AiOrgModelConfig)

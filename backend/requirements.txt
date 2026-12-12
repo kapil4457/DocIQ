@@ -15,6 +15,10 @@ anyio==4.16.0
     #   httpx2
     #   starlette
     #   watchfiles
+argon2-cffi==25.1.0
+    # via backend
+argon2-cffi-bindings==26.2.0
+    # via argon2-cffi
 boto3==1.44.18
     # via backend
 botocore==1.44.18
@@ -27,8 +31,10 @@ certifi==2026.11.20
     #   httpx
     #   requests
     #   sentry-sdk
-cffi==2.1.1 ; platform_python_implementation != 'PyPy'
-    # via cryptography
+cffi==2.1.1
+    # via
+    #   argon2-cffi-bindings
+    #   cryptography
 charset-normalizer==3.5.2
     # via requests
 click==8.5.1
@@ -103,6 +109,7 @@ mdurl==0.1.2
     # via markdown-it-py
 opentelemetry-api==1.45.2
     # via
+    #   backend
     #   fastapi
     #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
@@ -122,6 +129,7 @@ opentelemetry-proto==1.45.2
     #   opentelemetry-exporter-otlp-proto-http
 opentelemetry-sdk==1.45.2
     # via
+    #   backend
     #   fastapi
     #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-http
@@ -139,7 +147,7 @@ psycopg==3.3.9
     # via backend
 psycopg-binary==3.3.9 ; implementation_name != 'pypy'
     # via psycopg
-pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
 pydantic==2.14.4
     # via
@@ -169,6 +177,8 @@ python-multipart==0.0.34
     # via fastapi
 pyyaml==6.0.4
     # via uvicorn
+redis==8.2.0
+    # via backend
 requests==2.34.2
     # via
     #   backend

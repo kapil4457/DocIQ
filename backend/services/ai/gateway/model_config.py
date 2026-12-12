@@ -58,10 +58,13 @@ def list_gateways(db: Session) -> list[dict]:
 
 
 def _gateway_dict(r: AiGatewayRegistry) -> dict:
+    from core.secret_box import mask_secret
+
     return {
         "id": str(r.id), "name": r.name, "displayName": r.display_name,
         "baseUrl": r.base_url, "isDefault": r.is_default, "active": r.active,
         "hasApiKey": r.api_key_encrypted is not None,
+        "apiKeyMasked": mask_secret(r.api_key_encrypted) if r.api_key_encrypted else None,
     }
 
 
@@ -89,7 +92,7 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
                    is_default: bool = False, active: bool | None = None) -> AiGatewayRegistry:
     """Create or update a gateway. `api_key_plain` is stored Fernet-encrypted
     (same scheme as MCP credentials); omit to keep the stored key."""
-    from services.mcp_service import _ENC_PREFIX, _fernet
+    from services.mcp_service import _encrypt_header_value
     name = name.strip().lower()
     if not name.replace("-", "").replace("_", "").isalnum():
         raise BadRequestError("Gateway name must be alphanumeric with - or _")
@@ -131,7 +134,7 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
     invalidate_gateway_resolution(name)
     _cache.clear()
     if api_key_plain:
-        row.api_key_encrypted = _ENC_PREFIX + _fernet().encrypt(api_key_plain.encode()).decode()
+        row.api_key_encrypted = _encrypt_header_value(api_key_plain)
     db.commit()
     return row
 

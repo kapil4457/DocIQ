@@ -4,7 +4,7 @@ import json
 import logging
 import urllib.error
 import urllib.request
-from events.publisher import DocumentReadyEvent, EventPublisher
+from events.publisher import DocumentReadyEvent, EventPublishError, EventPublisher
 
 logger = logging.getLogger("app.events")
 
@@ -14,6 +14,9 @@ class CloudflareQueuesEventPublisher(EventPublisher):
     Docs: https://developers.cloudflare.com/queues/configuration/json-api/
     POST https://api.cloudflare.com/client/v4/accounts/{account_id}/queues/{queue_id}/messages
     Body: [{"body": "<base64-json>"}]
+
+    Failures raise ``EventPublishError`` for outbox retries; error bodies
+    (which can echo request metadata) are logged by type/status only.
     """
 
     def __init__(
@@ -28,7 +31,6 @@ class CloudflareQueuesEventPublisher(EventPublisher):
         self.timeout_seconds = timeout_seconds
 
     def publish_document_ready(self, event: DocumentReadyEvent) -> None:
-        # Cloudflare Queues expects a single message with JSON body (no base64)
         payload = json.dumps({"body": event.__dict__}).encode("utf-8")
 
         req = urllib.request.Request(
@@ -44,31 +46,31 @@ class CloudflareQueuesEventPublisher(EventPublisher):
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 resp_data = json.loads(resp.read().decode("utf-8"))
                 if not resp_data.get("success"):
-                    errors = resp_data.get("errors", [])
                     logger.warning(
                         "Cloudflare Queues publish failed",
-                        extra={"extra_data": {"errors": errors, "event": event.__dict__}},
-                    )
-                else:
-                    logger.info(
-                        "Document ready event published to Cloudflare Queues",
                         extra={"extra_data": {"documentVersionId": event.document_version_id}},
                     )
+                    raise EventPublishError("cloudflare queues publish rejected")
+                logger.info(
+                    "Document ready event published to Cloudflare Queues",
+                    extra={"extra_data": {"documentVersionId": event.document_version_id}},
+                )
+        except EventPublishError:
+            raise
         except urllib.error.HTTPError as exc:
-            error_body = exc.read().decode("utf-8") if exc.fp else "no response body"
             logger.error(
                 "Cloudflare Queues HTTP error",
                 extra={"extra_data": {
                     "status": exc.code,
-                    "reason": exc.reason,
-                    "body": error_body,
-                    "event": event.__dict__,
+                    "documentVersionId": event.document_version_id,
                 }},
                 exc_info=True,
             )
+            raise EventPublishError(f"cloudflare queues HTTP {exc.code}") from exc
         except Exception as exc:
             logger.error(
                 "Failed to publish document ready event to Cloudflare Queues",
-                extra={"extra_data": {"event": event.__dict__, "error": str(exc)}},
+                extra={"extra_data": {"documentVersionId": event.document_version_id, "error_type": type(exc).__name__}},
                 exc_info=True,
             )
+            raise EventPublishError(f"cloudflare queues publish failed ({type(exc).__name__})") from exc

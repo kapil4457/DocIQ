@@ -42,6 +42,8 @@ def create_organization_handler(db: Session, request: CreateOrganizationRequest,
         role=UserRole.ORG_SUPER_ADMIN,
         createdBy=current_user.id,
         modifiedBy=current_user.id,
+        password_must_change=True,
+        token_version=0,
     )
     db.add(org_super_admin)
     db.commit()
@@ -91,7 +93,28 @@ def reset_org_super_admin_credentials_handler(db: Session, organization_id, curr
         raise NotFoundError("This organization has no org super admin")
 
     temp_password = secrets.token_urlsafe(TEMP_PASSWORD_LENGTH)[:TEMP_PASSWORD_LENGTH]
+    try:
+        from services.refresh_sessions import revoke_all_for_user
+
+        revoke_all_for_user(db, org_super_admin.id, commit=False)
+    except Exception:  # noqa: BLE001 — stub sessions may lack the table
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            logger.warning("Session revocation rollback failed", exc_info=True)
+        logger.warning(
+            "Refresh session revocation unavailable during credential reset",
+            extra={"extra_data": {"organizationId": str(organization_id)}},
+            exc_info=True,
+        )
+    try:
+        org_super_admin.token_version = int(
+            getattr(org_super_admin, "token_version", 0) or 0
+        ) + 1
+    except Exception:  # noqa: BLE001 — read-only stub users
+        pass
     org_super_admin.password = hash_password(temp_password)
+    org_super_admin.password_must_change = True
     org_super_admin.modifiedBy = current_user.id
     db.commit()
     log_event(

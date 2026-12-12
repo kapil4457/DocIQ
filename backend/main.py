@@ -12,6 +12,7 @@ from api.mcp_controller import router as mcp_router
 from api.ai_credits_controller import router as ai_credits_router
 from api.ai_model_config_controller import router as ai_model_config_router
 from utils.logger import setup_logging
+from utils.telemetry import TelemetryMiddleware, setup_telemetry
 from core.exception_handler import global_exception_handler, AppError
 from utils.object_storage import ensure_bucket
 from database.db_engine import init_db
@@ -28,12 +29,23 @@ FRONTEND_ORIGINS = [
 
 setup_logging()
 logger = logging.getLogger("app.main")
+setup_telemetry()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting DocuSama backend...")
     init_db()
     logger.info("Database initialized successfully")
+    # Production publisher gate: a named-but-unconfigured transport must
+    # fail startup rather than silently swallow document-ready events.
+    from events.factory import publisher_health, publisher_strict
+
+    health = publisher_health()
+    if publisher_strict() and not health["healthy"]:
+        raise RuntimeError(
+            f"Event publisher misconfigured for production: {health['detail']}"
+        )
+    logger.info("Event publisher ready: %s", health["detail"])
     # Storage readiness is not a startup requirement: uploads fail fast on
     # first use if R2 is misconfigured, so a broken/absent object store must
     # not prevent the API from serving (e.g. doc-free eval runs in CI).
@@ -69,6 +81,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Outermost middleware: request correlation + HTTP RED metrics for every
+# response, including streamed SSE bodies.
+app.add_middleware(TelemetryMiddleware)
 app.add_exception_handler(AppError, global_exception_handler)
 app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 app.add_exception_handler(Exception, global_exception_handler)

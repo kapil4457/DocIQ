@@ -114,7 +114,7 @@ class TestCredentialEncryptionAtRest(unittest.TestCase):
         token = "Bearer super-secret-token-1234567890"
         stored = _encrypt_header_value(token)
         self.assertNotIn(token, stored)          # plaintext never in storage
-        self.assertTrue(stored.startswith("enc:v1:"))
+        self.assertTrue(stored.startswith("enc:v2:"))
         self.assertEqual(_decrypt_header_value(stored), token)
 
     def test_save_encrypts_headers_and_read_decrypts(self):
