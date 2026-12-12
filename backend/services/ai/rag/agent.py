@@ -48,7 +48,7 @@ from database.models.chat import ChatConversation, MessageCategory
 from services.ai.config import AIConfig
 from services.ai.contracts import INTENT_CHIT_CHAT, INTENT_DOCUMENT_QA
 from services.ai.gateways.base import BaseGateway, GatewayCancelled, GatewayError
-from services.ai.gateway.context import raise_if_cancelled
+from services.ai.gateway.context import get_ai_request_context, raise_if_cancelled
 from services.ai.rag.grounding import validate_blocks
 from services.ai.rag.retrieval import (
     RetrievalFilters,
@@ -59,7 +59,7 @@ from services.ai.rag.retrieval import (
 )
 from services.ai.rag.history import HistoryService
 from services.ai.rag.answer import NOT_FOUND_ANSWER
-from services.ai.tokens import PromptBudget
+from services.ai.tokens import PromptBudget, estimate_tokens
 from services.tools.contracts import ErrorType, ToolError, ToolStatus, ToolResult
 from services.tools.executor import (
     DUPLICATE,
@@ -732,26 +732,63 @@ class AgentSourcePool:
             new += 1
         return new
 
-    def blocks(self, max_chars: int = 24000) -> str:
-        """Numbered source blocks for the model (newest searches first when
-        truncating), or a placeholder. Each block carries its chunk id —
-        that id is the citable reference for the final answer."""
+    def _render(self, chunk: RetrievedChunk, no: int) -> str:
+        pages = (
+            f" (pages {', '.join(str(p) for p in chunk.pages)})"
+            if chunk.pages else ""
+        )
+        return (
+            f"[{no}] (id: {chunk.chunk_id}) "
+            f"{chunk.document_name}{pages}:\n{chunk.content}"
+        )
+
+    def blocks(self, max_chars: int = 24000,
+               max_tokens: int | None = None) -> str:
+        """Numbered source blocks for the model, or a placeholder.
+
+        Admission is TOKEN-aware when `max_tokens` is supplied: whole blocks
+        are admitted newest-first while they fit, then rendered in stable
+        source order. A source that does not fit is truncated to the
+        remaining token allowance instead of evicting the newest evidence.
+        `max_chars` remains a secondary byte guard for pathological
+        documents. Each block carries its chunk id — the citable reference.
+        """
         if not self._order:
             return "(no sources yet — call search_documents)"
-        lines = []
-        for no, chunk in (self._by_chunk_id[cid] for cid in self._order):
-            pages = (
-                f" (pages {', '.join(str(p) for p in chunk.pages)})"
-                if chunk.pages else ""
-            )
-            lines.append(
-                f"[{no}] (id: {chunk.chunk_id}) "
-                f"{chunk.document_name}{pages}:\n{chunk.content}"
-            )
-        # Keep the most recent additions when over budget (they answer the
-        # model's latest query); drop oldest from the FRONT — ids stay
-        # stable, so citations never break.
-        total = sum(len(l) for l in lines) + len(lines) * 2
+        rendered = [
+            self._render(chunk, no)
+            for no, chunk in (self._by_chunk_id[cid] for cid in self._order)
+        ]
+        if max_tokens is not None:
+            budget = max(0, int(max_tokens))
+            admitted: set[int] = set()
+            used = 0
+            # Reserve the newest evidence first — it answers the model's
+            # latest query and must never be evicted by old sources.
+            for index in range(len(rendered) - 1, -1, -1):
+                cost = estimate_tokens(rendered[index])
+                if used + cost > budget:
+                    break
+                admitted.add(index)
+                used += cost
+            if not admitted:
+                # Always show at least the newest source, truncated to fit.
+                newest = len(rendered) - 1
+                allowance = max(1, budget) * 4
+                rendered[newest] = (
+                    rendered[newest][:allowance].rstrip() + "…[truncated]"
+                )
+                admitted.add(newest)
+            lines = [
+                line for index, line in enumerate(rendered)
+                if index in admitted
+            ]
+        else:
+            lines = rendered
+        # Keep the most recent additions when over the byte budget (they
+        # answer the model's latest query); drop oldest from the FRONT — ids
+        # stay stable, so citations never break.
+        total = sum(len(line) for line in lines) + len(lines) * 2
         if total <= max_chars:
             return "\n\n".join(lines)
         overflow = total - max_chars
@@ -811,6 +848,7 @@ class AgentTurnResult:
         progress_events: list[dict] | None = None,
         blocks: list[dict] | None = None,
         grounding: dict | None = None,
+        provider_usage: dict | None = None,
     ) -> None:
         self.answer = answer
         self.citations = citations
@@ -838,6 +876,10 @@ class AgentTurnResult:
         # persistence and cache replay.
         self.blocks = blocks or []
         self.grounding = grounding or {}
+        # Cumulative provider-attempt accounting for the WHOLE turn (every
+        # completion + embedding attempt, including failed ones) so the
+        # persisted answer can reconcile the turn's real cost.
+        self.provider_usage = provider_usage
 
 
 class AgenticRagService:
@@ -939,6 +981,20 @@ class AgenticRagService:
         # of the prompt budget (chars ≈ tokens*4), minus room for the next
         # search's tool result.
         block_cap = max(4000, budget.sources_budget * 4 - 4000)
+        # The cache probe already embedded this exact text. Identical first
+        # searches reuse that vector instead of paying a second round-trip.
+        # The cache probe embedded the standalone question (agentic mode
+        # passes the raw query as the standalone one).
+        seed_search_key = " ".join(
+            str(standalone or query or "").split()
+        ).casefold()
+        seed_vector = list(query_embedding_seed) if query_embedding_seed else None
+        # Repeat searches (normalized text + scope) resolve from this turn's
+        # memo — a re-issued search must never re-embed or re-query.
+        search_memo: dict[tuple, ToolResult] = {}
+
+        def _normalized_search_key(text: str) -> str:
+            return " ".join(text.split()).casefold()
 
         mcp_healthy = bool(mcp_bridge is not None and mcp_bridge.healthy)
         system_prompt = _AGENT_SYSTEM
@@ -1107,13 +1163,33 @@ class AgenticRagService:
                 RetrievalFilters(media_types=requested_media)
                 if requested_media else None
             )
+            memo_key = (
+                _normalized_search_key(q),
+                tuple(sorted(req_doc_ids or [])),
+                requested_media,
+            )
+            with state_lock:
+                memoized = search_memo.get(memo_key)
+            if memoized is not None:
+                return memoized
             try:
-                embedding = self.gateway.embed_query(
-                    q,
-                    model=None,
-                    timeout=config.embedding_timeout,
-                    dimensions=config.embedding_dimensions,
-                )
+                embedding = None
+                nonlocal seed_vector
+                if (
+                    seed_vector is not None
+                    and _normalized_search_key(q) == seed_search_key
+                ):
+                    with state_lock:
+                        if seed_vector is not None:
+                            embedding = seed_vector
+                            seed_vector = None
+                if embedding is None:
+                    embedding = self.gateway.embed_query(
+                        q,
+                        model=None,
+                        timeout=config.embedding_timeout,
+                        dimensions=config.embedding_dimensions,
+                    )
                 retrieval: RetrievalResult = self.retrieval.search(
                     query_embedding=embedding,
                     organization_id=conversation.organization_id,
@@ -1144,7 +1220,7 @@ class AgenticRagService:
                     },
                     latency_ms=_latency_ms(started),
                 )
-            return ToolResult.success(
+            result = ToolResult.success(
                 data={
                     "chunks": list(retrieval.chunks),
                     "query": q,
@@ -1153,6 +1229,9 @@ class AgenticRagService:
                 },
                 latency_ms=_latency_ms(started),
             )
+            with state_lock:
+                search_memo[memo_key] = result
+            return result
 
         def _compute_list(args: dict) -> ToolResult:
             raise_if_cancelled()
@@ -1240,23 +1319,45 @@ class AgenticRagService:
             _embed_cache: dict[str, list[float]] = {}
 
             def _embed(texts: list[str]) -> list[list[float]]:
-                # Per-turn memoization: the diff engine asks for the same
-                # section texts across match rounds (old and new sides
-                # overlap) — never re-embed a repeated input.
-                out: list[list[float]] = []
-                for t in texts:
-                    key = t.strip().lower()
-                    vec = _embed_cache.get(key)
-                    if vec is None:
-                        vec = self.gateway.embed_query(
-                            t,
+                # The engine hands over the WHOLE semantic pass in one list
+                # (old side + new side, bounded). Deduplicate repeated
+                # sections, then embed every uncached text in ONE provider
+                # batch — never one round-trip per element.
+                keys = [t.strip().lower() for t in texts]
+                missing: list[str] = []
+                missing_keys: list[str] = []
+                for text, key in zip(texts, keys):
+                    if key in _embed_cache or key in missing_keys:
+                        continue
+                    missing.append(text)
+                    missing_keys.append(key)
+                if missing:
+                    batch_embed = getattr(self.gateway, "embed_batch", None)
+                    if callable(batch_embed):
+                        vectors = batch_embed(
+                            missing,
                             model=None,
                             timeout=config.embedding_timeout,
                             dimensions=config.embedding_dimensions,
                         )
-                        _embed_cache[key] = vec
-                    out.append(vec)
-                return out
+                    else:
+                        vectors = [
+                            self.gateway.embed_query(
+                                text,
+                                model=None,
+                                timeout=config.embedding_timeout,
+                                dimensions=config.embedding_dimensions,
+                            )
+                            for text in missing
+                        ]
+                    if len(vectors) != len(missing):
+                        raise GatewayError(
+                            "Version diff embedding batch returned "
+                            f"{len(vectors)} vectors for {len(missing)} inputs"
+                        )
+                    for key, vector in zip(missing_keys, vectors):
+                        _embed_cache[key] = vector
+                return [_embed_cache[key] for key in keys]
 
             try:
                 with self.retrieval.db_session_factory() as diff_db:
@@ -1685,8 +1786,26 @@ class AgenticRagService:
                     # deduplication: the original result is returned
                     # verbatim and nothing re-executes.
                     replay = call.replay or {}
-                    replay_text = replay.get("result_text") or "[duplicate tool result reused]"
                     original_id = replay.get("tool_call_id") or tool_call_id
+                    replay_text = replay.get("result_text") or ""
+                    base_evidence = replay.get("evidence")
+                    if replay.get("kind") == "batch":
+                        # Same-batch duplicate: the original ran earlier in
+                        # THIS batch, so its tool message and evidence are
+                        # already in hand — replay both verbatim.
+                        original_message = next(
+                            (
+                                message for message in reversed(messages)
+                                if message.get("role") == "tool"
+                                and message.get("tool_call_id") == original_id
+                            ),
+                            None,
+                        )
+                        if original_message is not None:
+                            replay_text = str(original_message.get("content") or "")
+                        base_evidence = evidence_by_call_id.get(original_id)
+                    if not replay_text:
+                        replay_text = "[duplicate tool result reused]"
                     _record_step({
                         "category": MessageCategory.TOOL_CALL,
                         "content": f"{fn} (duplicate execution skipped)",
@@ -1711,7 +1830,6 @@ class AgenticRagService:
                             "duplicate_of": original_id,
                         },
                     })
-                    base_evidence = replay.get("evidence")
                     if base_evidence is not None:
                         evidence_by_call_id[tool_call_id] = {
                             **base_evidence,
@@ -1961,7 +2079,7 @@ class AgenticRagService:
                             "role": "tool",
                             "tool_call_id": tool_call_id,
                             "content": (
-                                f"{counts} new source(s) found.\n\n{pool.blocks(block_cap)}"
+                                f"{counts} new source(s) found.\n\n{pool.blocks(block_cap, max_tokens=budget.sources_budget)}"
                                 if counts else
                                 "No new sources found. Try different wording, or "
                                 "call submit_answer if you already have enough."
@@ -2685,6 +2803,10 @@ class AgenticRagService:
             )
 
         status = "degraded" if degraded else "complete"
+        ai_ctx = get_ai_request_context()
+        usage = ai_ctx.usage.snapshot() if ai_ctx is not None else None
+        if usage is not None and not usage.get("attempts"):
+            usage = None
         return AgentTurnResult(
             answer=final_answer,
             citations=pool.citations_for_chunk_ids(final_chunk_ids),
@@ -2701,6 +2823,7 @@ class AgenticRagService:
             progress_events=progress_events,
             blocks=final_blocks,
             grounding=final_grounding,
+            provider_usage=usage,
             turn_sources=[
                 {
                     "source_no": no,

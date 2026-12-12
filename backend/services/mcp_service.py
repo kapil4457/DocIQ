@@ -25,6 +25,8 @@ import json
 import os
 import re
 import logging
+import threading
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,6 +38,24 @@ from database.models.user import User
 from core.exception_handler import BadRequestError, NotFoundError
 
 logger = logging.getLogger("app.services.mcp")
+
+# Keyed singleflight for background catalogue syncs: at most one sync per
+# USER is queued/running, and a repeated save coalesces onto it. A later
+# save's changes are picked up when the running sync's own discovery runs;
+# the next save simply reconciles again.
+_SYNC_INFLIGHT: set[uuid.UUID] = set()
+_SYNC_INFLIGHT_LOCK = threading.Lock()
+
+
+def syncs_in_flight() -> int:
+    with _SYNC_INFLIGHT_LOCK:
+        return len(_SYNC_INFLIGHT)
+
+
+def reset_sync_inflight() -> None:
+    """Test/ops hook: forget in-flight markers (workers still finish)."""
+    with _SYNC_INFLIGHT_LOCK:
+        _SYNC_INFLIGHT.clear()
 
 _SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _MAX_SERVERS = 20
@@ -275,11 +295,68 @@ def save_mcp_config(db: Session, user: User, raw: str | dict[str, Any]) -> dict[
     db.commit()
     synced = True
     if user.mcp_config and user.tool_calling_enabled:
-        # Synchronous sync: the UI shows a spinner ("stay on this page")
-        # while this runs. Discovery is internally parallel across servers;
-        # embedding is ONE batched call per sync.
-        synced = sync_user_tool_embeddings(db, user)
+        # Off the request path: discovery + embedding can take seconds, so
+        # one keyed background job per user reconciles the catalogue. The
+        # save returns immediately; the NEXT save picks up any failure.
+        synced = schedule_tool_embedding_sync(user.id)
     return {**get_mcp_settings(db, user), "embeddings_synced": synced}
+
+
+def schedule_tool_embedding_sync(user_id: uuid.UUID) -> bool:
+    """Queue one background catalogue sync for `user_id`.
+
+    Returns True when a job was started (or one is already in flight —
+    callers coalesce). The worker owns its OWN session: the request session
+    is never used from another thread.
+    """
+    with _SYNC_INFLIGHT_LOCK:
+        if user_id in _SYNC_INFLIGHT:
+            return True
+        _SYNC_INFLIGHT.add(user_id)
+
+    # Tenant attribution for the background embedding call (no turn
+    # deadline/cancellation — the request is already gone).
+    from services.ai.gateway import context as ai_context
+
+    parent = ai_context.get_ai_request_context()
+    background_ctx = (
+        ai_context.AiRequestContext(
+            organization_id=parent.organization_id,
+            user_id=parent.user_id,
+            conversation_id=parent.conversation_id,
+            turn_id=parent.turn_id,
+        )
+        if parent is not None
+        else None
+    )
+
+    def _run() -> None:
+        try:
+            if background_ctx is not None:
+                ai_context.set_ai_request_context(background_ctx)
+            from database.db_engine import SessionLocal
+
+            db = SessionLocal()
+            try:
+                owner = db.get(User, user_id)
+                if owner is not None:
+                    sync_user_tool_embeddings(db, owner)
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001 — background work is best-effort
+            logger.warning(
+                "Background MCP tool-embedding sync failed for user %s",
+                user_id, exc_info=True,
+            )
+        finally:
+            ai_context.clear_ai_request_context()
+            with _SYNC_INFLIGHT_LOCK:
+                _SYNC_INFLIGHT.discard(user_id)
+
+    threading.Thread(
+        target=_run, name=f"mcp-embedding-sync-{user_id}", daemon=True,
+    ).start()
+    return True
 
 
 def sync_user_tool_embeddings(db: Session, user: User) -> bool:

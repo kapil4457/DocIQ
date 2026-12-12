@@ -78,9 +78,10 @@ def cost_micros(provider: str, model: str, prompt_tokens: int,
 def estimate_cost_micros(provider: str, model: str, prompt_chars: int,
                          max_tokens: int) -> int:
     """Conservative pre-call estimate for enforcement: prompt tokens estimated
-    from chars (the tokens.py heuristic), output taken at the full cap."""
-    from services.ai.tokens import estimate_tokens
-    prompt_tokens = estimate_tokens("x" * max(0, int(prompt_chars)))
+    from the character count (no string allocation), output taken at the full
+    cap. Uses the installed model-aware counter when one is configured."""
+    from services.ai.tokens import estimate_tokens_for_chars
+    prompt_tokens = estimate_tokens_for_chars(prompt_chars, model=model)
     return cost_micros(provider, model, prompt_tokens, int(max_tokens or 0))
 
 

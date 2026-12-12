@@ -466,6 +466,33 @@ def _finish_structured(
     )
 
 
+def _parse_retry_after(headers) -> float | None:
+    """Seconds from a Retry-After header (delta-seconds or HTTP-date)."""
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:  # noqa: BLE001 — exotic header mapping
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(text)
+        if when.tzinfo is None:
+            from datetime import timezone
+            when = when.replace(tzinfo=timezone.utc)
+        from datetime import datetime, timezone
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _response_error(response: requests.Response, provider: str) -> GatewayError:
     try:
         body = response.json()
@@ -477,6 +504,8 @@ def _response_error(response: requests.Response, provider: str) -> GatewayError:
         f"{provider} HTTP {response.status_code}: {response.text[:300]}",
         prompt_tokens=usage.get("prompt_tokens"),
         completion_tokens=usage.get("completion_tokens"),
+        status_code=response.status_code,
+        retry_after=_parse_retry_after(getattr(response, "headers", None)),
     )
 
 

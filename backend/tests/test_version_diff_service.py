@@ -142,5 +142,49 @@ class TestVersionNumbers(unittest.TestCase):
             svc.list_versions = orig
 
 
+class TestDiffCacheVersioning(unittest.TestCase):
+    """Cached rows are served only when they match the CURRENT contract and
+    are not a degraded exact-only result."""
+
+    def _cached(self, *, version, status):
+        from services.version_diff.engine import DIFF_RESULT_VERSION
+
+        return {
+            "diff_version": DIFF_RESULT_VERSION if version else None,
+            "semantic_status": status,
+        }
+
+    def test_current_complete_result_is_usable(self):
+        from services.version_diff.service import _cache_entry_is_usable
+
+        self.assertTrue(_cache_entry_is_usable(
+            self._cached(version=True, status="complete"),
+            semantic_requested=True,
+        ))
+
+    def test_legacy_unversioned_row_is_recomputed(self):
+        from services.version_diff.service import _cache_entry_is_usable
+
+        self.assertFalse(_cache_entry_is_usable(
+            self._cached(version=False, status="complete"),
+            semantic_requested=True,
+        ))
+
+    def test_degraded_row_is_never_served_to_an_embedding_caller(self):
+        from services.version_diff.service import _cache_entry_is_usable
+
+        self.assertFalse(_cache_entry_is_usable(
+            self._cached(version=True, status="unavailable"),
+            semantic_requested=True,
+        ))
+
+    def test_exact_only_result_is_complete_for_a_non_embedding_caller(self):
+        from services.version_diff.service import _cache_entry_is_usable
+
+        cached = self._cached(version=True, status="not_requested")
+        self.assertTrue(_cache_entry_is_usable(cached, semantic_requested=False))
+        self.assertFalse(_cache_entry_is_usable(cached, semantic_requested=True))
+
+
 if __name__ == "__main__":
     unittest.main()

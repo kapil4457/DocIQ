@@ -222,6 +222,92 @@ class TestScopeAndMoves(unittest.TestCase):
         self.assertTrue(any("Section B" in m["text_excerpt"] for m in diff.moved))
 
 
+class TestSemanticBatching(unittest.TestCase):
+    def test_round_trip_budget_is_at_most_two(self):
+        from services.version_diff.engine import estimate_embedding_round_trips
+
+        self.assertEqual(estimate_embedding_round_trips(0), 0)
+        self.assertEqual(estimate_embedding_round_trips(400), 1)
+        self.assertEqual(estimate_embedding_round_trips(800), 2)
+        self.assertEqual(estimate_embedding_round_trips(10_000), 2)
+
+    def test_semantic_pass_is_one_batched_call(self):
+        calls = []
+
+        def embed(texts):
+            calls.append(list(texts))
+            return [[1.0] * 4 for _ in texts]
+
+        old = _doc([_el(f"o{i}", "text", f"old clause {i}", i) for i in range(5)])
+        new = _doc([_el(f"n{i}", "text", f"new clause {i}", i) for i in range(5)])
+        diff = diff_canonical_documents(
+            old, new, from_version="v1", to_version="v2", embed_fn=embed,
+        )
+        # Old side + new side travel in ONE call (≤2 bounded round-trips).
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 10)
+        self.assertEqual(diff.semantic_status, "complete")
+
+    def test_embedding_failure_marks_the_diff_degraded(self):
+        def embed(texts):
+            raise RuntimeError("provider down")
+
+        old = _doc([_el("o0", "text", "old clause", 0)])
+        new = _doc([_el("n0", "text", "new clause", 0)])
+        diff = diff_canonical_documents(
+            old, new, from_version="v1", to_version="v2", embed_fn=embed,
+        )
+        self.assertEqual(diff.semantic_status, "unavailable")
+        # Exact-only matching still reports the structural difference.
+        self.assertEqual(diff.summary["added"], 1)
+        self.assertEqual(diff.summary["removed"], 1)
+
+    def test_malformed_batch_is_rejected_not_mispaired(self):
+        def embed(texts):
+            return [[1.0] * 4]  # wrong count: cannot be paired safely
+
+        old = _doc([_el("o0", "text", "old clause", 0)])
+        new = _doc([_el("n0", "text", "new clause", 0)])
+        diff = diff_canonical_documents(
+            old, new, from_version="v1", to_version="v2", embed_fn=embed,
+        )
+        self.assertEqual(diff.semantic_status, "unavailable")
+        self.assertEqual(diff.summary["modified"], 0)
+
+    def test_cancellation_is_not_swallowed_as_degradation(self):
+        from services.ai.gateways.base import GatewayCancelled
+
+        def embed(texts):
+            raise GatewayCancelled("client went away")
+
+        old = _doc([_el("o0", "text", "old clause", 0)])
+        new = _doc([_el("n0", "text", "new clause", 0)])
+        with self.assertRaises(GatewayCancelled):
+            diff_canonical_documents(
+                old, new, from_version="v1", to_version="v2", embed_fn=embed,
+            )
+
+    def test_identical_documents_with_embedder_are_complete_and_cacheable(self):
+        elements = [_el("a", "text", "Same text.", 0)]
+        diff = diff_canonical_documents(
+            _doc(elements), _doc(elements),
+            from_version="v1", to_version="v2",
+            embed_fn=lambda texts: [[1.0] * 4 for _ in texts],
+        )
+        # No semantic pass was needed, but the requested contract is complete
+        # (so the cache may serve it rather than recomputing forever).
+        self.assertEqual(diff.semantic_status, "complete")
+        self.assertEqual(diff.summary["modified"], 0)
+
+    def test_no_embed_fn_reports_not_requested(self):
+        old = _doc([_el("o0", "text", "old clause", 0)])
+        new = _doc([_el("n0", "text", "new clause", 0)])
+        diff = diff_canonical_documents(
+            old, new, from_version="v1", to_version="v2",
+        )
+        self.assertEqual(diff.semantic_status, "not_requested")
+
+
 class TestScopeFiltering(unittest.TestCase):
     """Cache semantics (review fix #2): the full diff is cached; scope filters
     the returned COPY — order of scoped/full queries can never matter."""

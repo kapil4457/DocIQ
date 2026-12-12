@@ -147,6 +147,33 @@ class TestPolicyTurnDeadline(unittest.TestCase):
             )
         self.assertEqual(result.text, "hi")
 
+    def test_turn_metadata_reconciles_every_provider_attempt(self):
+        from services.ai.config import AIConfig
+        from services.ai.rag.orchestrator import RagOrchestrator
+
+        ctx = ai_context.AiRequestContext(
+            organization_id=uuid.uuid4(), user_id=uuid.uuid4(),
+        )
+        ctx.usage.claim_attempt()
+        ctx.usage.record(
+            task="generation", prompt_tokens=10,
+            completion_tokens=5, failed=False,
+        )
+        ctx.usage.claim_attempt()
+        ctx.usage.record(
+            task="embedding", prompt_tokens=4,
+            completion_tokens=0, failed=True,
+        )
+        ai_context.set_ai_request_context(ctx)
+        self.addCleanup(ai_context.clear_ai_request_context)
+
+        metadata = RagOrchestrator(AIConfig(), None)._turn_usage_metadata()
+        usage = metadata["provider_usage"]
+        self.assertEqual(usage["attempts"], 2)
+        self.assertEqual(usage["failed_attempts"], 1)
+        self.assertEqual(usage["total_tokens"], 19)
+        self.assertEqual(usage["by_task"], {"generation": 1, "embedding": 1})
+
 
 # ---------------------------------------------------------------------------
 # MCP client: per-request clamping, SSE caps, cancellation

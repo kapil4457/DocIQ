@@ -56,29 +56,43 @@ class PolicyGateway(BaseGateway):
 
     # -- plumbing ---------------------------------------------------------------
 
-    def _gateway_for(self, candidate) -> BaseGateway:
+    def _gateway_for(self, candidate, cache: dict | None = None) -> BaseGateway:
         """Adapter for one chain candidate. Candidates are dicts
         {gateway, provider, model} (DB chain) or ModelChoice (global chain):
         - dict with gateway → generic OpenAI-compatible adapter built from the
           gateway registry row (base_url + decrypted key, cached per gateway)
         - dict/ModelChoice with only provider → built provider adapter
         - empty provider → the boot (inner) adapter
+
+        `cache` is a per-logical-call resolution map: resilience resolves the
+        adapter before an attempt and the attempt body needs it again — one
+        lookup per candidate per call, not two.
         """
         if isinstance(candidate, dict):
             gateway_name = candidate.get("gateway")
             provider = candidate.get("provider") or ""
-            if gateway_name:
-                is_default_gateway = _ensure_gateway_active(gateway_name)
-                if is_default_gateway:
-                    return self._inner
-                return _db_gateway_cached(gateway_name)
-            if not provider:
-                return self._inner
-            return self._build_for_provider(provider)
-        provider = getattr(candidate, "provider", "") or ""
-        if not provider:
-            return self._inner
-        return self._build_for_provider(provider)
+        else:
+            gateway_name = None
+            provider = getattr(candidate, "provider", "") or ""
+        cache_key = (
+            f"gateway:{gateway_name}" if gateway_name
+            else f"provider:{provider}" if provider
+            else "inner"
+        )
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
+        if isinstance(candidate, dict) and candidate.get("gateway"):
+            if _ensure_gateway_active(gateway_name):
+                gateway = self._inner
+            else:
+                gateway = _db_gateway_cached(gateway_name)
+        elif provider:
+            gateway = self._build_for_provider(provider)
+        else:
+            gateway = self._inner
+        if cache is not None:
+            cache[cache_key] = gateway
+        return gateway
 
     def _record_usage(self, *, task: str, provider: str, model: str,
                       prompt_tokens: int, completion_tokens: int,
@@ -88,6 +102,14 @@ class PolicyGateway(BaseGateway):
         ctx = ai_context.get_ai_request_context()
         if ctx is None:
             return False
+        # Reconciliation: every attempt's usage lands on the turn's cumulative
+        # metrics exactly once, independently of ledger write retries.
+        ctx.usage.record(
+            task=task,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            failed=failed,
+        )
         usage_id = usage_id or uuid.uuid4()
         for attempt in range(3):
             db = None
@@ -193,9 +215,23 @@ class PolicyGateway(BaseGateway):
 
         prompt_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(system or "")
         track_usage = ctx is not None and not is_mock
+        # One adapter resolution per candidate for this whole logical call:
+        # resilience resolves before an attempt and the attempt body reuses it.
+        resolution_cache: dict = {}
+
+        def _claim_turn_attempt() -> None:
+            if ctx is None:
+                return
+            limit = _turn_attempt_budget()
+            if ctx.usage.claim_attempt() > limit:
+                raise GatewayError(
+                    "Turn provider-attempt budget exhausted",
+                    retryable=False,
+                )
 
         def _call(candidate, chosen_model: str) -> GenerationResult:
-            gateway = self._gateway_for(candidate)
+            _claim_turn_attempt()
+            gateway = self._gateway_for(candidate, resolution_cache)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise GatewayError("Total gateway deadline exceeded")
@@ -204,9 +240,10 @@ class PolicyGateway(BaseGateway):
             accounting_failed = False
             if track_usage:
                 from services.ai.credits import pricing
-                reservation_id = self._reserve_budget(
-                    ctx, pricing.estimate_cost_micros(
-                        provider, chosen_model, prompt_chars, max_tokens))
+                estimate = pricing.estimate_cost_micros(
+                    provider, chosen_model, prompt_chars, max_tokens)
+                ctx.usage.record_estimate(estimate)
+                reservation_id = self._reserve_budget(ctx, estimate)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if reservation_id is not None:
@@ -282,7 +319,9 @@ class PolicyGateway(BaseGateway):
         # before fallback ever fired.
         retries_override = 0 if task == "light" else None
         return complete_with_resilience(
-            task=task, build_gateway=self._gateway_for, complete_call=_call,
+            task=task,
+            build_gateway=lambda candidate: self._gateway_for(candidate, resolution_cache),
+            complete_call=_call,
             chain=chain, retries_override=retries_override, deadline=deadline,
             on_fallback=lambda frm, to: logger.warning(
                 "Gateway fallback fired for task=%s: %s -> %s", task, frm, to))
@@ -324,6 +363,7 @@ class PolicyGateway(BaseGateway):
         last_error: GatewayError | None = None
 
         batch_supported = hasattr(gateway, "embed_batch")
+        attempt_budget = _turn_attempt_budget()
 
         for attempt in range(retries + 1):
             remaining = deadline - time.monotonic()
@@ -331,14 +371,20 @@ class PolicyGateway(BaseGateway):
                 if last_error is not None:
                     raise last_error
                 raise GatewayError("Total embedding deadline exceeded")
+            if ctx is not None and ctx.usage.claim_attempt() > attempt_budget:
+                raise GatewayError(
+                    "Turn provider-attempt budget exhausted",
+                    retryable=False,
+                )
 
             reservation_id = None
             accounting_failed = False
             if track_usage:
                 from services.ai.credits import pricing
-                reservation_id = self._reserve_budget(
-                    ctx, pricing.estimate_cost_micros(
-                        provider, selected_model, sum(len(t) for t in texts), 0))
+                estimate = pricing.estimate_cost_micros(
+                    provider, selected_model, sum(len(t) for t in texts), 0)
+                ctx.usage.record_estimate(estimate)
+                reservation_id = self._reserve_budget(ctx, estimate)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if reservation_id is not None:
@@ -392,6 +438,8 @@ class PolicyGateway(BaseGateway):
                         metadata_json={
                             "usage_available": exc.usage_available,
                             "error_type": type(exc).__name__,
+                            "status_code": exc.status_code,
+                            "retryable": exc.retryable,
                         },
                     ):
                         accounting_failed = True
@@ -399,12 +447,17 @@ class PolicyGateway(BaseGateway):
                             "Failed to persist usage for an unsuccessful embedding attempt"
                         ) from exc
                     reservation_id = None
-                if attempt == retries:
+                # Permanent failures (bad key, invalid schema, caller error)
+                # cannot be repaired by retrying the same candidate.
+                if not getattr(exc, "retryable", True) or attempt == retries:
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise
-                time.sleep(min(retry_base * (2 ** attempt), remaining))
+                delay = _embed_backoff(attempt, retry_base, exc.retry_after)
+                if delay <= 0:
+                    continue
+                time.sleep(min(delay, remaining))
             else:
                 if track_usage:
                     from services.ai.tokens import estimate_tokens
@@ -438,46 +491,96 @@ class PolicyGateway(BaseGateway):
             dimensions=dimensions, cancel_event=cancel_event)
 
 
+def _turn_attempt_budget() -> int:
+    """Maximum provider attempts (completions + embeddings) one turn may
+    spend. A single budget shared by every call keeps a retry storm from
+    multiplying across the agent loop's tool steps."""
+    try:
+        return max(1, int(os.getenv("RAG_GATEWAY_TURN_ATTEMPT_BUDGET", "32")))
+    except ValueError:
+        return 32
+
+
+def _embed_backoff(attempt: int, base: float, retry_after: float | None) -> float:
+    """Jittered exponential backoff for embedding attempts, honoring a
+    provider Retry-After hint."""
+    from services.ai.gateway.resilience import _backoff_seconds
+    return _backoff_seconds(attempt, base, retry_after)
+
+
 # --- DB-configured gateway adapters (cached per gateway name) -------------------
 
 from services.ai.gateways.base import GatewayError  # noqa: E402
 _db_gateway_cache: dict[str, BaseGateway] = {}
+# (loaded_at_monotonic, (active, is_default)) per gateway. Gateway state is
+# read on every attempt path; a short TTL collapses the repeated DB lookups
+# without delaying admin changes beyond a few seconds.
+_gateway_state_cache: dict[str, tuple[float, tuple[bool, bool]]] = {}
+_GATEWAY_STATE_TTL = 5.0
+
+
+def invalidate_gateway_resolution(gateway_name: str | None = None) -> None:
+    """Drop cached gateway state (and optionally the adapter). Called by
+    model-config writes; TTL expiry covers out-of-process changes."""
+    if gateway_name is None:
+        _gateway_state_cache.clear()
+    else:
+        _gateway_state_cache.pop(gateway_name, None)
+
+
+def _gateway_row_state(gateway_name: str) -> tuple[bool, bool]:
+    now = time.monotonic()
+    cached = _gateway_state_cache.get(gateway_name)
+    if cached is not None and now - cached[0] < _GATEWAY_STATE_TTL:
+        return cached[1]
+    from database.db_engine import SessionLocal
+    from database.models.ai_model_config import AiGatewayRegistry
+    from sqlalchemy import select
+
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            select(AiGatewayRegistry.active, AiGatewayRegistry.is_default)
+            .where(AiGatewayRegistry.name == gateway_name)
+        ).first()
+    finally:
+        db.close()
+    state = (bool(row[0]), bool(row[1])) if row is not None else (False, False)
+    _gateway_state_cache[gateway_name] = (now, state)
+    return state
 
 
 def _ensure_gateway_active(gateway_name: str) -> bool:
-    from database.db_engine import SessionLocal
-    from database.models.ai_model_config import AiGatewayRegistry
-
-    db = SessionLocal()
-    try:
-        row = db.execute(
-            __import__("sqlalchemy", fromlist=["select"]).select(AiGatewayRegistry)
-            .where(AiGatewayRegistry.name == gateway_name)
-        ).scalar_one_or_none()
-    finally:
-        db.close()
-    if row is None or not row.active:
+    active, is_default = _gateway_row_state(gateway_name)
+    if not active:
         raise GatewayError(f"Gateway {gateway_name!r} is missing or inactive")
-    return bool(row.is_default)
+    return is_default
 
 
 def _db_gateway_cached(gateway_name: str) -> BaseGateway:
+    active, _ = _gateway_row_state(gateway_name)
+    if not active:
+        _db_gateway_cache.pop(gateway_name, None)
+        raise GatewayError(f"Gateway {gateway_name!r} is missing or inactive")
+    gw = _db_gateway_cache.get(gateway_name)
+    if gw is not None:
+        return gw
     from database.db_engine import SessionLocal
     from database.models.ai_model_config import AiGatewayRegistry
+    from sqlalchemy import select
+
     db = SessionLocal()
     try:
         row = db.execute(
-            __import__("sqlalchemy", fromlist=["select"]).select(AiGatewayRegistry)
+            select(AiGatewayRegistry)
             .where(AiGatewayRegistry.name == gateway_name)
         ).scalar_one_or_none()
     finally:
         db.close()
     if row is None or not row.active:
         _db_gateway_cache.pop(gateway_name, None)
+        invalidate_gateway_resolution(gateway_name)
         raise GatewayError(f"Gateway {gateway_name!r} is missing or inactive")
-    gw = _db_gateway_cache.get(gateway_name)
-    if gw is not None:
-        return gw
     if not row.base_url or not row.api_key_encrypted:
         raise GatewayError(f"Gateway {gateway_name!r} has no base_url or api_key stored")
     from services.ai.gateways.openai_compat import OpenAICompatGateway

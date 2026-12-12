@@ -35,7 +35,19 @@ from database.models.mcp_tool_embedding import McpToolEmbedding
 
 logger = logging.getLogger("app.mcp.tool_embeddings")
 
-_SYNC_LOCK = threading.Lock()  # one sync at a time per process (they are rare)
+# One sync per USER at a time. Different users' catalogues are independent,
+# so a global lock needlessly serialized every save across the process.
+_SYNC_LOCKS: dict[uuid.UUID, threading.Lock] = {}
+_SYNC_LOCKS_GUARD = threading.Lock()
+
+
+def _sync_lock_for(user_id: uuid.UUID) -> threading.Lock:
+    with _SYNC_LOCKS_GUARD:
+        lock = _SYNC_LOCKS.get(user_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SYNC_LOCKS[user_id] = lock
+        return lock
 
 # A returned batch must carry exactly one vector per text, every vector
 # non-empty, finite and dimensionally consistent — anything else is a
@@ -129,7 +141,7 @@ def sync_tool_embeddings(
       destroy valid embeddings — while embedding deltas stays safe.
     Returns the real outcome: ok is True only when nothing failed.
     """
-    with _SYNC_LOCK:
+    with _sync_lock_for(user_id):
         stats = {"embedded": 0, "unchanged": 0, "pruned": 0}
         try:
             existing = db.execute(

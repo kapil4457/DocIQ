@@ -29,8 +29,9 @@ from services.ai.gateways.base import GatewayCancelled, GenerationResult
 from services.ai.rag.answer import (
     NOT_FOUND_ANSWER,
     AnswerService,
+    synthesize_answers,
 )
-from services.ai.rag.agent import AgenticRagService
+from services.ai.rag.agent import AgentSourcePool, AgenticRagService
 from services.ai.rag.retrieval import RetrievalResult, RetrievedChunk
 from services.ai.tokens import PromptBudget
 
@@ -1413,6 +1414,175 @@ class TestAgenticConversationalRouting(unittest.TestCase):
         first_user = gateway.complete_calls[0]["messages"][-1]["content"]
         self.assertIn("Which fiscal year?", first_user)
         self.assertIn("clarifying question", first_user)
+
+
+class CountingGateway(FakeGateway):
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.embed_calls: list[str] = []
+
+    def embed_query(self, text, model=None, timeout=None, dimensions=None):
+        self.embed_calls.append(text)
+        return super().embed_query(text, model, timeout, dimensions)
+
+
+class TestCompoundSynthesis(unittest.TestCase):
+    def test_not_found_part_is_kept_in_the_synthesis_prompt(self):
+        gateway = FakeGateway([_result(structured={
+            "status": "partial",
+            "blocks": [{
+                "markdown": "The notice period is 30 days.",
+                "document_chunk_ids": ["c1"],
+                "quotes": [],
+            }],
+        })])
+        synthesize_answers(
+            gateway, AIConfig(),
+            original_query="notice period and payment terms?",
+            sub_answers=[
+                {"sub_query": "notice period?", "answer": "", "chunks": [_chunk(1)]},
+                {"sub_query": "payment terms?", "answer": "", "chunks": []},
+            ],
+            timeout=1.0,
+        )
+        prompt = gateway.complete_calls[0]["messages"][0]["content"]
+        self.assertIn("Sub-question: notice period?", prompt)
+        self.assertIn("Sub-question: payment terms?", prompt)
+        self.assertIn("No source was retrieved for this part", prompt)
+        self.assertIn("Report this part as not found", prompt)
+
+
+class TestAgentCallEfficiency(unittest.TestCase):
+    def _conversation(self):
+        return SimpleNamespace(organization_id="org-1", workspace_id="ws-1")
+
+    def _run(self, agent, *, standalone, seed=None):
+        return agent.run_turn(
+            conversation=self._conversation(),
+            recent_turns=[],
+            older_summary="",
+            standalone=standalone,
+            budget=PromptBudget.resolve(AIConfig()),
+            document_ids=None,
+            query=standalone,
+            query_embedding_seed=seed,
+        )
+
+    def test_first_search_reuses_the_cache_probe_vector(self):
+        gateway = CountingGateway([
+            _result(tool_calls=[_tool_call(
+                "search_documents", {"query": "What is the notice period?"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is 30 days.", chunk_ids=["c1"]))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = self._run(
+            _agent(gateway, retrieval),
+            standalone="What is the notice period?",
+            seed=[0.9, 0.8, 0.7, 0.6],
+        )
+        self.assertIn("30 days", result.answer)
+        # The probe already embedded this exact text: no second round-trip.
+        self.assertEqual(gateway.embed_calls, [])
+        self.assertEqual(len(retrieval.calls), 1)
+
+    def test_identical_searches_in_one_batch_dispatch_once(self):
+        gateway = CountingGateway([
+            _result(tool_calls=[
+                _tool_call("search_documents", {"query": "notice period"},
+                           call_id="s1"),
+                _tool_call("search_documents", {"query": "notice period"},
+                           call_id="s2"),
+            ]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is 30 days.", chunk_ids=["c1"]))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = self._run(
+            _agent(gateway, retrieval), standalone="notice period",
+        )
+        self.assertIn("30 days", result.answer)
+        self.assertEqual(len(retrieval.calls), 1)
+        self.assertEqual(len(gateway.embed_calls), 1)
+
+    def test_normalized_repeat_search_across_iterations_replays(self):
+        gateway = CountingGateway([
+            _result(tool_calls=[_tool_call(
+                "search_documents", {"query": "Notice Period"}, call_id="s1")]),
+            _result(tool_calls=[_tool_call(
+                "search_documents", {"query": "  notice   period  "},
+                call_id="s2")]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is 30 days.", chunk_ids=["c1"]))]),
+        ])
+        retrieval = StubRetrieval(results=[[_chunk(1)]])
+        result = self._run(
+            _agent(gateway, retrieval), standalone="Notice Period",
+        )
+        self.assertIn("30 days", result.answer)
+        # Whitespace/case-normalized repeats never re-embed or re-query.
+        self.assertEqual(len(retrieval.calls), 1)
+        self.assertEqual(len(gateway.embed_calls), 1)
+
+    def test_turn_result_reconciles_all_provider_attempts(self):
+        import uuid
+        from services.ai.gateway import context as ai_context
+
+        ctx = ai_context.AiRequestContext(
+            organization_id=uuid.uuid4(), user_id=uuid.uuid4(),
+        )
+        ctx.usage.claim_attempt()
+        ctx.usage.record(
+            task="generation", prompt_tokens=10,
+            completion_tokens=5, failed=False,
+        )
+        ctx.usage.claim_attempt()
+        ctx.usage.record(
+            task="embedding", prompt_tokens=3,
+            completion_tokens=0, failed=True,
+        )
+        ai_context.set_ai_request_context(ctx)
+        self.addCleanup(ai_context.clear_ai_request_context)
+
+        gateway = CountingGateway([
+            _result(tool_calls=[_tool_call(
+                "search_documents", {"query": "notice period"})]),
+            _result(tool_calls=[_tool_call("submit_answer", _submit_args(
+                "The notice period is 30 days.", chunk_ids=["c1"]))]),
+        ])
+        result = self._run(
+            _agent(gateway, StubRetrieval(results=[[_chunk(1)]])),
+            standalone="notice period",
+        )
+        usage = result.provider_usage
+        self.assertEqual(usage["attempts"], 2)
+        self.assertEqual(usage["failed_attempts"], 1)
+        self.assertEqual(usage["prompt_tokens"], 13)
+        self.assertEqual(usage["completion_tokens"], 5)
+        self.assertEqual(usage["by_task"], {"generation": 1, "embedding": 1})
+
+    def test_source_blocks_admit_newest_evidence_within_token_budget(self):
+        import dataclasses
+
+        pool = AgentSourcePool()
+        old = dataclasses.replace(_chunk(1), content="o" * 2000)
+        new = dataclasses.replace(_chunk(2), content="n" * 2000)
+        pool.add([old, new])
+        rendered = pool.blocks(max_chars=100_000, max_tokens=600)
+        # Newest evidence is reserved first; the older source cannot fit.
+        self.assertIn("id: c2", rendered)
+        self.assertNotIn("id: c1", rendered)
+
+    def test_source_blocks_truncate_the_only_source_to_fit(self):
+        import dataclasses
+
+        pool = AgentSourcePool()
+        chunk = dataclasses.replace(_chunk(1), content="n" * 4000)
+        pool.add([chunk])
+        rendered = pool.blocks(max_chars=100_000, max_tokens=10)
+        self.assertIn("id: c1", rendered)
+        self.assertIn("truncated", rendered)
+        self.assertLess(len(rendered), 200)
 
 
 if __name__ == "__main__":

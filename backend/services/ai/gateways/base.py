@@ -38,22 +38,79 @@ class GenerationResult:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+# HTTP statuses that describe a caller/programming error: retrying the SAME
+# candidate cannot help. A different guardrail/model in the chain still may,
+# so resilience advances the chain without burning retries.
+PERMANENT_STATUS_CODES = frozenset({400, 401, 403, 404, 405, 406, 410, 413, 414, 415, 422})
+# 408/409/425/429 and the 5xx family are transient by definition.
+TRANSIENT_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
+
+
 class GatewayError(RuntimeError):
     """Raised when a gateway cannot complete a generation request.
 
     Providers sometimes return usage alongside an unsuccessful response. Keep
     those counts attached so the policy layer can ledger billable failures.
+
+    Typed failure metadata drives resilience: ``status_code`` (HTTP status
+    when transport-level), ``retry_after`` (seconds, parsed from the
+    provider's Retry-After header), and ``retryable`` (explicit transient /
+    permanent classification). Unknown provider errors stay retryable — the
+    historical safe default — while 400/401/403/timeout/schema failures are
+    classified here once so every caller agrees.
     """
 
     def __init__(self, message: str, *, prompt_tokens: int | None = None,
-                 completion_tokens: int | None = None) -> None:
+                 completion_tokens: int | None = None,
+                 status_code: int | None = None,
+                 retry_after: float | None = None,
+                 retryable: bool | None = None,
+                 error_kind: str | None = None) -> None:
         super().__init__(message)
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
+        self.status_code = status_code
+        self.retry_after = retry_after
+        if retryable is None:
+            retryable = _classify_retryable(message, status_code)
+        self.retryable = bool(retryable)
+        self.permanent = not self.retryable
+        self.error_kind = error_kind or ("transient" if self.retryable else "permanent")
 
     @property
     def usage_available(self) -> bool:
         return self.prompt_tokens is not None or self.completion_tokens is not None
+
+
+def _classify_retryable(message: str, status_code: int | None) -> bool:
+    """Conservative transient/permanent classification for one failure."""
+    if status_code is not None:
+        if status_code in PERMANENT_STATUS_CODES:
+            return False
+        if status_code in TRANSIENT_STATUS_CODES or status_code >= 500:
+            return True
+        if 400 <= status_code < 500:
+            # 4xx outside the explicit lists (e.g. provider-specific 4xx)
+            # is a caller problem unless it is a throttling/timeout code.
+            return False
+    lowered = (message or "").lower()
+    if any(marker in lowered for marker in (
+        "cancelled", "canceled", "deadline exceeded", "timed out", "timeout",
+        "temporarily", "rate limit", "too many requests", "overloaded",
+        "connection reset", "connection aborted", "request failed",
+    )):
+        return True
+    if any(marker in lowered for marker in (
+        "http 400", "http 401", "http 403", "http 404", "http 422",
+        "api key", "unauthorized", "forbidden", "invalid schema",
+        "schema rejected", "draft rejected", "structured", "no structured-output",
+        "unsupported parameter", "unknown field", "not supported",
+        "schema validation", "invalid request", "validation error",
+    )):
+        return False
+    # Unknown provider failures: retry (historical behavior, safest for
+    # transient transport hiccups that surface without a status).
+    return True
 
 
 class GatewayCancelled(GatewayError):

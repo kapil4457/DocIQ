@@ -73,11 +73,20 @@ class NotAnOrgMemberError(AppError):
 def used_micros(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
                 period: str | None = None) -> int:
     """Sum of cost_micros this user consumed in the period (default: current
-    month). Legacy rows (pre cost_micros) fall back to token-based pricing."""
+    month). Aggregated IN SQL; only legacy rows (pre cost_micros) are loaded
+    and repriced from their token counts — never all usage rows."""
     period = period or current_period()
-    rows = db.execute(
+    total = db.execute(
+        select(func.coalesce(func.sum(AiCreditUsage.cost_micros), 0)).where(
+            AiCreditUsage.organization_id == organization_id,
+            AiCreditUsage.user_id == user_id,
+            AiCreditUsage.period == period,
+            AiCreditUsage.cost_micros.is_not(None),
+        )
+    ).scalar_one()
+    result = int(total or 0)
+    legacy = db.execute(
         select(
-            AiCreditUsage.cost_micros,
             AiCreditUsage.prompt_tokens,
             AiCreditUsage.completion_tokens,
             AiCreditUsage.model,
@@ -86,13 +95,13 @@ def used_micros(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID,
             AiCreditUsage.organization_id == organization_id,
             AiCreditUsage.user_id == user_id,
             AiCreditUsage.period == period,
+            AiCreditUsage.cost_micros.is_(None),
         )
     ).all()
-    total = 0
-    for r in rows:
-        total += int(r[0] or 0) or cost_micros(
-            r[4], r[3], int(r[1] or 0), int(r[2] or 0))
-    return total
+    for row in legacy:
+        result += cost_micros(
+            row[3], row[2], int(row[0] or 0), int(row[1] or 0))
+    return result
 
 
 def get_allocation(db: Session, *, organization_id: uuid.UUID,

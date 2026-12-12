@@ -36,7 +36,10 @@ from services.ai.gateways.base import (
     GatewayError,
     GenerationResult,
 )
-from services.ai.gateway.resilience import complete_with_resilience
+from services.ai.gateway.resilience import (
+    complete_with_resilience,
+    reset_circuit_breakers,
+)
 
 from .telemetry import (
     EmbeddingRecorder,
@@ -114,29 +117,21 @@ def follow_up() -> TurnTrace:
 
 
 def compound() -> TurnTrace:
-    """Compound pipeline turn (recorded baseline): 1 router + 1 separate
-    subquery-extraction completion + N=3 sequential subquery (embed → draft)
-    pairs + 1 synthesis = N+3 = 6 logical completions and 4 embedding calls
-    (probe + one per subquery)."""
+    """Compound pipeline turn: one router completion (it also extracts the
+    subquestions) + ONE batched embedding for all subquestions + ONE
+    synthesis = 2 completions and 2 embedding calls (cache probe + batch).
+    There are no per-subquery drafts."""
     tel = TurnTelemetry("compound")
-    outcomes = [
+    gw = RecordingGateway(ScriptedGateway([
         _result("route: compound", prompt=340, completion=60),
-        _result('["sub1?", "sub2?", "sub3?"]', prompt=300, completion=80),
-    ]
-    outcomes += [_result(f"draft {i}", prompt=1100, completion=240) for i in (1, 2, 3)]
-    outcomes += [_result("merged answer", prompt=2400, completion=380)]
-    gw = RecordingGateway(ScriptedGateway(outcomes), tel)
+        _result("merged answer", prompt=2400, completion=380),
+    ]), tel)
     with tel.stage("router"):
         gw.complete(**_base_kwargs("routing"))
     with tel.stage("embed.cache_probe"):
         EmbeddingRecorder(_embed_fn, tel)("original compound question")
-    with tel.stage("subqueries.extract"):
-        gw.complete(**_base_kwargs("routing"))
-    for i in (1, 2, 3):
-        with tel.stage(f"subquery.{i}.embed"):
-            EmbeddingRecorder(_embed_fn, tel)(f"sub{i}?")
-        with tel.stage(f"subquery.{i}.draft"):
-            gw.complete(**_base_kwargs("generation"))
+    with tel.stage("subqueries.embed_batch"):
+        EmbeddingRecorder(_embed_fn, tel)(["sub1?", "sub2?", "sub3?"])
     with tel.stage("answer.synthesis"):
         gw.complete(**_base_kwargs("generation"))
     return tel.snapshot()
@@ -202,33 +197,40 @@ def hybrid() -> TurnTrace:
 
 
 def version_diff() -> TurnTrace:
-    """Version comparison turn: the agent passes a LIST to the
-    embedding path but each item is embedded by its own provider call (up to
-    800 sequential calls at the engine's 400+400 cap). Scripted with 8 unique
-    texts to keep the baseline cheap: 8 embedding calls, 1 completion."""
+    """Version comparison turn: the diff engine hands its WHOLE semantic
+    pass to one batched embed function (old side + new side, capped at
+    400+400). Eight unique texts therefore cost ONE provider call, never one
+    call per element."""
+    from services.version_diff.engine import diff_canonical_documents
+
     tel = TurnTelemetry("version_diff")
     gw = RecordingGateway(ScriptedGateway([_result("diff summary")]), tel)
     old_texts = [f"old clause {i}" for i in range(4)]
     new_texts = [f"new clause {i}" for i in range(4)]
-    with tel.stage("diff.embed.old"):
-        for text in old_texts:
-            EmbeddingRecorder(_embed_fn, tel)(text)
-    with tel.stage("diff.embed.new"):
-        for text in new_texts:
-            EmbeddingRecorder(_embed_fn, tel)(text)
+    old = {"elements": [
+        {"element_type": "paragraph", "text": text} for text in old_texts
+    ]}
+    new = {"elements": [
+        {"element_type": "paragraph", "text": text} for text in new_texts
+    ]}
+
+    def _embed_pass(texts):
+        return EmbeddingRecorder(_embed_fn, tel)(texts)
+
+    with tel.stage("diff.embed.batch"):
+        diff_canonical_documents(
+            old, new, from_version="v1", to_version="v2", embed_fn=_embed_pass,
+        )
     with tel.stage("agent.final"):
         gw.complete(**_base_kwargs("generation"))
     return tel.snapshot()
 
 
 def cache_hit() -> TurnTrace:
-    """Exact semantic-cache hit: zero completions, but the probe embedding is
-    still paid BEFORE the exact lookup ('exact cache match still pays
-    embedding first', orchestrator.py:1051-1068)."""
+    """Exact semantic-cache hit: zero completions and ZERO embedding calls —
+    the exact-context lookup runs before any embedding and replays directly."""
     tel = TurnTelemetry("cache_hit")
-    with tel.stage("embed.cache_probe"):
-        EmbeddingRecorder(_embed_fn, tel)("what is the notice period")
-    with tel.stage("cache.lookup"):
+    with tel.stage("cache.exact_lookup"):
         tel.record_db_session_opened()
     return tel.snapshot()
 
@@ -263,6 +265,9 @@ def provider_failure(task: str = "generation") -> TurnTrace:
     Set ``RAG_GATEWAY_RETRY_BASE_S=0`` before calling to keep the scripted
     backoff sleeps at zero.
     """
+    # The breaker registry is process-wide; a scenario must start from a
+    # clean slate so repeated replays produce the same trace.
+    reset_circuit_breakers()
     tel = TurnTelemetry(f"provider_failure.{task}")
     chain = [{"model": f"model-{i}", "provider": f"provider-{i}"} for i in range(3)]
     retries_override = 0 if task == "light" else None

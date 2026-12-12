@@ -162,7 +162,9 @@ class RagOrchestrator:
     def __init__(self, config: AIConfig, db_session_factory) -> None:
         self.config = config
         self.retrieval = RetrievalService(db_session_factory)
-        self.history = HistoryService(gateway=None, config=config)
+        self.history = HistoryService(
+            gateway=None, config=config, session_factory=db_session_factory,
+        )
         self.answer = AnswerService(gateway=None, config=config)
         self._gateway = None
         self._router = None
@@ -175,6 +177,17 @@ class RagOrchestrator:
             self.history.gateway = self._gateway
             self.answer.gateway = self._gateway
         return self._gateway
+
+    def _turn_usage_metadata(self) -> dict:
+        """Per-turn provider-attempt reconciliation (all completions AND
+        embeddings, successful or failed) for the persisted answer row."""
+        from services.ai.gateway import context as ai_context
+
+        ctx = ai_context.get_ai_request_context()
+        if ctx is None:
+            return {}
+        usage = ctx.usage.snapshot()
+        return {"provider_usage": usage} if usage.get("attempts") else {}
 
     def _safe_rollback(self, db: Session, stage: str) -> None:
         """Roll a possibly-poisoned session back to a clean state. Best-effort
@@ -986,6 +999,7 @@ class RagOrchestrator:
                 # and validated blocks travel with the answer so citation
                 # quality is observable.
                 metadata_json={
+                    **self._turn_usage_metadata(),
                     **({"needs_info": answer_result.needs_info}
                        if answer_result.needs_info else {}),
                     **({"grounding": answer_result.grounding}
@@ -1379,6 +1393,7 @@ class RagOrchestrator:
             metadata_json={
                 "cache_hit": True,
                 "cache_similarity": round(similarity, 6) if similarity is not None else None,
+                **self._turn_usage_metadata(),
                 **({"grounding": payload["grounding"]} if payload.get("grounding") else {}),
                 **({"blocks": blocks} if blocks else {}),
             },
@@ -1707,6 +1722,8 @@ class RagOrchestrator:
             provider=result.provider,
             status=result.status,
             metadata_json={
+                **({"provider_usage": result.provider_usage}
+                   if getattr(result, "provider_usage", None) else {}),
                 **({"needs_info": result.needs_info} if result.needs_info else {}),
                 **({"small_talk": True} if result.intent == INTENT_CHIT_CHAT else {}),
                 # Realtime progress trail — the UI re-shows the thinking
@@ -1911,48 +1928,107 @@ class RagOrchestrator:
         config = self.config
         gateway = self._gateway_lazy()
 
-        # Budget split: each sub-flow gets an equal share of the SOURCES
-        # budget; history was prepared once and is reused verbatim per draft.
-        n = max(1, len(subqueries))
-        per_sub_sources = max(budget.sources_budget // n, 500)
+        # ONE embedding batch for every subquestion (exact repeats deduped):
+        # a compound turn must never pay one provider round-trip per part.
+        questions = [str(sub.question).strip() for sub in subqueries]
+        unique_questions = list(dict.fromkeys(questions))
+        vectors: dict[str, list[float]] = {}
+        if unique_questions:
+            try:
+                batch_embed = getattr(gateway, "embed_batch", None)
+                if callable(batch_embed):
+                    embedded = batch_embed(
+                        unique_questions,
+                        model=None,
+                        timeout=config.embedding_timeout,
+                        dimensions=config.embedding_dimensions,
+                    )
+                else:
+                    embedded = [
+                        gateway.embed_query(
+                            question,
+                            model=None,
+                            timeout=config.embedding_timeout,
+                            dimensions=config.embedding_dimensions,
+                        )
+                        for question in unique_questions
+                    ]
+                if len(embedded) != len(unique_questions):
+                    raise GatewayError(
+                        "Compound embedding batch returned "
+                        f"{len(embedded)} vectors for {len(unique_questions)} inputs"
+                    )
+                vectors = dict(zip(unique_questions, embedded))
+            except GatewayCancelled:
+                raise
+            except GatewayError as exc:
+                logger.warning(
+                    "Compound embedding batch failed (%s); every subquestion "
+                    "degrades to not-found", exc,
+                )
+
+        def _retrieve(sub: SubQueryPlan):
+            question = str(sub.question).strip()
+            embedding = vectors.get(question)
+            if embedding is None:
+                return None
+            return self.retrieval.search(
+                query_embedding=embedding,
+                organization_id=conversation.organization_id,
+                workspace_id=conversation.workspace_id,
+                top_k=config.top_k,
+                max_per_doc=config.max_per_doc,
+                max_distance=config.max_distance,
+                document_ids=document_ids,
+                min_chunk_chars=config.min_chunk_chars,
+                keyword_query=question,
+                score_policy=ScorePolicy(
+                    rerank=bool(getattr(config, "retrieval_rerank_enabled", False)),
+                    rerank_top_n=int(getattr(config, "retrieval_rerank_top_n", 20)),
+                    rerank_weight=float(getattr(config, "retrieval_rerank_weight", 0.25)),
+                ),
+            )
+
+        # Retrieval is independent per subquestion: run it with bounded
+        # concurrency (each search opens its OWN session), then consume in
+        # provider order so audit rows and sources stay deterministic.
+        retrieved: list = []
+        if len(subqueries) > 1 and len(vectors) == len(unique_questions):
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(
+                max_workers=min(4, len(subqueries))
+            ) as runner:
+                futures = [runner.submit(_retrieve, sub) for sub in subqueries]
+                for future in futures:
+                    try:
+                        retrieved.append(future.result())
+                    except GatewayCancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — one part degrades
+                        logger.warning("Sub-retrieval failed (%s)", exc)
+                        retrieved.append(None)
+        else:
+            for sub in subqueries:
+                try:
+                    retrieved.append(_retrieve(sub))
+                except GatewayCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — one part degrades
+                    logger.warning(
+                        "Sub-retrieval failed for %r (%s)", sub.question, exc
+                    )
+                    retrieved.append(None)
 
         drafts: list[dict] = []
-        for index, sub in enumerate(subqueries):
+        for sub, retrieval in zip(subqueries, retrieved):
             # version_comparison subquestions fall through to document_qa
             # handling (latest versions) until the comparison flow lands.
             effective_intent = (
                 sub.intent if sub.intent != INTENT_CHIT_CHAT else INTENT_DOCUMENT_QA
             )
-            try:
-                embedding = gateway.embed_query(
-                    sub.question,
-                    model=None,
-                    timeout=config.embedding_timeout,
-                    dimensions=config.embedding_dimensions,
-                )
-                retrieval = self.retrieval.search(
-                    query_embedding=embedding,
-                    organization_id=conversation.organization_id,
-                    workspace_id=conversation.workspace_id,
-                    top_k=config.top_k,
-                    max_per_doc=config.max_per_doc,
-                    max_distance=config.max_distance,
-                    document_ids=document_ids,
-                    min_chunk_chars=config.min_chunk_chars,
-                    keyword_query=sub.question,
-                    score_policy=ScorePolicy(
-                        rerank=bool(getattr(config, "retrieval_rerank_enabled", False)),
-                        rerank_top_n=int(getattr(config, "retrieval_rerank_top_n", 20)),
-                        rerank_weight=float(getattr(config, "retrieval_rerank_weight", 0.25)),
-                    ),
-                )
-            except GatewayError as exc:
-                if isinstance(exc, GatewayCancelled):
-                    raise
-                logger.warning("Sub-retrieval failed for %r (%s)", sub.question, exc)
-                retrieval = None
-
-            # Persist one retrieval audit row per subquestion, win or lose.
+            # Persist one retrieval audit row per subquestion, win or lose —
+            # a not-found part remains visible in the turn's audit trail.
             db.add(ChatMessage(
                 conversation_id=conversation.id,
                 turn_id=turn_id,
@@ -1983,92 +2059,54 @@ class RagOrchestrator:
                 provider=gateway.provider_name,
                 status="complete",
             ))
-
-            if retrieval is not None and not retrieval.empty:
-                sub_budget = PromptBudget(
-                    total=budget.total,
-                    overhead=budget.overhead,
-                    output_reserve=budget.output_reserve,
-                    history_budget=budget.history_budget,
-                    sources_budget=per_sub_sources,
-                )
-                answer_result = self.answer.generate(
-                    query=sub.question,
-                    history=history_context.recent_turns,
-                    older_summary=history_context.older_summary,
-                    retrieval=retrieval,
-                    budget=sub_budget,
-                    timeout=config.generation_timeout,
-                    on_token=on_token,
-                )
-                output_screen = guardrails.screen_output(answer_result.answer)
-                if output_screen.text is not None:
-                    answer_result.answer = output_screen.text
-                if output_screen.violations:
-                    retrieval_metadata["guardrails"] = {
-                        "input": "clean",
-                        "output": {"violations": output_screen.violations},
-                    }
-                drafts.append({
-                    "sub_query": sub.question,
-                    "intent": effective_intent,
-                    "answer": answer_result.answer,
-                    "answer_result": answer_result,
-                    "chunks": retrieval.chunks,
-                })
-            else:
-                drafts.append({
-                    "sub_query": sub.question,
-                    "intent": effective_intent,
-                    "answer": NO_CONTEXT_ANSWER,
-                    "chunks": [],
-                })
+            drafts.append({
+                "sub_query": sub.question,
+                "intent": effective_intent,
+                # No per-subquery answer generation: the single synthesis
+                # call reasons over the combined sources directly.
+                "answer": "",
+                "chunks": retrieval.chunks if retrieval is not None else [],
+            })
         db.commit()
 
         non_empty = [d for d in drafts if d["chunks"]]
         latency_ms = int((time.perf_counter() - started) * 1000)
 
-        # Exactly one non-empty draft → return it directly, no synthesis call.
-        if len(non_empty) == 1:
-            draft = non_empty[0]
-            answer_result = draft["answer_result"]
+        # No part produced evidence: answer deterministically. There is
+        # nothing to synthesize, so no provider call is spent.
+        if not non_empty:
             assistant = ChatMessage(
                 conversation_id=conversation.id,
                 turn_id=turn_id,
                 role=MessageRole.ASSISTANT,
                 category=MessageCategory.ANSWER,
-                content=answer_result.answer,
-                citations={"sources": answer_result.citations},
-                intent=draft["intent"],
-                prompt_tokens=answer_result.prompt_tokens,
-                completion_tokens=answer_result.completion_tokens,
+                content=NO_CONTEXT_ANSWER,
+                citations={"sources": []},
+                intent="compound",
                 latency_ms=latency_ms,
-                model=answer_result.model,
-                provider=answer_result.provider,
-                status="complete" if answer_result.citations_complete else "degraded",
+                model=None,
+                provider=gateway.provider_name,
+                status="complete",
                 metadata_json={
                     "subqueries": {
                         "original_query": original_query,
                         "sub_queries": [
                             {"sub_query": d["sub_query"], "intent": d["intent"],
-                             "answered_from_documents": bool(d["chunks"])}
+                             "answered_from_documents": False}
                             for d in drafts
                         ],
                         **retrieval_metadata,
                     },
-                    **({"needs_info": answer_result.needs_info}
-                       if answer_result.needs_info else {}),
-                    **({"grounding": answer_result.grounding}
-                       if answer_result.grounding else {}),
-                    **({"blocks": answer_result.blocks}
-                       if answer_result.blocks else {}),
+                    **self._turn_usage_metadata(),
                 },
             )
             db.add(assistant)
             db.commit()
             return assistant
 
-        # Synthesis: renumber combined sources, one merge call.
+        # ONE synthesis for the whole compound turn: every subquestion —
+        # including the not-found ones — travels in the same prompt so no
+        # part silently disappears from the final answer.
         synthesis = synthesize_answers(
             gateway,
             config,
@@ -2085,12 +2123,7 @@ class RagOrchestrator:
                 "input": "clean",
                 "output": {"violations": output_screen.violations},
             }
-        needs_info = next(
-            (draft["answer_result"].needs_info for draft in drafts
-             if draft.get("answer_result") is not None
-             and draft["answer_result"].needs_info),
-            None,
-        )
+        needs_info = None
         assistant = ChatMessage(
             conversation_id=conversation.id,
             turn_id=turn_id,
@@ -2115,6 +2148,7 @@ class RagOrchestrator:
                     ],
                     **retrieval_metadata,
                 },
+                **self._turn_usage_metadata(),
                 **({"needs_info": needs_info} if needs_info else {}),
                 **({"grounding": synthesis.grounding}
                    if synthesis.grounding else {}),

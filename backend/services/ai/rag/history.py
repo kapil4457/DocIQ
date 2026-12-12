@@ -12,16 +12,39 @@ Two distinct history operations (deliberately separated):
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from database.models.chat import ChatMessage, MessageRole, MessageCategory
+from database.models.chat import (
+    ChatConversation,
+    ChatMessage,
+    MessageRole,
+    MessageCategory,
+)
 from services.ai.gateways.base import GatewayCancelled
 from services.ai.tokens import estimate_tokens, PromptBudget
 
 logger = logging.getLogger("app.ai.rag.history")
+
+# One background condensing job per conversation, process-wide. A second
+# request that needs the same summary coalesces onto the in-flight job
+# instead of starting a duplicate provider call.
+_SUMMARY_INFLIGHT: set[uuid.UUID] = set()
+_SUMMARY_INFLIGHT_LOCK = threading.Lock()
+
+
+def summary_jobs_in_flight() -> int:
+    with _SUMMARY_INFLIGHT_LOCK:
+        return len(_SUMMARY_INFLIGHT)
+
+
+def reset_summary_jobs() -> None:
+    """Test/ops hook: forget in-flight markers (workers still finish)."""
+    with _SUMMARY_INFLIGHT_LOCK:
+        _SUMMARY_INFLIGHT.clear()
 
 _REWRITE_SYSTEM = (
     "Rewrite the user's latest message as ONE standalone question that can be "
@@ -71,9 +94,13 @@ class HistoryContext:
 
 
 class HistoryService:
-    def __init__(self, gateway, config) -> None:
+    def __init__(self, gateway, config, session_factory=None) -> None:
         self.gateway = gateway
         self.config = config
+        # When a session factory is available, older-history condensation
+        # runs off the request path (background thread + its own session).
+        # Harnesses without one keep the synchronous behavior.
+        self.session_factory = session_factory
 
     def fetch_turns(
         self,
@@ -186,7 +213,7 @@ class HistoryService:
         older_turns = [t for t in recent_turns if id(t) not in verbatim_ids]
         older_summary = ""
         if older_turns:
-            older_summary = self._get_or_build_summary(
+            older_summary = self._summary_or_schedule(
                 db, conversation, older_turns, gateway_timeout
             )
         return HistoryContext(
@@ -195,6 +222,111 @@ class HistoryService:
             turns_used=len(verbatim) + len(older_turns),
             used_cache=False,
         )
+
+    def _summary_or_schedule(
+        self, db: Session, conversation, older_turns: list[dict], timeout: float
+    ) -> str:
+        """Serve the cached summary, or schedule a background rebuild.
+
+        Condensation is off the request path: when a session factory is
+        available, an invalid/missing summary starts one keyed background
+        job and this turn proceeds with the cached text (possibly empty).
+        The next turn picks up the rebuilt summary. Harnesses / unsaved
+        conversations fall back to the synchronous builder.
+        """
+        cached = conversation.history_summary or ""
+        boundary = max((t["created_at"] for t in older_turns), default=None)
+        if (
+            cached
+            and conversation.history_summarized_until is not None
+            and boundary is not None
+            and conversation.history_summarized_until >= boundary
+        ):
+            return cached
+        conversation_id = getattr(conversation, "id", None)
+        if self.session_factory is None or conversation_id is None:
+            return self._get_or_build_summary(db, conversation, older_turns, timeout)
+        self._schedule_summary(conversation_id, older_turns, timeout)
+        return cached
+
+    def _schedule_summary(
+        self, conversation_id: uuid.UUID, older_turns: list[dict], timeout: float
+    ) -> bool:
+        """Start (or coalesce onto) the background condensing job."""
+        payload = [
+            {
+                "role": turn.get("role"),
+                "content": turn.get("content"),
+                "created_at": turn.get("created_at"),
+            }
+            for turn in older_turns
+        ]
+        with _SUMMARY_INFLIGHT_LOCK:
+            if conversation_id in _SUMMARY_INFLIGHT:
+                return False
+            _SUMMARY_INFLIGHT.add(conversation_id)
+
+        # Attribution context for the background provider call: same tenant,
+        # but NO turn deadline/cancellation (the request is already gone).
+        from services.ai.gateway import context as ai_context
+
+        parent = ai_context.get_ai_request_context()
+        background_ctx = (
+            ai_context.AiRequestContext(
+                organization_id=parent.organization_id,
+                user_id=parent.user_id,
+                conversation_id=parent.conversation_id or conversation_id,
+                turn_id=parent.turn_id,
+            )
+            if parent is not None
+            else None
+        )
+
+        def _run() -> None:
+            try:
+                if background_ctx is not None:
+                    ai_context.set_ai_request_context(background_ctx)
+                self._run_summary_job(conversation_id, payload, timeout)
+            except Exception:  # noqa: BLE001 — background work is best-effort
+                logger.warning(
+                    "Background history condensation failed for conversation %s",
+                    conversation_id, exc_info=True,
+                )
+            finally:
+                ai_context.clear_ai_request_context()
+                with _SUMMARY_INFLIGHT_LOCK:
+                    _SUMMARY_INFLIGHT.discard(conversation_id)
+
+        threading.Thread(
+            target=_run, name=f"history-summary-{conversation_id}", daemon=True,
+        ).start()
+        return True
+
+    def _run_summary_job(
+        self, conversation_id: uuid.UUID, older_turns: list[dict], timeout: float
+    ) -> None:
+        """Background body: fresh session, optimistic boundary re-check."""
+        if self.session_factory is None:
+            return
+        db = self.session_factory()
+        try:
+            conversation = None
+            if hasattr(db, "get"):
+                conversation = db.get(ChatConversation, conversation_id)
+            if conversation is None:
+                conversation = (
+                    db.query(ChatConversation)
+                    .filter(ChatConversation.id == conversation_id)
+                    .first()
+                )
+            if conversation is None:
+                return
+            self._get_or_build_summary(db, conversation, older_turns, timeout)
+        finally:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001 — close must never raise out
+                logger.warning("History summary session close failed", exc_info=True)
 
     def _get_or_build_summary(
         self, db: Session, conversation, older_turns: list[dict], timeout: float

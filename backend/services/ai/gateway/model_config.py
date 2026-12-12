@@ -126,8 +126,9 @@ def upsert_gateway(db: Session, *, actor_id: uuid.UUID, name: str, display_name:
         row.modifiedBy = actor_id
     # Invalidate the gateway adapter cache in policy.py so the next call
     # rebuilds the adapter with the updated key/URL.
-    from services.ai.gateway.policy import _db_gateway_cache
+    from services.ai.gateway.policy import _db_gateway_cache, invalidate_gateway_resolution
     _db_gateway_cache.pop(name, None)
+    invalidate_gateway_resolution(name)
     _cache.clear()
     if api_key_plain:
         row.api_key_encrypted = _ENC_PREFIX + _fernet().encrypt(api_key_plain.encode()).decode()
@@ -317,6 +318,10 @@ def delete_gateway(db: Session, *, gateway_id: uuid.UUID) -> bool:
         db.rollback()
         raise BadRequestError(
             "Gateway is referenced by organization model configs — remove those overrides first")
+    from services.ai.gateway.policy import _db_gateway_cache, invalidate_gateway_resolution
+    _db_gateway_cache.pop(row.name, None)
+    invalidate_gateway_resolution(row.name)
+    _cache.clear()
     return True
 
 

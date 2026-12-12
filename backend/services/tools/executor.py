@@ -291,6 +291,10 @@ class ToolExecutor:
         unique across batches when the provider omitted its own ids."""
         self.quota.begin_response()
         planned: list[PlannedCall] = []
+        # Identical reads repeated in ONE model response collapse to one
+        # dispatch: later copies replay the first call's output and never
+        # consume quota. Keyed by (tool, arguments fingerprint).
+        batch_reads: dict[tuple[str, str], PlannedCall] = {}
         for index, tc in enumerate(tool_calls if tool_calls else []):
             if not isinstance(tc, dict):
                 tc = {}
@@ -400,6 +404,19 @@ class ToolExecutor:
                     planned.append(call)
                     continue
 
+                # Same-batch duplicate: the first identical read runs and the
+                # later copies replay its output in provider order (which is
+                # why the original is guaranteed to have executed first).
+                original = batch_reads.get((fn, call.fingerprint))
+                if original is not None:
+                    call.disposition = DUPLICATE
+                    call.replay = {
+                        "kind": "batch",
+                        "tool_call_id": original.tool_call_id,
+                    }
+                    planned.append(call)
+                    continue
+
             # 7. Execution quotas (per-response, per-turn, per-server).
             try:
                 self.quota.try_consume(spec)
@@ -415,6 +432,10 @@ class ToolExecutor:
                 planned.append(call)
                 continue
 
+            # Only a call that actually passed the quota becomes the batch
+            # replay source for later identical reads.
+            if spec.idempotency_policy == "idempotent":
+                batch_reads[(fn, call.fingerprint)] = call
             planned.append(call)
         return planned
 

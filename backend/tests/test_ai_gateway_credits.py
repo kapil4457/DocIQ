@@ -200,6 +200,73 @@ class TestResilience(unittest.TestCase):
             )
         self.assertEqual(calls, [])
 
+    def test_permanent_failure_advances_the_chain_without_retrying(self):
+        class _Permanent(_FakeGateway):
+            def complete(self, **kwargs):
+                self.calls += 1
+                raise GatewayError("invalid request", status_code=400)
+
+        primary = _Permanent()
+        backup = _FakeGateway(text="from-backup")
+        build, call = self._runner({"primary": primary, "backup": backup})
+        chain = [
+            ModelChoice(provider="primary", model="primary/model", task="generation"),
+            ModelChoice(provider="backup", model="backup/model", task="generation"),
+        ]
+        result = resilience.complete_with_resilience(
+            task="generation", build_gateway=build, complete_call=call,
+            chain=chain, retries_override=2,
+        )
+        self.assertEqual(result.text, "from-backup")
+        # A 400 is a caller error: retrying the same candidate cannot help.
+        self.assertEqual(primary.calls, 1)
+
+    def test_retry_after_is_honored_as_a_backoff_floor(self):
+        class _Throttled(_FakeGateway):
+            def complete(self, **kwargs):
+                self.calls += 1
+                raise GatewayError(
+                    "rate limited this request", status_code=429, retry_after=2.0,
+                )
+
+        gateway = _Throttled()
+        build, call = self._runner({"primary": gateway})
+        with patch.object(resilience.time, "sleep") as sleep:
+            with self.assertRaises(GatewayError):
+                resilience.complete_with_resilience(
+                    task="light", build_gateway=build, complete_call=call,
+                    chain=[ModelChoice(
+                        provider="primary", model="primary/model", task="light")],
+                    retries_override=1,
+                )
+        sleep.assert_called_once()
+        self.assertGreaterEqual(sleep.call_args.args[0], 1.0)
+
+    def test_repeated_transient_failures_open_the_provider_circuit(self):
+        gateway = _FakeGateway(fail_times=99)
+        build, call = self._runner({"circuit-provider": gateway})
+        chain = [ModelChoice(
+            provider="circuit-provider", model="m", task="light")]
+        with patch.dict(os.environ, {
+            "RAG_GATEWAY_CIRCUIT_THRESHOLD": "2",
+            "RAG_GATEWAY_CIRCUIT_COOLDOWN_S": "60",
+        }):
+            with self.assertRaises(GatewayError):
+                resilience.complete_with_resilience(
+                    task="light", build_gateway=build, complete_call=call,
+                    chain=chain, retries_override=1,
+                )
+            self.assertEqual(
+                resilience.circuit_state("circuit-provider"), "open"
+            )
+            calls_before = gateway.calls
+            with self.assertRaisesRegex(GatewayError, "circuit open"):
+                resilience.complete_with_resilience(
+                    task="light", build_gateway=build, complete_call=call,
+                    chain=chain, retries_override=1,
+                )
+            self.assertEqual(gateway.calls, calls_before)
+
     def test_deadline_covers_retry_backoff_and_fallbacks(self):
         primary = _FakeGateway(fail_times=10)
         backup = _FakeGateway(text="backup")
@@ -216,6 +283,71 @@ class TestResilience(unittest.TestCase):
                 )
         self.assertEqual(primary.calls, 1)
         self.assertEqual(backup.calls, 0)
+
+
+class TestProviderErrorMetadata(unittest.TestCase):
+    def test_retry_after_header_is_parsed(self):
+        from services.ai.gateways.openai_compat import _parse_retry_after
+
+        self.assertEqual(_parse_retry_after({"Retry-After": "3"}), 3.0)
+        self.assertEqual(_parse_retry_after({"Retry-After": "0"}), 0.0)
+        self.assertIsNone(_parse_retry_after({"Retry-After": "soon"}))
+        self.assertIsNone(_parse_retry_after({}))
+
+    def test_provider_http_error_carries_status_and_retry_hint(self):
+        from services.ai.gateways.openai_compat import _response_error
+
+        class _Response:
+            status_code = 429
+            headers = {"Retry-After": "2"}
+            text = "rate limited"
+
+            def json(self):
+                return {"usage": {"prompt_tokens": 7, "completion_tokens": 0}}
+
+        error = _response_error(_Response(), "provider")
+        self.assertEqual(error.status_code, 429)
+        self.assertEqual(error.retry_after, 2.0)
+        self.assertTrue(error.retryable)
+        self.assertFalse(error.permanent)
+
+    def test_caller_error_is_classified_permanent(self):
+        error = GatewayError("bad arguments", status_code=400)
+        self.assertFalse(error.retryable)
+        self.assertTrue(error.permanent)
+
+
+class TestGatewayResolutionCache(unittest.TestCase):
+    def test_gateway_state_is_cached_and_invalidated(self):
+        from services.ai.gateway import policy
+
+        calls = {"n": 0}
+
+        class _Rows:
+            def first(self):
+                return (True, True)
+
+        class _Session:
+            def execute(self, stmt):
+                calls["n"] += 1
+                return _Rows()
+
+            def close(self):
+                pass
+
+        policy._gateway_state_cache.clear()
+        with patch("database.db_engine.SessionLocal", lambda: _Session()):
+            self.assertEqual(
+                policy._gateway_row_state("cached-gw"), (True, True))
+            self.assertEqual(
+                policy._gateway_row_state("cached-gw"), (True, True))
+            # One DB read for repeated resolution inside the TTL.
+            self.assertEqual(calls["n"], 1)
+
+            policy.invalidate_gateway_resolution("cached-gw")
+            self.assertEqual(
+                policy._gateway_row_state("cached-gw"), (True, True))
+            self.assertEqual(calls["n"], 2)
 
 
 class TestPolicyGatewayUsage(unittest.TestCase):

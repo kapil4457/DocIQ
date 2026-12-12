@@ -178,12 +178,18 @@ def _cached_diff(db: Session, organization_id, document_id, from_version, to_ver
 
 
 def _store_diff(db: Session, organization_id, document_id, from_version, to_version, result: dict) -> None:
-    """Insert-if-absent; concurrent duplicates collapse to one stored row."""
+    """Upsert by diff pair; concurrent duplicates collapse to one stored row.
+
+    Replacing (rather than insert-if-absent) is what makes the versioned
+    cache correct: a result written by an older algorithm version is
+    recomputed and superseded instead of being served forever.
+    """
     db.execute(text("""
         INSERT INTO document_version_diffs
             (id, organization_id, document_id, from_version, to_version, result, "createdAt")
         VALUES (:id, :org, :doc, :from_v, :to_v, CAST(:result AS jsonb), :now)
-        ON CONFLICT (organization_id, document_id, from_version, to_version) DO NOTHING
+        ON CONFLICT (organization_id, document_id, from_version, to_version)
+        DO UPDATE SET result = EXCLUDED.result
     """), {
         "id": str(uuid.uuid4()), "org": str(organization_id), "doc": str(document_id),
         "from_v": from_version, "to_v": to_version,
@@ -191,6 +197,28 @@ def _store_diff(db: Session, organization_id, document_id, from_version, to_vers
         "now": datetime.now(timezone.utc),
     })
     db.commit()
+
+
+def _cache_entry_is_usable(cached: dict, *, semantic_requested: bool) -> bool:
+    """A cached diff is only served when it was produced by the CURRENT
+    result contract and — when the caller can run the semantic pass — it is
+    not a degraded exact-only result."""
+    from services.version_diff.engine import (
+        DIFF_RESULT_VERSION, SEMANTIC_COMPLETE, SEMANTIC_NOT_REQUESTED,
+    )
+
+    if not isinstance(cached, dict):
+        return False
+    if cached.get("diff_version") != DIFF_RESULT_VERSION:
+        return False
+    status = cached.get("semantic_status")
+    if status == SEMANTIC_COMPLETE:
+        return True
+    if status == SEMANTIC_NOT_REQUESTED:
+        # A no-embedding computation is complete for its own contract; a
+        # caller that CAN embed must not be denied the semantic pass.
+        return not semantic_requested
+    return False
 
 
 # Change lists are trimmed largest-first; keys are ordered by how much a
@@ -277,25 +305,41 @@ def compare_versions(
     from_v, to_v = resolve_versions(db, document, from_version, to_version)
 
     cached = _cached_diff(db, organization_id, document.id, from_v, to_v)
-    if cached is not None:
+    if cached is not None and _cache_entry_is_usable(
+        cached, semantic_requested=embed_fn is not None
+    ):
         logger.info("Version diff cache hit: %s → %s", from_v[:8], to_v[:8])
         full = {**cached, "document": document.document_name, "document_id": str(document.id), "cached": True}
     else:
+        if cached is not None:
+            logger.info(
+                "Version diff cache entry unusable (version/status); recomputing %s → %s",
+                from_v[:8], to_v[:8],
+            )
         old_snapshot = _load_snapshot(from_v)
         new_snapshot = _load_snapshot(to_v)
 
-        from services.version_diff.engine import diff_canonical_documents
+        from services.version_diff.engine import (
+            SEMANTIC_UNAVAILABLE, diff_canonical_documents,
+        )
         diff = diff_canonical_documents(
             old_snapshot, new_snapshot,
             from_version=from_v, to_version=to_v,
             embed_fn=embed_fn,
         )
         full = {**diff.to_dict(), "document": document.document_name, "document_id": str(document.id), "cached": False}
-        try:
-            _store_diff(db, organization_id, document.id, from_v, to_v, diff.to_dict())
-        except Exception as exc:  # cache write must never fail the comparison
-            logger.warning("Diff cache write failed: %s", exc)
-            db.rollback()
+        if diff.semantic_status == SEMANTIC_UNAVAILABLE:
+            # Never persist an exact-only diff as if it were complete: the
+            # semantic pass may succeed on the next invocation.
+            logger.warning(
+                "Version diff computed with semantic matching unavailable; not cached"
+            )
+        else:
+            try:
+                _store_diff(db, organization_id, document.id, from_v, to_v, diff.to_dict())
+            except Exception as exc:  # cache write must never fail the comparison
+                logger.warning("Diff cache write failed: %s", exc)
+                db.rollback()
 
     if scope:
         from services.version_diff.engine import filter_diff_result

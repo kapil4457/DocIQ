@@ -30,6 +30,21 @@ logger = logging.getLogger("app.services.version_diff")
 _SIM_THRESHOLD = 0.75
 _TEXT_EXCERPT = 600
 _MAX_EMBED_ITEMS = 400  # cap the semantic pass per side
+# Result payload version: bump when the diff algorithm or cache contract
+# changes. Cached rows carrying another version are recomputed, never served.
+DIFF_RESULT_VERSION = 2
+# Semantic pass outcomes, persisted with the result so the cache can refuse
+# to serve a degraded (exact-only) diff as if it were complete.
+SEMANTIC_NOT_REQUESTED = "not_requested"
+SEMANTIC_COMPLETE = "complete"
+SEMANTIC_UNAVAILABLE = "unavailable"
+
+
+def estimate_embedding_round_trips(text_count: int, per_call: int = _MAX_EMBED_ITEMS) -> int:
+    """How many embedding provider calls the semantic pass needs (≤2)."""
+    if text_count <= 0:
+        return 0
+    return max(1, min(2, (text_count + per_call - 1) // per_call))
 
 
 def _norm(text: str) -> str:
@@ -111,11 +126,16 @@ class VersionDiff:
     moved: list[dict] = field(default_factory=list)
     tables: list[dict] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
+    # complete | unavailable | not_requested — degraded diffs are never
+    # cached as complete (see service.compare_versions).
+    semantic_status: str = SEMANTIC_NOT_REQUESTED
 
     def to_dict(self) -> dict:
         return {
             "from_version": self.from_version,
             "to_version": self.to_version,
+            "diff_version": DIFF_RESULT_VERSION,
+            "semantic_status": self.semantic_status,
             "summary": self.summary,
             "added": self.added,
             "removed": self.removed,
@@ -135,7 +155,12 @@ def diff_canonical_documents(
     scope: list[str] | None = None,
 ) -> VersionDiff:
     """Compare two canonical snapshots. `scope` (optional) filters elements to
-    those whose text contains any of the given terms (case-insensitive)."""
+    those whose text contains any of the given terms (case-insensitive).
+
+    `embed_fn` receives ONE list of all semantic-pass texts (old side then
+    new side, each capped) and must return one vector per input, in order.
+    The engine issues at most two bounded batch calls for a diff.
+    """
     old_elements = [e for e in (old.get("elements") or []) if isinstance(e, dict)]
     new_elements = [e for e in (new.get("elements") or []) if isinstance(e, dict)]
 
@@ -146,7 +171,7 @@ def diff_canonical_documents(
             new_elements = [e for e in new_elements if any(t in _norm(e.get("text", "")) for t in terms)]
 
     diff = VersionDiff(from_version=from_version, to_version=to_version)
-    _match_elements(old_elements, new_elements, diff, embed_fn)
+    diff.semantic_status = _match_elements(old_elements, new_elements, diff, embed_fn)
     diff.summary = {
         "added": len(diff.added),
         "removed": len(diff.removed),
@@ -157,7 +182,97 @@ def diff_canonical_documents(
     return diff
 
 
-def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> None:
+def _propagated_embedding_errors() -> tuple[type[BaseException], ...]:
+    """Failures that must abort the comparison instead of degrading it:
+    caller cancellation and credit/accounting failures are not "semantic
+    matching unavailable" — they are turn-level outcomes."""
+    from services.ai.gateways.base import GatewayCancelled
+    errors: list[type[BaseException]] = [GatewayCancelled]
+    try:
+        from services.ai.credits.service import AiCreditsExhaustedError
+
+        errors.append(AiCreditsExhaustedError)
+    except ImportError:  # optional dependency at worker/test boundaries
+        logger.debug("Credit error type unavailable for diff propagation")
+    try:
+        from services.ai.gateway.policy import AiUsageAccountingError
+
+        errors.append(AiUsageAccountingError)
+    except ImportError:  # optional dependency at worker/test boundaries
+        logger.debug("Accounting error type unavailable for diff propagation")
+    return tuple(errors)
+
+
+def _validated_vectors(vectors, expected: int) -> list[list[float]] | None:
+    """Return the batch when it is usable, else None.
+
+    Contract: exactly `expected` vectors, input order preserved, every vector
+    non-empty and dimensionally consistent. A malformed batch must never be
+    silently paired with the wrong text.
+    """
+    import math
+
+    if not isinstance(vectors, (list, tuple)) or len(vectors) != expected:
+        return None
+    dimension = None
+    out: list[list[float]] = []
+    for vector in vectors:
+        if not isinstance(vector, (list, tuple)) or not vector:
+            return None
+        if dimension is None:
+            dimension = len(vector)
+        elif len(vector) != dimension:
+            return None
+        parsed: list[float] = []
+        for value in vector:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            as_float = float(value)
+            if not math.isfinite(as_float):
+                return None
+            parsed.append(as_float)
+        out.append(parsed)
+    return out
+
+
+def _embed_semantic_texts(embed_fn, texts: list[str]) -> list[list[float]] | None:
+    """Embed all semantic texts in at most two bounded provider calls.
+
+    Cancellation/credit failures propagate. Any other provider failure — or a
+    malformed/incomplete batch — marks semantic matching unavailable.
+    """
+    if not texts:
+        return []
+    propagate = _propagated_embedding_errors()
+    chunks: list[list[str]] = []
+    for start in range(0, len(texts), _MAX_EMBED_ITEMS):
+        chunks.append(texts[start:start + _MAX_EMBED_ITEMS])
+    if len(chunks) > 2:
+        # Both sides are capped at _MAX_EMBED_ITEMS (800 total) — >2 chunks
+        # can only come from a caller bypassing the caps.
+        return None
+    vectors: list[list[float]] = []
+    try:
+        for chunk in chunks:
+            batch = embed_fn(chunk)
+            validated = _validated_vectors(batch, len(chunk))
+            if validated is None:
+                logger.warning(
+                    "Semantic match skipped: embedding batch contract violated "
+                    "(%d inputs)", len(chunk),
+                )
+                return None
+            vectors.extend(validated)
+    except propagate:
+        raise
+    except Exception as exc:  # noqa: BLE001 — degrade to exact-only matching
+        logger.warning("Semantic match skipped (embedding failed): %s", exc)
+        return None
+    return vectors
+
+
+def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> str:
+    """Match elements; returns the semantic-pass status."""
     # Pass 1: exact content match.
     old_index: dict[str, list[int]] = {}
     for old_pos, element in enumerate(old_elements):
@@ -182,6 +297,10 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
     # text-diff handling and lose the table-level changes entirely).
     remaining_old = [i for i in range(len(old_elements)) if i not in matched_old]
     remaining_new = [i for i in range(len(new_elements)) if i not in matched_new]
+    # Exact matching already accounted for every element: the diff is
+    # complete for the semantic contract even though no embedding was
+    # needed (and it is cacheable as complete).
+    semantic_status = SEMANTIC_COMPLETE if embed_fn else SEMANTIC_NOT_REQUESTED
     if embed_fn and remaining_old and remaining_new:
 
         def _match_type(element: dict) -> str:
@@ -225,13 +344,13 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
         # drop index entries beyond the caps
         old_vec_index = {k: v for k, v in old_vec_index.items() if v < len(old_texts)}
         new_vec_index = {k: v for k, v in new_vec_index.items() if v < len(new_texts)}
-        try:
-            old_vecs = embed_fn(old_texts)
-            new_vecs = embed_fn(new_texts)
-        except Exception as exc:
-            logger.warning("Semantic match skipped (embedding failed): %s", exc)
-            old_vecs = new_vecs = None
-        if old_vecs and new_vecs:
+        combined = old_texts + new_texts
+        all_vectors = _embed_semantic_texts(embed_fn, combined)
+        if all_vectors is not None:
+            semantic_status = SEMANTIC_COMPLETE
+            split = len(old_texts)
+            old_vecs = all_vectors[:split]
+            new_vecs = all_vectors[split:]
             scored = []
             for oi in remaining_old:
                 if oi not in old_vec_index:
@@ -256,6 +375,8 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
                 matched_old.add(old_pos)
                 matched_new.add(new_pos)
                 pairs.append((old_pos, new_pos, sim))
+        else:
+            semantic_status = SEMANTIC_UNAVAILABLE
 
     # Removed (old only) / added (new only). Unmatched tables are reported
     # too (a whole table appearing/disappearing is a real change).
@@ -313,6 +434,7 @@ def _match_elements(old_elements, new_elements, diff: VersionDiff, embed_fn) -> 
         if _position_changed(old_el, old_elements, new_el, new_elements):
             entry["moved_from"] = _position_ref(old_el, old_elements)
         diff.modified.append(entry)
+    return semantic_status
 
 
 def _entry(element: dict, from_version: str) -> dict:

@@ -4,17 +4,13 @@ Every recorded turn shape (document-only, follow-up, compound, MCP, hybrid,
 version diff, cache hit, cancellation, provider failure) is replayed twice
 through the telemetry harness (scripted, DB-free) and the two traces must be
 identical modulo latency fields. The per-scenario call-shape assertions pin
-the CURRENT recorded amplification — they are characterization, not
-endorsement; the optimization plan intends to change several of these shapes,
-and the targets are encoded as xfail tests in
-test_known_defect_regressions.py:
+the CURRENT optimized amplification:
 
-  - compound:            N+3 logical completions, one embedding per subquery
-    (the plan targets 2 completions).
-  - version_diff:        one embedding provider call PER unique text
-    (the plan targets at most 2 batched round-trips).
-  - cache_hit:           the probe embedding is paid even on an EXACT hit
-    (the optimization target is 0).
+  - compound:            2 completions (router + one synthesis) and one
+    embedding batch for all subquestions (plus the cache probe).
+  - version_diff:        ONE batched embedding call for the whole semantic
+    pass (at most two bounded round-trips by contract).
+  - cache_hit:           an exact hit needs ZERO embedding calls.
   - provider_failure:   the REAL resilience engine produces 9 provider
     attempts for a non-light completion (3 candidates x (1+2 retries)) and
     3 for a light one (recorded provider-attempt amplification).
@@ -80,10 +76,11 @@ def test_follow_up_shape():
 
 def test_compound_shape():
     totals = scenarios.compound().totals
-    # Current compound cost is N+3 completions (N=3 here) and one embedding
-    # per subquery plus the probe.
-    assert totals["completions"] == 6
-    assert totals["embedding_calls"] == 4
+    # Router + ONE synthesis; all subquestions embed in ONE batch (plus the
+    # cache probe). No per-subquery draft completions.
+    assert totals["completions"] == 2
+    assert totals["embedding_calls"] == 2
+    assert totals["embedding_texts"] == 4
 
 
 def test_mcp_shape():
@@ -102,20 +99,20 @@ def test_hybrid_shape():
     assert totals["embedding_calls"] == 1      # search embedding
 
 
-def test_version_diff_per_item_embedding_loop():
+def test_version_diff_uses_one_batched_embedding_call():
     totals = scenarios.version_diff().totals
-    # 8 unique texts → 8 sequential embedding provider calls (the recorded
-    # per-item loop; engine caps allow 400+400 = 800).
-    assert totals["embedding_calls"] == 8
+    # 8 unique texts → ONE batched provider call, never one call per text.
+    assert totals["embedding_calls"] == 1
     assert totals["embedding_texts"] == 8
+    assert totals["completions"] == 1
     assert totals["completions"] == 1
 
 
-def test_cache_hit_still_pays_probe_embedding():
+def test_cache_hit_pays_no_probe_embedding():
     totals = scenarios.cache_hit().totals
-    # Exact hit still embeds first (optimization target: 0).
+    # The exact-context lookup runs before any embedding.
     assert totals["completions"] == 0
-    assert totals["embedding_calls"] == 1
+    assert totals["embedding_calls"] == 0
     assert totals["db_sessions_opened"] == 1
 
 

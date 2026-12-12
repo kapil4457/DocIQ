@@ -328,16 +328,17 @@ class AnswerService:
 # --- Compound-query synthesis -------------------------------------------------
 
 _SYNTHESIS_SYSTEM = (
-    "You merge multiple draft answers into ONE coherent response for the "
-    "user's original question. Always reply in English. Rules: "
-    "1. Combine the drafts faithfully — do NOT add facts that are not in "
-    "the drafts or their sources. "
-    "2. Each draft's findings carry the chunk ids they are grounded in; "
-    "cite those ids in the blocks of your merged answer. Never invent an "
-    "id that does not appear in the drafts. "
-    "3. If a draft answers its part with 'not found', keep that outcome "
-    "for that part rather than inventing content. "
-    "4. If two drafts contradict each other, present the discrepancy and "
+    "You answer a multi-part question as ONE coherent response. Always "
+    "reply in English. Rules: "
+    "1. Use the provided source blocks (and any draft answers) faithfully — "
+    "do NOT add facts that are not in them. "
+    "2. Findings carry the chunk ids they are grounded in; cite those ids "
+    "in the blocks of your merged answer. Never invent an id that does not "
+    "appear in the input. "
+    "3. Address EVERY sub-question. If a sub-question has no source or its "
+    "sources do not answer it, state plainly that this part could not be "
+    "found — never omit the part and never invent content for it. "
+    "4. If two parts contradict each other, present the discrepancy and "
     "cite both — do not silently pick one. "
     "5. Keep the response concise and organized. "
     "6. NEVER mention the existence of sources, context, drafts or "
@@ -377,14 +378,18 @@ def synthesize_answers(
     timeout: float,
     on_token=None,
 ) -> SynthesisResult:
-    """Merge ≥2 sub-answers into one response.
+    """Answer every sub-question in one synthesis call.
 
     ``sub_answers``: [{"sub_query": str, "answer": str, "chunks": [RetrievedChunk]}]
-    Same-intent subquestions often retrieve the SAME chunk — dedup by
-    chunk_id (keep first occurrence = best rank) so the combined list
-    never carries duplicate context. The synthesis draft cites the
-    combined chunk ids; validation maps them back to the underlying
-    chunks for the final citation list.
+    ``answer`` may be empty (the compound path no longer generates a draft
+    per sub-question): the synthesis reasons over the combined sources
+    directly. A sub-question with no chunks is still included so its
+    not-found outcome survives into the final response. Same-intent
+    subquestions often retrieve the SAME chunk — dedup by chunk_id (keep
+    first occurrence = best rank) so the combined list never carries
+    duplicate context. The synthesis draft cites the combined chunk ids;
+    validation maps them back to the underlying chunks for the final
+    citation list.
     """
     combined: list[RetrievedChunk] = []
     combined_meta: list[dict] = []  # parallel: sub_query attribution per source
@@ -400,18 +405,23 @@ def synthesize_answers(
             combined.append(chunk)
             combined_meta.append({"sub_query": sub["sub_query"]})
             block_lines.append(chunk.to_source_block(len(combined)))
-        draft_block = (
-            f"Sub-question: {sub['sub_query']}\n"
-            f"Draft answer:\n{sub['answer']}"
-        )
+        draft_block = f"Sub-question: {sub['sub_query']}"
+        draft_answer = str(sub.get("answer") or "").strip()
+        if draft_answer:
+            draft_block += f"\nDraft answer:\n{draft_answer}"
         if block_lines:
-            draft_block += "\nSources for this draft:\n" + "\n".join(block_lines)
+            draft_block += "\nSources for this part:\n" + "\n".join(block_lines)
+        else:
+            draft_block += (
+                "\nNo source was retrieved for this part. Report this part "
+                "as not found; do not omit it and do not invent content."
+            )
         blocks.append(draft_block)
 
     user_content = (
         f"Original question: {original_query}\n\n"
         + "\n\n".join(blocks)
-        + "\n\nMerge the draft answers above into one response to the original "
+        + "\n\nAnswer every sub-question above in one response to the original "
           "question, citing the chunk ids of the combined sources."
     )
     call_kwargs = {

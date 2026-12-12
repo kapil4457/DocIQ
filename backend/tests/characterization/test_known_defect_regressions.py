@@ -1,22 +1,14 @@
-"""Known-defect regression tests: intentionally failing today.
+"""Fixed-defect regression tests.
 
-Each test below asserts the DESIRED post-fix behavior for a confirmed
-defect, verified statically against the current code while writing this
-file. When a fix lands, the test turns green and ``strict=True`` XPASS
-forces removal of the marker in that same commit — the chat-scope
-membership, MCP redirect, per-user cache keying and safe-error fixes have
-done exactly that and their markers are gone.
+Each test asserts the correct behavior for a previously confirmed defect.
+A regression turns the suite red immediately. The cases that were once
+strict-xfail markers (chat-scope membership, MCP redirect handling,
+per-user cache keying, safe errors, typed turn identity, strict tool
+arguments, evidence typing and script-aware token accounting) now pass
+directly.
 
-Usage contract:
-
-  * ``xfail(strict=True)`` keeps the suite green while the defect exists
-    (a known-defect suite must not break the build) and screams the moment
-    a fix lands without this file being updated (XPASS = failure).
-  * Each reason cites the defect and where the fix is planned (see
-    tests/characterization/README.md for the ownership mapping).
-  * Only defects provable DB-free are encoded here. The DB- or
-    orchestration-bound defects are enumerated in the README and gated on
-    the RUN_DB_TESTS=1 suites of the work that fixes them.
+Only defects provable DB-free are encoded here. DB- or
+orchestration-bound coverage lives in the dedicated DB-backed suites.
 
 DB-free, provider-free.
 """
@@ -354,21 +346,14 @@ def test_sanitized_tool_names_do_not_collide():
 
 
 # =====================================================================
-# chars/4 token accounting underestimates non-English text (HIGH)
-# services/ai/tokens.py:16-20 — fix planned with the batching/accounting
-# optimization work.
+# Token accounting is script-aware (CJK ≈ 1 token/char, Latin ≈ 4
+# chars/token), so prompt budgets and credit estimates are not silently
+# 4x small for non-English corpora.
 # =====================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN DEFECT: chars/4 token estimation systematically "
-           "underestimates CJK content by ~4x, so prompt budgets and credit "
-           "estimates are wrong for non-English corpora (tokens.py:16-20). "
-           "Remove this marker when model-specific token accounting replaces "
-           "the heuristic.",
-)
 def test_token_estimate_does_not_underestimate_cjk_content():
-    # A real tokenizer yields roughly one token per CJK character; require
-    # at most a 2x underestimate (chars/4 currently returns 25 for 100 chars).
+    # A real tokenizer yields roughly one token per CJK character; the
+    # script-aware estimator must not collapse to chars/4.
     assert estimate_tokens("薪" * 100) >= 50
+    assert estimate_tokens("hello world") >= 2
